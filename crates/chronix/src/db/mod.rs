@@ -13,6 +13,7 @@ mod delete;
 mod detector;
 #[cfg(feature = "field-encryption")]
 mod encryption;
+mod erase;
 pub(crate) mod exec;
 pub(crate) mod leases;
 mod lifecycle;
@@ -33,7 +34,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::{DashMap, DashSet};
-use fs2::FileExt;
 use tracing::{debug, error, info, warn};
 
 use crate::lock_order::{BloomsLock, CatalogLock, RollupRegistryLock, TombstonesLock};
@@ -365,12 +365,13 @@ pub struct DbInner {
     /// a database-wide statement and two flushes computing it against
     /// each other's half-done state is how records fell below it.
     pub(super) flush_gate: parking_lot::Mutex<()>,
-    /// Lock file handle — dropped on close to release lock.
-    /// `None` for a read-only open, which takes no lock.
-    pub(super) _lock_file: Option<std::fs::File>,
+    /// An exclusive writer lock or a shared read-only lock.
+    lock: Arc<erase::DirectoryLock>,
     /// The WAL writer's directory for a read-only open, removed with the
     /// handle.
     pub(super) _scratch: Option<ScratchDir>,
+    /// An active query batch finishes its file reads before close releases the directory.
+    pub(crate) close_gate: parking_lot::RwLock<()>,
     /// Closed flag.
     pub(super) closed: AtomicBool,
     /// Runtime-registered scalar UDFs (available after `register_udf`).
@@ -491,11 +492,7 @@ impl Chronix {
         if read_only {
             Self::check_read_only_target(data_dir)?;
         }
-        let lock_file = if read_only {
-            None
-        } else {
-            Some(Self::take_lock(data_dir)?)
-        };
+        let lock = erase::DirectoryLock::acquire(data_dir, read_only)?;
 
         info!(data_dir = %data_dir.display(), read_only, "Opening Chronix database");
 
@@ -510,7 +507,7 @@ impl Chronix {
         }
 
         // Open catalog
-        let catalog = if read_only {
+        let mut catalog = if read_only {
             SegmentCatalog::open_read_only(&catalog_dir)?
         } else {
             SegmentCatalog::open(&catalog_dir)?
@@ -522,7 +519,24 @@ impl Chronix {
         // one level. A read-only open leaves orphans alone: the catalog does not
         // name them, so no query reads them.
         if !read_only {
-            Self::remove_orphaned_segments(&segments_dir, &catalog);
+            // Leases have ended. Finish interrupted retirements before a
+            // checkpoint snapshots a catalog entry with no remaining files.
+            let mut gone = Vec::new();
+            for entry in catalog.retired_segments() {
+                match lock.unlink_segment_files(&entry.file) {
+                    Ok(_) => gone.push(entry.segment_id),
+                    Err(e) => {
+                        warn!(segment = %entry.file, error = %e, "retired segment still awaits cleanup")
+                    }
+                }
+            }
+            catalog.in_one_sync(|cat| {
+                for id in gone {
+                    cat.remove_segment(id)?;
+                }
+                Ok(())
+            })?;
+            Self::remove_orphaned_segments(&lock.segments_dir()?, &catalog);
         }
         Self::refuse_dangling_entries(&segments_dir, &catalog)?;
 
@@ -554,48 +568,13 @@ impl Chronix {
         Self::finish_open(
             config,
             executor,
-            lock_file,
+            lock,
             scratch,
             catalog,
             wal,
             (blooms, tag_index),
             known_series,
         )
-    }
-
-    /// Take the directory's exclusive lock and write the holder record.
-    fn take_lock(data_dir: &Path) -> Result<std::fs::File> {
-        std::fs::create_dir_all(data_dir)?;
-
-        // Acquire exclusive file lock
-        let lock_path = data_dir.join("LOCK");
-        // Not `truncate(true)`: that would empty the file *before* the lock is
-        // taken, so a second process that then fails to lock would still have
-        // wiped the holder record of the process that owns the directory.
-        let mut lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)?;
-
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|_| DbError::LockFailed {
-                path: lock_path.display().to_string(),
-            })?;
-
-        // Who holds the directory, for `inspect`: a clean close empties it
-        // again, so a record left behind means the holder stopped without
-        // closing. Rewritten on every open; not a durable format.
-        {
-            use std::io::{Seek, Write};
-            lock_file.set_len(0)?;
-            lock_file.seek(std::io::SeekFrom::Start(0))?;
-            lock_file.write_all(crate::inspect::LockHolder::current().render().as_bytes())?;
-            lock_file.sync_data()?;
-        }
-        Ok(lock_file)
     }
 
     /// A read-only open needs a chronix directory nobody is running.
@@ -607,13 +586,6 @@ impl Chronix {
                 data_dir.display()
             )));
         }
-        if let Some(holder) = crate::inspect::live_holder(data_dir) {
-            return Err(DbError::DirectoryLive {
-                path: data_dir.display().to_string(),
-                pid: holder.pid,
-                host: holder.host,
-            });
-        }
         Ok(())
     }
 
@@ -623,7 +595,7 @@ impl Chronix {
     fn finish_open(
         config: ChronixConfig,
         executor: exec::Executor,
-        lock_file: Option<std::fs::File>,
+        lock: erase::DirectoryLock,
         scratch: Option<ScratchDir>,
         mut catalog: SegmentCatalog,
         wal: Arc<WalWriter>,
@@ -847,8 +819,9 @@ impl Chronix {
                 lifecycle: Arc::new(parking_lot::Mutex::new(())),
                 write_epoch: parking_lot::RwLock::new(()),
                 flush_gate: parking_lot::Mutex::new(()),
-                _lock_file: lock_file,
+                lock: Arc::new(lock),
                 _scratch: scratch,
+                close_gate: parking_lot::RwLock::new(()),
                 closed: AtomicBool::new(false),
                 #[cfg(feature = "sql")]
                 custom_udfs: Arc::new(parking_lot::RwLock::new(Vec::new())),
@@ -882,22 +855,16 @@ impl Chronix {
         Ok(db)
     }
 
-    /// Refuse to open a catalog that names a segment file which is not there.
-    ///
-    /// The reverse of [`remove_orphaned_segments`](Self::remove_orphaned_segments),
-    /// and it cannot happen to a database that was only ever written to: a
-    /// retirement removes the catalog entry **durably first** and unlinks the
-    /// file afterwards, so a crash leaves an orphan file, never a dangling
-    /// entry. It happens to a database that was *copied* — a backup that
-    /// missed a segment, an `rsync` of a live directory, a half-finished
-    /// restore — which is exactly when nobody has a second copy and the
-    /// symptom would otherwise be a query failing days later with
-    /// `No such file or directory`.
+    /// A missing active segment means data loss. A retired entry can outlive
+    /// its files if the process stopped between unlink and marker cleanup.
     fn refuse_dangling_entries(segments_dir: &Path, catalog: &SegmentCatalog) -> Result<()> {
         let missing: Vec<String> = catalog
             .all_segments()
             .iter()
-            .filter(|e| !e.file.resolve(segments_dir).exists())
+            .filter(|e| {
+                !matches!(e.state, SegmentState::SoftDeleted { .. })
+                    && !e.file.resolve(segments_dir).exists()
+            })
             .map(|e| e.file.to_string())
             .collect();
         if missing.is_empty() {
@@ -912,45 +879,42 @@ impl Chronix {
         )))
     }
 
-    /// Remove `.csx` files (and their sidecars) under `segments_dir` that
-    /// the catalog does not know, one shard directory deep.
-    fn remove_orphaned_segments(segments_dir: &Path, catalog: &SegmentCatalog) {
-        let known_paths: std::collections::HashSet<std::path::PathBuf> = catalog
-            .all_segments()
-            .iter()
-            .map(|e| e.file.resolve(segments_dir))
-            .collect();
-        let Ok(shards) = std::fs::read_dir(segments_dir) else {
-            return;
-        };
-        let dirs = shards
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .chain(std::iter::once(segments_dir.to_path_buf()));
-        for dir in dirs {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
+    /// Remove unknown segment and sidecar files under the locked storage root.
+    /// Shard directory handles are opened without following symbolic links.
+    fn remove_orphaned_segments(segments_dir: &cap_std::fs::Dir, catalog: &SegmentCatalog) {
+        use cap_fs_ext::DirExt;
+        fn sweep(dir: &cap_std::fs::Dir, prefix: &Path, known: &HashSet<&Path>) {
+            let Ok(entries) = dir.entries() else { return };
             for entry in entries.flatten() {
-                let path = entry.path();
-                let is_segment = path.extension().is_some_and(|ext| ext == "csx");
-                let is_sidecar = path
-                    .extension()
-                    .is_some_and(|ext| ext == chronix_engine::index::series_index::EXTENSION);
-                let owner = if is_sidecar {
-                    path.with_extension("csx")
-                } else {
-                    path.clone()
+                let name = entry.file_name();
+                let relative = prefix.join(&name);
+                if prefix.as_os_str().is_empty() && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    if let Ok(shard) = dir.open_dir_nofollow(&name) {
+                        sweep(&shard, &relative, known);
+                    }
+                    continue;
+                }
+                let owner = match relative.extension().and_then(|ext| ext.to_str()) {
+                    Some("csx") => relative.clone(),
+                    Some(chronix_engine::index::series_index::EXTENSION) => {
+                        relative.with_extension("csx")
+                    }
+                    _ => continue,
                 };
-                if (is_segment || is_sidecar) && !known_paths.contains(&owner) {
-                    warn!(path = %path.display(), "Removing orphaned segment file not registered in catalog");
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        warn!(path = %path.display(), error = %e, "Failed to remove orphaned segment");
+                if !known.contains(owner.as_path()) {
+                    warn!(file = %relative.display(), "removing orphaned segment file");
+                    if let Err(e) = entry.remove_file() {
+                        warn!(file = %relative.display(), error = %e, "failed to remove orphaned segment file");
                     }
                 }
             }
         }
+        let known = catalog
+            .all_segments()
+            .iter()
+            .map(|e| e.file.as_relative())
+            .collect();
+        sweep(segments_dir, Path::new(""), &known);
     }
 
     /// Ask the maintenance thread to run now — a memtable crossed its
@@ -1664,7 +1628,7 @@ mod tests {
         }
 
         // Drop "cpu"
-        db.drop_measurement("cpu").unwrap();
+        assert!(db.drop_measurement("cpu").unwrap().is_complete());
 
         // cpu segments gone, mem segments remain
         {
@@ -1693,7 +1657,7 @@ mod tests {
         db.flush().unwrap();
 
         // Drop and query
-        db.drop_measurement("cpu").unwrap();
+        assert!(db.drop_measurement("cpu").unwrap().is_complete());
 
         let plan = db
             .query()
@@ -1723,7 +1687,7 @@ mod tests {
 
         // Delete series (cpu, host=srv-1)
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
         // Query — should only return srv-2 data
         let plan = db
@@ -1819,7 +1783,7 @@ mod tests {
         db.insert(&test_point("cpu", "srv-1", 100, 1.0)).unwrap();
 
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
         assert!(db.last_value("cpu", &tags).unwrap().is_none());
     }
@@ -2033,7 +1997,7 @@ mod tests {
 
         // Tombstone srv-1
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
         // If enough segments for compaction, tombstoned data should be removed
         let _ = db.compact();
@@ -2186,7 +2150,7 @@ mod tests {
 
             // Tombstone srv-1
             let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-            db.delete_series("cpu", &tags).unwrap();
+            assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
             // Verify tombstone is active
             let plan = db
@@ -2994,7 +2958,7 @@ mod tests {
 
         // Delete (tombstone) the series
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
         // Verify tombstone exists
         let tombstone_count_before = { db.tombstones.read().len() };
@@ -3004,7 +2968,7 @@ mod tests {
         );
 
         // Drop the measurement — removes all segments
-        db.drop_measurement("cpu").unwrap();
+        assert!(db.drop_measurement("cpu").unwrap().is_complete());
 
         // Now gc_tombstones should clean up the stale tombstone
         let removed = db.gc_tombstones();
@@ -3035,7 +2999,7 @@ mod tests {
             .unwrap();
 
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
         assert_eq!(db.tombstones.read().tombstone_count(), 1);
 
         let removed = db.gc_tombstones();
@@ -3092,7 +3056,7 @@ mod tests {
         }
 
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        db.delete_series("cpu", &tags).unwrap();
+        assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
         assert_eq!(db.tombstones.read().tombstone_count(), 1);
 
         let _ = db.compact();

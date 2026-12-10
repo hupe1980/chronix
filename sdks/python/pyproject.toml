@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "chronix-client"
 dynamic = ["version"]
-description = "Python client for Chronix time-series database"
+description = "Async Python client for the Chronix time-series database with SQL, PromQL and Arrow Flight SQL"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 requires-python = ">=3.10"

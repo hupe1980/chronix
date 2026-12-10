@@ -635,6 +635,7 @@ impl super::Chronix {
         measurement: &str,
         tags: &BTreeMap<String, String>,
     ) -> Result<Option<Point>> {
+        let _active = self.close_gate.read_recursive();
         self.check_open()?;
 
         let key = SeriesKey::new(measurement.to_string(), tags.clone())

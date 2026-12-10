@@ -304,7 +304,11 @@ async fn drop_measurement() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let report: Value = resp.json().await.unwrap();
+    assert_eq!(report["kind"], "measurement");
+    assert_eq!(report["segments_removed"], 1);
+    assert_eq!(report["complete"], true);
 
     // Verify it's gone — schema lookup should 404
     let resp = c

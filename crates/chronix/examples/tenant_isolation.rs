@@ -82,7 +82,7 @@ fn main() {
     let mut tags = BTreeMap::new();
     tags.insert(NAMESPACE_TAG.to_string(), "team-alpha".to_string());
     tags.insert("host".to_string(), "web-3".to_string());
-    db.delete_series("cpu", &tags).unwrap();
+    assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
     db.insert(&point("team-alpha", "web-4", 3)).unwrap();
     println!(
         "\nafter deleting web-3, web-4 fits: team-alpha holds {} series",

@@ -28,6 +28,7 @@ use crate::error::{DbError, Result};
 /// was never scanned". Callers with a compliance obligation (erasure requests,
 /// § 14a evidence records) should treat a non-zero
 /// [`segments_skipped`](Self::segments_skipped) as a failed delete and retry.
+#[must_use = "check is_complete() to detect a partial delete"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeleteOutcome {
     /// Number of series tombstoned by this delete.
@@ -42,6 +43,29 @@ impl DeleteOutcome {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.segments_skipped == 0
+    }
+}
+
+/// The disposition of the segments addressed by a measurement drop.
+#[must_use = "check is_complete() before treating a measurement drop as finished"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DropMeasurementOutcome {
+    /// Segment and series-index file pairs confirmed absent.
+    pub segments_removed: usize,
+    /// File pairs still held by readers. Garbage collection retries these.
+    pub segments_deferred: usize,
+    /// Segments for which catalog retirement or file removal failed.
+    pub segments_failed: usize,
+    /// Earliest collection time (Unix milliseconds) for a whole-measurement
+    /// soft drop. No segment retirement was attempted when this is set.
+    pub scheduled_for_ms: Option<u64>,
+}
+
+impl DropMeasurementOutcome {
+    /// Whether this call finished retiring its measurement's segments.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.scheduled_for_ms.is_none() && self.segments_failed == 0 && self.segments_deferred == 0
     }
 }
 

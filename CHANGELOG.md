@@ -3,6 +3,22 @@
 Notable changes to Chronix, in [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 format. Before 1.0 a breaking change bumps the minor version and a fix the patch.
 
+## [0.12.0] - 2026-12-10
+
+- `Chronix::erase(self)` removes the live local database under the writer lock.
+  A writable open completes an interrupted erase before WAL replay.
+- **Breaking:** `drop_measurement` returns removed, deferred and failed segment
+  counts or a soft-drop deadline. HTTP returns 200 with a tagged JSON outcome.
+  gRPC and Python distinguish measurement drops from namespace-scoped deletes.
+- **Breaking:** `delete_series` matches the exact tag set and returns
+  `DeleteOutcome`. Use `execute_delete` for tag predicates. Both deletion
+  outcomes are `#[must_use]`.
+- **Breaking:** read-only sessions acquire a shared lock. New checkpoints include
+  `LOCK`. To query an older lockless backup, open a working copy once for writing.
+- Cleanup retries failed unlinks, preserves pending soft-drop deadlines and
+  protects retired inputs from concurrent compaction. A failed close retains
+  ownership for retry. Checkpoint pruning preserves manual backups and readers.
+
 ## [0.11.0] - 2026-11-27
 
 - **Breaking:** building Chronix requires Rust 1.95 or newer.

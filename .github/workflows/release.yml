@@ -1,13 +1,7 @@
 name: Release
 
-# Tag-driven. `git push origin v0.3.0` publishes the eight library crates to
-# crates.io, builds the `chronixd` binaries and attaches them to the GitHub
-# release.
-#
-# Publishing is irreversible per version, so it runs last: the tag is checked
-# against the manifest, the release gate runs, and every binary target builds
-# before a single crate is uploaded. `workflow_dispatch` exercises the whole
-# path with `--dry-run` publishes.
+# A version tag publishes the Rust crates, Python SDK and chronixd binaries.
+# A manual dry run checks the packaging workflow without publishing.
 
 on:
   push:

@@ -146,7 +146,7 @@ async def main() -> int:
         after = await c.query(MEASUREMENT, wide)
         assert len(after) == 8, f"a write after a delete must be visible: {len(after)}"
 
-        await c.drop_measurement(MEASUREMENT)
+        assert (await c.drop_measurement(MEASUREMENT)).complete
 
     print("SDK live smoke test passed")
     return 0

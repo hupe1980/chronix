@@ -251,7 +251,7 @@ async fn a_deleted_row_is_not_resurrected_by_archiving() {
         .range(deleted_from, end)
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(row_count(&db, "power"), 60, "the delete must apply hot");
 
     let url = format!("file://{}/", archive.path().display());
@@ -412,7 +412,7 @@ async fn a_fully_deleted_group_is_dropped_without_an_object() {
         .tag("host", "gone")
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(row_count(&db, "power"), 0);
 
     let url = format!("file://{}/", archive.path().display());

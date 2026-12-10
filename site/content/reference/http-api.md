@@ -885,6 +885,22 @@ The range is aligned outward to whole buckets. Recomputing is idempotent:
 the target's existing aggregates over the range are replaced, not merged
 with, and any tier fed by this one is marked for repair in turn.
 
+### Drop a measurement
+
+`DELETE /api/v1/measurements/{name}` returns HTTP 200 and a JSON outcome.
+For a database-wide measurement drop the response looks like this:
+
+```json
+{"kind":"measurement","segments_removed":2,"segments_deferred":1,"segments_failed":0,"scheduled_for_ms":null,"complete":false}
+```
+
+A reader can defer a segment until garbage collection. A scheduled whole
+measurement drop reports its deadline in milliseconds since the Unix epoch.
+Repeating a pending drop returns its original deadline.
+Under multi-tenancy, the same request deletes only series in the caller's
+namespace. That response has `kind: "series"`, `deleted`, `segments_skipped`
+and `complete`. Check the outcome even when the HTTP request succeeds.
+
 ### Delete Points
 
 ```bash

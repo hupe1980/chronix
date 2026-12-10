@@ -40,7 +40,7 @@ let config = ChronixConfig::builder()
 | `per_query_memory_limit` | `usize` | 256 MiB | Memory budget for one query's intermediate state |
 | `max_query_result_bytes` | `usize` | 256 MiB | Ceiling on the bytes one collected result may hold |
 | `parallelism` | `Parallelism` | `Auto` (`Serial` in the small preset) | Threads one call may use for the segment scan, SQL partitions and analytics: `Serial` (the caller's thread only), `Threads(n)`, or `Auto` (one per core). A scan fans out only above one thread and from four segments up. To share a pool you already own, open with `Chronix::open_with_pool` instead. TOML: `"serial"`, `"auto"` or a number |
-| `read_only` | `bool` | `false` | Open for queries only: nothing is created, locked or written, the WAL is replayed into memory and left on disk, and every write returns `ReadOnly`. A directory a running process holds is refused with `DirectoryLive`. For a directory copied off a device |
+| `read_only` | `bool` | `false` | Open for queries under a shared lock on the existing `LOCK` file. Multiple readers can open a copy together. The WAL replays into memory and the data directory stays unchanged. A writer excludes readers. To query a lockless backup, make a working copy and open the copy once for writing. |
 
 ### WAL Settings
 

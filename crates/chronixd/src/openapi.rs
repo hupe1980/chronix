@@ -656,7 +656,13 @@ fn build_openapi(server_url: &str) -> OpenApi {
                         .required(utoipa::openapi::Required::True)
                         .build(),
                 )
-                .response("200", ok_json("Measurement dropped", obj_schema()))
+                .response(
+                    "200",
+                    ok_json(
+                        "Measurement retirement or namespace-scoped series delete outcome",
+                        <crate::http::MeasurementDropReport as utoipa::PartialSchema>::schema(),
+                    ),
+                )
                 .build(),
         ),
     );

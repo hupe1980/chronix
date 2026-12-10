@@ -529,6 +529,9 @@ impl SegmentCatalog {
         // If append_manifest fails, the in-memory state remains
         // unchanged and the segment stays Active.
         let entry = &self.segments[&measurement][idx];
+        if matches!(entry.state, SegmentState::SoftDeleted { .. }) {
+            return Ok(true);
+        }
         let mut updated_entry = entry.clone();
         updated_entry.state = SegmentState::SoftDeleted {
             deleted_at_ms: now_ms,
@@ -564,13 +567,8 @@ impl SegmentCatalog {
             .collect()
     }
 
-    /// Segments that have been retired — taken out of every query — but
-    /// whose files are still on disk.
-    ///
-    /// A retirement unlinks the file in the same step that removes the
-    /// catalog entry; an entry reaches this state only when a running scan
-    /// had already been handed the path, so garbage collection is what
-    /// finishes the job once the reader has gone.
+    /// Segments hidden from new queries and awaiting physical cleanup.
+    /// A lease or failed unlink keeps the entry available for a later GC pass.
     #[must_use]
     pub fn retired_segments(&self) -> Vec<&SegmentCatalogEntry> {
         self.segments

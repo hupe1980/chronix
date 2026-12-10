@@ -257,7 +257,11 @@ fn a_whole_series_delete_stays_released_after_a_restart() {
             db.insert(&point("m", host, 1_000_000_000, 1.0)).unwrap();
         }
         db.flush().unwrap();
-        db.delete_series("m", &tags! { "host" => "b" }).unwrap();
+        assert!(
+            db.delete_series("m", &tags! { "host" => "b" })
+                .unwrap()
+                .is_complete()
+        );
         assert_eq!(db.statistics().series_count, 2);
         db.close().unwrap();
     }
@@ -413,7 +417,11 @@ fn a_clean_close_after_a_delete_is_replay_free() {
         let db = Chronix::open(cfg()).unwrap();
         db.insert(&point("m", "a", 1_000_000_000, 1.0)).unwrap();
         db.insert(&point("m", "b", 1_000_000_000, 1.0)).unwrap();
-        db.delete_series("m", &tags! { "host" => "b" }).unwrap();
+        assert!(
+            db.delete_series("m", &tags! { "host" => "b" })
+                .unwrap()
+                .is_complete()
+        );
         db.close().unwrap();
     }
     let db = Chronix::open(cfg()).unwrap();

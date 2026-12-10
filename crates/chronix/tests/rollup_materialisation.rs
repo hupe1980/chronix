@@ -414,7 +414,11 @@ fn a_delete_below_the_watermark_removes_the_aggregate() {
     db.materialise_rollups().unwrap();
     assert_eq!(scan(&db, "raw_1m").num_rows(), 2);
 
-    db.delete_series("raw", &tags! { "h" => "a" }).unwrap();
+    assert!(
+        db.delete_series("raw", &tags! { "h" => "a" })
+            .unwrap()
+            .is_complete()
+    );
     db.materialise_rollups().unwrap();
 
     let after = scan(&db, "raw_1m");

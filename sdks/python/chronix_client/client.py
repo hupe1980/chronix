@@ -17,6 +17,7 @@ from chronix_client.exceptions import (
 from chronix_client.models import (
     ColumnSchema,
     DeleteResult,
+    DropMeasurementResult,
     MeasurementInfo,
     Point,
     QueryResult,
@@ -323,10 +324,16 @@ class ChronixClient:
             for c in data.get("columns", [])
         ]
 
-    async def drop_measurement(self, measurement: str) -> None:
-        """Drop a measurement and all its data."""
+    async def drop_measurement(self, measurement: str) -> DropMeasurementResult | DeleteResult:
+        """Report segment retirement, or the series delete when namespace-scoped."""
         resp = await self._client.delete(f"/api/v1/measurements/{measurement}")
         self._check_response(resp)
+        data = resp.json()
+        if data["kind"] == "series":
+            return DeleteResult.from_dict(data)
+        if data["kind"] != "measurement":
+            raise ValueError(f"Unknown drop outcome: {data['kind']!r}")
+        return DropMeasurementResult.from_dict(data)
 
     # ── Delete ────────────────────────────────────────────────────
 

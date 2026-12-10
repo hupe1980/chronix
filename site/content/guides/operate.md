@@ -144,7 +144,7 @@ on a directory another chronix version wrote.
 $ chronixd inspect /var/lib/chronix
 /var/lib/chronix  not closed cleanly · generation 2
 
-holder    pid 75279 on gw-0042 · chronix 0.11.0 · opened 3 h ago
+holder    pid 75279 on gw-0042 · chronix 0.12.0 · opened 3 h ago
 formats   catalog ✓  segment ✓  wal ✓  series ✓
 series    5 · budget 1 000 000 (default)
 wal       2 files · 1 912 records to replay (3.4 MiB) · seq 88 121–90 032
@@ -163,10 +163,13 @@ The first line is the state:
 
 | State | Meaning |
 |---|---|
-| `in use` | A running process on this host has it open (`holder` names it) |
+| `in use` | The writer record names a running process on this host |
+| `erase pending` | A writable open completes a committed local erasure before serving data |
 | `closed cleanly` | The last process closed it; the next open replays nothing |
 | `not closed cleanly` | The last process stopped without closing; the next open replays the WAL records shown |
 | `state unknown` | The `LOCK` file names a process on another host — live there, or a copy taken while it ran |
+
+Read-only sessions take shared locks without writing holder records.
 
 A damaged file or one from another format generation is listed under
 `problems` by name, and the report continues. `next` says what to do.
@@ -180,6 +183,21 @@ A damaged file or one from another format generation is listed under
 Exit status is `0` when a report was printed, problems included, and `1` when
 the path is not a chronix data directory. From Rust, `chronix::inspect::inspect`
 returns the same report as a struct.
+
+## Decommission an embedded store
+
+Stop ingestion, release other database handles and SQL sessions, and call
+`db.erase()?` on the sole writable handle. A successful return covers the
+live local store. If an I/O error interrupts cleanup, correct the filesystem
+problem and reopen for writing. Chronix finishes a pending erase before WAL
+replay. A read-only open refuses a pending erase.
+
+Chronix owns the complete contents of its catalog, WAL, segment and spill
+directories. Keep application files and separate backups outside those trees.
+The stable `LOCK` file stays in place. A checkpoint, including one made with
+hard links on the same volume, remains independently readable. Include backups,
+exports and archived objects in the device owner's retention decision.
+[Embedded delete and drop](@/reference/rust-api.md#delete-and-drop).
 
 ## Upgrading and the on-disk format
 

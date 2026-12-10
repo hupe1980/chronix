@@ -23,6 +23,7 @@ target
 
 # Feedback for sibling crates (bug reports / feature requests; always internal — sent to their teams)
 *_FEEDBACK.md
+/FEEDBACK_*.md
 
 # macOS
 .DS_Store

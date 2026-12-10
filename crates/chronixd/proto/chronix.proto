@@ -169,7 +169,19 @@ message DropMeasurementRequest {
   string measurement = 1;
 }
 
-message DropMeasurementResponse {}
+message MeasurementRetirement {
+  uint64 segments_removed = 1;
+  uint64 segments_deferred = 2;
+  uint64 segments_failed = 3;
+  optional uint64 scheduled_for_ms = 4;
+}
+
+message DropMeasurementResponse {
+  oneof outcome {
+    MeasurementRetirement measurement = 1;
+    DeleteResponse series = 2;
+  }
+}
 
 // ── Server Metadata ────────────────────────────────────────────────────
 

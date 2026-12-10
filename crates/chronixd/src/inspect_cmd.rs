@@ -87,6 +87,15 @@ const WIDTH: usize = 80;
 #[must_use]
 pub fn render(r: &Inspection, budget_from_config: bool, now_ns: i64) -> String {
     let mut out = String::new();
+    if r.state == DirState::ErasePending {
+        let _ = writeln!(out, "{}  erase pending", r.path);
+        field(
+            &mut out,
+            "next",
+            "a writable open completes local erasure before serving data",
+        );
+        return out;
+    }
     let generation = r
         .formats
         .iter()

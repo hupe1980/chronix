@@ -132,6 +132,7 @@ impl Chronix {
     ///
     /// As [`sql`](Self::sql).
     pub async fn sql_async(&self, query: &str) -> Result<Vec<arrow::record_batch::RecordBatch>> {
+        self.check_open()?;
         let ctx = self.session_context();
         let df = crate::sql::sql_read_only(&ctx, query).await?;
         Ok(df.collect().await?)

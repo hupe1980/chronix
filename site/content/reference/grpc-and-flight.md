@@ -8,7 +8,7 @@ weight = 40
 
 ## gRPC API
 
-The gRPC service runs on a separate port (default `4243`). The proto
+The gRPC service runs on a separate port (default `8087`). The proto
 definition is in `crates/chronixd/proto/chronix.proto`.
 
 ### `ChronixService`
@@ -21,9 +21,14 @@ definition is in `crates/chronixd/proto/chronix.proto`.
 | `GetSchema` | Unary | Get measurement schema |
 | `ListMeasurements` | Unary | List all measurements with schemas |
 | `Delete` | Unary | Delete points matching predicates |
-| `DropMeasurement` | Unary | Drop an entire measurement |
+| `DropMeasurement` | Unary | Return the measurement retirement outcome or the namespace-scoped series delete outcome |
 | `ServerInfo` | Unary | Server metadata (version, uptime, stats) |
 | `ExecuteSql` | Unary | Execute SQL queries via DataFusion (streaming internally) |
+
+`DropMeasurementResponse.outcome` identifies the result. For `measurement`,
+check `segments_failed`, `segments_deferred`, and the presence of
+`scheduled_for_ms`. For `series`, check `segments_skipped` for a partial
+namespace-scoped delete.
 
 **Write timeout:** gRPC `Write` and `StreamWrite` enforce the same
 `write_timeout_secs` deadline. Timeouts surface as gRPC status
@@ -32,15 +37,15 @@ definition is in `crates/chronixd/proto/chronix.proto`.
 ### Example (grpcurl)
 
 ```bash
-grpcurl -plaintext -d '{"measurement":"cpu","points":[...]}' \
-  localhost:4243 chronix.ChronixService/Write
+grpcurl -plaintext -import-path crates/chronixd/proto -proto chronix.proto \
+  -d '{}' localhost:8087 chronix.v1.ChronixService/ServerInfo
 ```
 
 ---
 
 ## Flight SQL API
 
-Arrow Flight SQL service runs on a separate port (default `4244`).
+Arrow Flight SQL service runs on a separate port (default `8817`).
 Compatible with any Flight SQL client (e.g., Grafana Flight SQL plugin,
 JDBC/ODBC drivers, DBeaver).
 
@@ -75,7 +80,7 @@ materializing the entire result set in memory.
 ```python
 from adbc_driver_flightsql import dbapi
 
-conn = dbapi.connect("grpc://localhost:4244")
+conn = dbapi.connect("grpc://localhost:8817")
 cursor = conn.cursor()
 cursor.execute("SELECT * FROM cpu WHERE host = 'srv1' LIMIT 10")
 print(cursor.fetchall())

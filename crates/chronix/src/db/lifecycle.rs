@@ -32,7 +32,7 @@ impl super::Chronix {
     /// lost by a failed flush.
     #[must_use = "flush errors may indicate data not persisted"]
     pub fn flush(&self) -> Result<Vec<FlushResult>> {
-        self.ensure_writable("flush")?;
+        let _active = self.write_operation("flush")?;
         let start = std::time::Instant::now();
         self.check_open()?;
         let _gate = self.flush_gate.lock();
@@ -51,7 +51,9 @@ impl super::Chronix {
         // The floor is what the memtables say it is, so it can be raised
         // after a partial failure too: the failed shard's records are
         // still unflushed and still cap it.
-        self.raise_wal_floor_to_unflushed();
+        if let Err(e) = self.raise_wal_floor_to_unflushed() {
+            first_error.get_or_insert(e);
+        }
         self.shards.retire_idle_shards();
 
         histogram!("chronix_flush_duration_seconds").record(start.elapsed().as_secs_f64());
@@ -74,7 +76,7 @@ impl super::Chronix {
     ///
     /// The floor lives in the catalog because the active WAL file is never
     /// deleted; without it every open would replay that file in full.
-    pub(super) fn raise_wal_floor_to_unflushed(&self) {
+    fn raise_wal_floor_to_unflushed(&self) -> Result<()> {
         let floor = {
             let _no_writer_in_flight = self.write_epoch.write();
             match self.shards.min_unflushed_wal_seq() {
@@ -82,16 +84,11 @@ impl super::Chronix {
                 None => self.wal.current_sequence(),
             }
         };
-        if floor == 0 {
-            return;
+        if floor != 0 {
+            self.catalog.write().set_wal_floor(floor)?;
+            self.wal.truncate_before(floor)?;
         }
-        if let Err(e) = self.catalog.write().set_wal_floor(floor) {
-            warn!(error = %e, "Failed to record the WAL floor in the catalog");
-            return;
-        }
-        if let Err(e) = self.wal.truncate_before(floor) {
-            warn!(error = %e, "Failed to truncate WAL after flush");
-        }
+        Ok(())
     }
 
     /// Close the database, flushing all pending data.
@@ -108,19 +105,54 @@ impl super::Chronix {
         if self.closed.load(Ordering::Acquire) {
             return Ok(()); // Already closed
         }
-        // A read-only open wrote nothing and holds no lock, so closing it
-        // flushes, rotates and snapshots nothing either.
+        // A maintenance pass can itself read a batch. Let it finish before
+        // taking the exclusive gate that excludes all file reads below.
+        if !self.config.read_only {
+            self.stop_background_maintenance();
+        }
+        let _closing = self.close_gate.write();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if self.config.read_only {
+            self.lock.unlock()?;
             self.closed.store(true, Ordering::Release);
             info!("Chronix database closed (read-only)");
             return Ok(());
         }
 
         info!("Closing Chronix database");
+        {
+            let _gate = self.flush_gate.lock();
+            for shard_id in self.shards.shard_ids() {
+                self.flush_shard_in_pass(shard_id)?;
+            }
+            // All rows are in segments. Persist the replay floor, rotate,
+            // then prune the old WAL before returning the directory lock.
+            self.raise_wal_floor_to_unflushed()?;
+            self.wal.rotate()?;
+            self.raise_wal_floor_to_unflushed()?;
+        }
 
-        // Stop the maintenance thread first so no pass runs under a closing
-        // database. A close that runs *on* that thread — the last handle
-        // dropped there — must not join itself.
+        // Force catalog snapshot
+        let mut catalog = self.catalog.write();
+        catalog.force_snapshot()?;
+
+        // Sync WAL and release the periodic worker’s own writer handle.
+        self.wal.sync()?;
+        self.wal.shutdown_periodic_sync();
+
+        // A failed close can be retried under the existing lock. No other
+        // operating handle can pass the close gate while it is released.
+        self.lock.clear_record()?;
+        self.lock.unlock()?;
+        self.closed.store(true, Ordering::Release);
+
+        info!("Chronix database closed");
+        Ok(())
+    }
+
+    pub(super) fn stop_background_maintenance(&self) {
         self.stop_maintenance.store(true, Ordering::Release);
         self.wake_maintenance();
         let on_maintenance_thread = self
@@ -128,63 +160,13 @@ impl super::Chronix {
             .get()
             .is_some_and(|id| *id == std::thread::current().id());
         if !on_maintenance_thread {
-            let handle = self.maintenance_thread.lock().take();
-            if let Some(handle) = handle
+            let mut slot = self.maintenance_thread.lock();
+            if let Some(handle) = slot.take()
                 && handle.join().is_err()
             {
                 warn!("maintenance thread panicked");
             }
         }
-
-        {
-            let _gate = self.flush_gate.lock();
-            let mut any_failed = false;
-            for shard_id in self.shards.shard_ids() {
-                if let Err(e) = self.flush_shard(shard_id) {
-                    warn!(shard = %shard_id, error = %e, "Error flushing shard during close");
-                    any_failed = true;
-                }
-            }
-            // Everything is in segments now, so the floor reaches the newest
-            // record — including a delete record, which needs no replay
-            // because its tombstones live in the catalog. Then leave an
-            // *empty* active WAL file behind: rotate, and drop the file that
-            // held the flushed records, so the next open reads nothing.
-            self.raise_wal_floor_to_unflushed();
-            if !any_failed {
-                match self.wal.rotate() {
-                    Ok(()) => self.raise_wal_floor_to_unflushed(),
-                    Err(e) => warn!(error = %e, "Failed to rotate WAL during close"),
-                }
-            }
-        }
-
-        // Force catalog snapshot
-        let mut catalog = self.catalog.write();
-        catalog.force_snapshot()?;
-
-        // Sync WAL
-        self.wal.sync()?;
-
-        // Mark as closed only after everything has been persisted
-        // successfully, so a failed close can be retried.
-        self.closed.store(true, Ordering::Release);
-
-        // A closed database is not this process's any more: release the
-        // directory lock now rather than when the last handle drops, so
-        // `close()` followed by `open()` of the same directory works.
-        // An empty LOCK is how `inspect` tells a clean close from a crash.
-        if let Some(lock_file) = &self._lock_file {
-            if let Err(e) = lock_file.set_len(0).and_then(|()| lock_file.sync_data()) {
-                warn!(error = %e, "Failed to clear the database lock file's holder record");
-            }
-            if let Err(e) = fs2::FileExt::unlock(lock_file) {
-                warn!(error = %e, "Failed to release the database lock file");
-            }
-        }
-
-        info!("Chronix database closed");
-        Ok(())
     }
 
     /// Whether the database can accept writes at all, and why not.
@@ -202,7 +184,7 @@ impl super::Chronix {
     /// [`DbError::Closed`] or [`DbError::PersistentOverload`], with the reason.
     pub fn check_writable(&self) -> Result<()> {
         self.check_open()?;
-        self.ensure_writable("writing")?;
+        let _active = self.write_operation("writing")?;
         if self.wal.is_poisoned() {
             return Err(DbError::PersistentOverload {
                 reason: "the WAL writer is poisoned after a failed fsync; the \
@@ -221,17 +203,23 @@ impl super::Chronix {
         Ok(())
     }
 
-    /// Refuse `operation` on a database opened
-    /// [`read_only`](chronix_core::ChronixConfig::read_only).
-    pub(super) fn ensure_writable(&self, operation: &'static str) -> Result<()> {
+    /// Admit a local write until the directory closes. Public operations can
+    /// call one another (delete flushes, rollups backfill), so nested shared
+    /// guards must also succeed when close is waiting for its exclusive turn.
+    pub(crate) fn write_operation(
+        &self,
+        operation: &'static str,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let active = self.close_gate.read_recursive();
         if self.config.read_only {
             return Err(DbError::ReadOnly { operation });
         }
-        Ok(())
+        self.check_open()?;
+        Ok(active)
     }
 
     /// Check if the database is open.
-    pub(super) fn check_open(&self) -> Result<()> {
+    pub(crate) fn check_open(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(DbError::Closed);
         }
@@ -321,7 +309,7 @@ impl super::Chronix {
         &self,
         retention: std::time::Duration,
     ) -> Result<retention::RetentionResult> {
-        self.ensure_writable("enforcing retention")?;
+        let _active = self.write_operation("enforcing retention")?;
         let ns = i64::try_from(retention.as_nanos()).unwrap_or(i64::MAX);
         self.enforce_retention_inner(Some(ns))
     }
@@ -335,7 +323,7 @@ impl super::Chronix {
     /// Returns an error if the database is closed.
     #[must_use = "retention errors must be handled"]
     pub fn enforce_configured_retention(&self) -> Result<retention::RetentionResult> {
-        self.ensure_writable("enforcing retention")?;
+        let _active = self.write_operation("enforcing retention")?;
         let global = self
             .config
             .retention
@@ -705,7 +693,7 @@ impl super::Chronix {
     /// Returns an error if the database is closed or I/O fails.
     #[allow(clippy::too_many_lines)]
     pub fn compact(&self) -> Result<usize> {
-        self.ensure_writable("compaction")?;
+        let _active = self.write_operation("compaction")?;
         self.check_open()?;
 
         // Prevent concurrent compaction runs. If another thread
@@ -839,66 +827,77 @@ impl super::Chronix {
                 }
                 Ok(meta) => {
                     // Register the new compacted segment
-                    let segment_id = {
-                        let mut catalog = self.catalog.write();
-                        let seg_id = catalog.next_segment_id();
+                    let mut catalog = self.catalog.write();
+                    // A drop or retention may have retired an input while the
+                    // worker was merging it. Publishing the result would make
+                    // those rows visible again.
+                    let inputs: HashSet<_> =
+                        task.input_segments.iter().map(|e| e.segment_id).collect();
+                    let active = catalog
+                        .get_segments_for_shard(&task.shard_id)
+                        .iter()
+                        .filter(|e| {
+                            e.state == SegmentState::Active && inputs.contains(&e.segment_id)
+                        })
+                        .count();
+                    if active != inputs.len() {
+                        self.lock.unlink_segment_files(&task.output)?;
+                        continue;
+                    }
+                    let segment_id = catalog.next_segment_id();
 
-                        let col_stats: Vec<CatalogColumnStats> = match self.open_segment(&meta.path)
-                        {
-                            Ok(reader) => reader
-                                .column_metadata()
-                                .iter()
-                                .map(|cm| CatalogColumnStats {
-                                    name: cm.name.clone(),
-                                    data_type: cm.data_type,
-                                    role: cm.role,
-                                    decimal_scale: cm.decimal_scale,
-                                    stats: cm.stats.clone(),
-                                })
-                                .collect(),
-                            Err(e) => {
-                                warn!(
-                                    segment = %meta.path.display(),
-                                    error = %e,
-                                    "Could not read column stats for compacted segment"
-                                );
-                                Vec::new()
-                            }
-                        };
-
-                        let entry = SegmentCatalogEntry {
-                            segment_id: seg_id,
-                            shard_id: task.shard_id,
-                            measurement: task.input_segments[0].measurement.clone(),
-                            file: task.output.clone(),
-                            min_timestamp: meta.min_timestamp,
-                            max_timestamp: meta.max_timestamp,
-                            row_count: meta.row_count,
-                            series_count: meta.series_count,
-                            byte_size: meta.byte_size,
-                            row_group_count: meta.row_group_count,
-                            column_count: meta.column_count,
-                            column_stats: col_stats,
-                            state: SegmentState::Active,
-                        };
-                        // Output in, inputs out, tombstones retargeted — one
-                        // step, so a delete issued during the merge keeps
-                        // masking the rows the merge carried over.
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let inputs: Vec<chronix_core::SegmentId> =
-                            task.input_segments.iter().map(|s| s.segment_id).collect();
-                        catalog.complete_compaction(entry, &inputs, now_ms)?;
-                        // Keep the in-memory set in step with the catalog's.
-                        self.tombstones.write().extend_to_compaction_output(
-                            &inputs.iter().map(|i| i.0).collect::<Vec<_>>(),
-                            seg_id.0,
-                        );
-
-                        seg_id
+                    let col_stats: Vec<CatalogColumnStats> = match self.open_segment(&meta.path) {
+                        Ok(reader) => reader
+                            .column_metadata()
+                            .iter()
+                            .map(|cm| CatalogColumnStats {
+                                name: cm.name.clone(),
+                                data_type: cm.data_type,
+                                role: cm.role,
+                                decimal_scale: cm.decimal_scale,
+                                stats: cm.stats.clone(),
+                            })
+                            .collect(),
+                        Err(e) => {
+                            warn!(
+                                segment = %meta.path.display(),
+                                error = %e,
+                                "Could not read column stats for compacted segment"
+                            );
+                            Vec::new()
+                        }
                     };
+
+                    let entry = SegmentCatalogEntry {
+                        segment_id,
+                        shard_id: task.shard_id,
+                        measurement: task.input_segments[0].measurement.clone(),
+                        file: task.output.clone(),
+                        min_timestamp: meta.min_timestamp,
+                        max_timestamp: meta.max_timestamp,
+                        row_count: meta.row_count,
+                        series_count: meta.series_count,
+                        byte_size: meta.byte_size,
+                        row_group_count: meta.row_group_count,
+                        column_count: meta.column_count,
+                        column_stats: col_stats,
+                        state: SegmentState::Active,
+                    };
+                    // Output in, inputs out, tombstones retargeted — one
+                    // step, so a delete issued during the merge keeps
+                    // masking the rows the merge carried over.
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let inputs: Vec<chronix_core::SegmentId> =
+                        task.input_segments.iter().map(|s| s.segment_id).collect();
+                    catalog.complete_compaction(entry, &inputs, now_ms)?;
+                    // Keep the in-memory set in step with the catalog's.
+                    self.tombstones.write().extend_to_compaction_output(
+                        &inputs.iter().map(|i| i.0).collect::<Vec<_>>(),
+                        segment_id.0,
+                    );
 
                     // The writer already knows the compacted segment's
                     // series; persist them beside it before the old index
@@ -948,7 +947,11 @@ impl super::Chronix {
                     // masking the rows the merge carried over. Their bytes go
                     // now unless a scan snapshotted them first, in which case
                     // the next `gc()` finishes the job.
-                    self.reclaim_retired(&task.input_segments);
+                    self.reclaim_retired(
+                        &mut catalog,
+                        &task.input_segments,
+                        &mut Retired::default(),
+                    );
 
                     info!(
                         shard = %task.shard_id,
@@ -1023,167 +1026,125 @@ impl super::Chronix {
     ///
     /// The caller must hold no catalog or bloom lock.
     pub(crate) fn retire_segments(&self, entries: &[SegmentCatalogEntry]) -> Retired {
+        self.retire_segments_locked(&mut self.catalog.write(), entries)
+    }
+
+    pub(super) fn retire_segments_locked(
+        &self,
+        catalog: &mut chronix_engine::index::SegmentCatalog,
+        entries: &[SegmentCatalogEntry],
+    ) -> Retired {
         let mut out = Retired::default();
         if entries.is_empty() {
             return out;
         }
         let now_ms = super::unix_ms_now();
-        let segments_dir = self.segments_dir();
-        let mut to_unlink: Vec<std::path::PathBuf> = Vec::with_capacity(entries.len());
-
+        let mut marked = Vec::with_capacity(entries.len());
         {
-            let mut catalog = self.catalog.write();
             let mut blooms = self.blooms.write();
-
-            // The derived indexes go unconditionally and first: a retired
-            // segment is invisible to queries whether or not its bytes can go
-            // yet.
-            for entry in entries {
-                blooms.remove(&entry.segment_id.0);
-                self.tag_index.remove_segment(entry.segment_id);
-                self.segment_cache.invalidate_segment(entry.segment_id);
-            }
-
-            // One fsync for the whole retirement rather than one per segment:
-            // on flash-backed storage the fsync rate is the wear rate, and a
-            // retention pass expiring a day of shards is dozens of them.
+            // The durable marker serves both readers and I/O retries. Losing
+            // the name before a failed unlink would make the next drop return
+            // an empty success while the original file was still on disk.
             let synced = catalog.in_one_sync(|cat| {
                 for entry in entries {
-                    // Asked while the catalog write lock is held, so no reader
-                    // can take a lease between the answer and the unlink it
-                    // decides.
-                    if self.segment_leases.is_leased(entry.segment_id) {
-                        match cat.soft_delete_segment(entry.segment_id, now_ms) {
-                            // Not in the catalog any more: another pass took
-                            // it between this one's snapshot and its write
-                            // lock, so it is not this pass's to report.
-                            Ok(false) => {}
-                            Ok(true) => out.deferred += 1,
-                            Err(e) => {
-                                warn!(segment_id = ?entry.segment_id, error = %e, "retire: failed to mark a segment a reader still holds");
-                            }
+                    match cat.soft_delete_segment(entry.segment_id, now_ms) {
+                        Ok(true) => {
+                            blooms.remove(&entry.segment_id.0);
+                            self.tag_index.remove_segment(entry.segment_id);
+                            self.segment_cache.invalidate_segment(entry.segment_id);
+                            marked.push(entry);
                         }
-                        continue;
-                    }
-                    match cat.remove_segment(entry.segment_id) {
-                        // Already gone: another pass retired it between this
-                        // one's snapshot and its write lock. Not this pass's
-                        // segment to count, and not its file to unlink.
-                        Ok(None) => continue,
-                        Ok(Some(_)) => {}
+                        Ok(false) => {} // A concurrent pass already retired it.
                         Err(e) => {
-                            warn!(segment_id = ?entry.segment_id, error = %e, "retire: failed to remove catalog entry");
-                            continue;
+                            warn!(segment_id = ?entry.segment_id, error = %e, "failed to retire segment");
+                            out.failed += 1;
                         }
                     }
-                    to_unlink.push(entry.file.resolve(&segments_dir));
-                    out.removed += 1;
-                    out.bytes_freed += entry.byte_size;
                 }
                 Ok(())
             });
             if let Err(e) = synced {
-                warn!(error = %e, "retire: manifest sync failed — the files stay until the next pass");
-                return Retired::default();
+                warn!(error = %e, "retirement markers could not be synced; keeping segment files");
+                out.failed += marked.len();
+                return out;
             }
         }
 
-        // Only now: the catalog no longer names these paths, durably, so a
-        // crash here leaves a file nothing points at, which `open()` removes.
-        for path in &to_unlink {
-            Self::unlink_segment_files(path);
-        }
-
+        self.reclaim_retired(catalog, marked, &mut out);
         if out.deferred > 0 {
-            debug!(
-                segments = out.deferred,
-                "retire: segments held by a running scan — their files go on the next GC"
-            );
             counter!("chronix_segments_retired_awaiting_readers_total")
                 .increment(out.deferred as u64);
         }
         out
     }
 
-    /// Remove a segment's file and its series sidecar, tolerating a file that
-    /// is already gone.
-    fn unlink_segment_files(path: &std::path::Path) {
-        if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(path = %path.display(), error = %e, "failed to remove segment file");
-        }
-        if let Err(e) = chronix_engine::index::series_index::remove(path) {
-            warn!(path = %path.display(), error = %e, "failed to remove series index");
-        }
-    }
-
-    /// Unlink the files of segments the catalog has already retired, skipping
-    /// any a reader still holds.
-    ///
-    /// Returns the number of files removed.
-    fn reclaim_retired(&self, entries: &[SegmentCatalogEntry]) -> usize {
-        if entries.is_empty() {
-            return 0;
-        }
-        let segments_dir = self.segments_dir();
-        let mut to_unlink: Vec<std::path::PathBuf> = Vec::with_capacity(entries.len());
-        {
-            let mut catalog = self.catalog.write();
-            let synced = catalog.in_one_sync(|cat| {
-                for entry in entries {
-                    if self.segment_leases.is_leased(entry.segment_id) {
+    /// Finish previously synced retirement markers. Checkpoints may lease
+    /// retired segments too, so hold the catalog write lock through unlink.
+    fn reclaim_retired<'a>(
+        &self,
+        catalog: &mut chronix_engine::index::SegmentCatalog,
+        entries: impl IntoIterator<Item = &'a SegmentCatalogEntry>,
+        out: &mut Retired,
+    ) {
+        let synced = catalog.in_one_sync(|cat| {
+            for entry in entries {
+                if self.segment_leases.is_leased(entry.segment_id) {
+                    out.deferred += 1;
+                    continue;
+                }
+                let bytes = match self.lock.unlink_segment_files(&entry.file) {
+                    Ok(true) => entry.byte_size,
+                    Ok(false) => 0,
+                    Err(e) => {
+                        warn!(segment = %entry.file, error = %e, "failed to remove segment and sidecar");
+                        out.failed += 1;
                         continue;
                     }
-                    match cat.remove_segment(entry.segment_id) {
-                        Ok(None) => continue,
-                        Ok(Some(_)) => {}
-                        Err(e) => {
-                            warn!(segment_id = ?entry.segment_id, error = %e, "gc: failed to remove catalog entry");
-                            continue;
-                        }
+                };
+                match cat.remove_segment(entry.segment_id) {
+                    Ok(Some(_)) => {
+                        out.removed += 1;
+                        out.bytes_freed += bytes;
                     }
-                    to_unlink.push(entry.file.resolve(&segments_dir));
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(segment_id = ?entry.segment_id, error = %e, "failed to clear retirement marker");
+                        out.failed += 1;
+                    }
                 }
-                Ok(())
-            });
-            if let Err(e) = synced {
-                warn!(error = %e, "gc: manifest sync failed — the files stay until the next pass");
-                return 0;
             }
+            Ok(())
+        });
+        if let Err(e) = synced {
+            warn!(error = %e, "failed to sync cleared retirement markers");
+            out.failed += out.removed;
+            out.removed = 0;
+            out.bytes_freed = 0;
         }
-        for path in &to_unlink {
-            Self::unlink_segment_files(path);
-        }
-        to_unlink.len()
     }
 
-    /// Unlink the files of segments that were retired while a reader still
-    /// held them.
+    /// Retry retirement markers left by a leased file or a failed unlink.
     ///
-    /// Returns the number of segment files removed.
-    ///
-    /// A retirement pass — retention, a drop, archiving, a compaction's
-    /// inputs — takes a segment out of the catalog and unlinks it in one
-    /// step, unless a running scan has leased the path; then the entry is
-    /// marked [`SegmentState::SoftDeleted`], the rows are gone from every
-    /// query, and the bytes wait here for the reader to finish. This is a
-    /// step of every maintenance pass, so the wait is bounded by the
-    /// maintenance interval rather than by anything the reader does.
+    /// Returns the number of segments reclaimed. Files with active leases or
+    /// unresolved I/O errors remain marked for a later maintenance pass.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is closed.
+    /// Returns an error if the database is closed or catalog persistence fails.
     pub fn gc(&self) -> Result<usize> {
-        self.ensure_writable("garbage collection")?;
+        let _active = self.write_operation("garbage collection")?;
         self.check_open()?;
 
-        let retired: Vec<SegmentCatalogEntry> = {
-            let catalog = self.catalog.read();
-            catalog.retired_segments().into_iter().cloned().collect()
+        let removed = {
+            let mut catalog = self.catalog.write();
+            let retired: Vec<_> = catalog.retired_segments().into_iter().cloned().collect();
+            // A previous attempt may have returned a marker fsync error.
+            // Re-establish durability before acting on in-memory markers.
+            catalog.sync_manifest()?;
+            let mut out = Retired::default();
+            self.reclaim_retired(&mut catalog, &retired, &mut out);
+            out.removed
         };
-
-        let removed = self.reclaim_retired(&retired);
         if removed > 0 {
             counter!("chronix_gc_segments_deleted_total").increment(removed as u64);
             info!(
@@ -1247,30 +1208,12 @@ impl super::Chronix {
 
     /// Hard-delete measurements whose soft-delete TTL has elapsed.
     ///
-    /// Scans the catalog's pending-drop set and hard-deletes any entry whose
-    /// deadline is in the past. Each hard delete cancels its own pending-drop
-    /// entry once it has actually removed the data (`hard_delete_measurement`),
-    /// so a delete that fails part-way leaves the entry pending for the next
-    /// pass to retry rather than forgetting it.
-    ///
-    /// Returns the number of measurements hard-deleted.
-    ///
-    /// The deadline is measured against the same reference retention uses,
-    /// not the raw wall clock: see the comment in the body.
+    /// Returns the number of hard drops accepted. GC retries any leased files.
+    /// A failed drop remains pending and resumes on a later pass.
     pub fn gc_pending_measurement_drops(&self) -> Result<usize> {
-        self.ensure_writable("garbage collection")?;
-        // The same reference retention measures age from, for the same
-        // reason: this pass is irreversible, and a soft delete's whole
-        // purpose is to leave a window in which a mistake can be undone.
-        // Reading `SystemTime::now()` alone means one bad reading — a
-        // gateway with no battery-backed RTC, an NTP server handing out a
-        // date in the next century — closes that window instantly and
-        // destroys the data it existed to protect.
-        //
-        // The cost is retention's, stated the same way: a database that has
-        // stopped receiving data stops reclaiming this disk. That is the
-        // conservative direction for an undo window, and a live server's
-        // newest write is a moment old, so the clock decides in practice.
+        let _active = self.write_operation("garbage collection")?;
+        // Cap wall time at the newest data, as retention does. A clock jump
+        // on an offline device must not shorten the restore window.
         let reference_ns = retention::retention_reference(
             Self::now_ns(),
             self.newest_data_ns(
@@ -1298,12 +1241,31 @@ impl super::Chronix {
             return Ok(0);
         }
 
+        let mut dropped = 0;
         for measurement in &expired {
+            // Restore and a new drop may both have run since the snapshot.
+            // Recheck the deadline and claim this drop before unlinking.
+            let _pass = self.rollup_pass.write();
+            {
+                let mut catalog = self.catalog.write();
+                match catalog.pending_measurement_drops().get(measurement) {
+                    Some(&super::delete::HARD_DROP_STARTED) => catalog.sync_manifest()?,
+                    Some(deadline) if *deadline <= reference_ms => {
+                        catalog.set_measurement_pending_drop(
+                            measurement,
+                            super::delete::HARD_DROP_STARTED,
+                        )?;
+                    }
+                    _ => continue,
+                }
+            }
             info!(measurement, "GC: hard-deleting soft-deleted measurement");
-            self.hard_delete_measurement(measurement)?;
+            if self.hard_delete_measurement(measurement)?.segments_failed == 0 {
+                dropped += 1;
+            }
         }
 
-        Ok(expired.len())
+        Ok(dropped)
     }
 
     /// Restore a measurement that was soft-deleted but whose TTL hasn't
@@ -1318,12 +1280,18 @@ impl super::Chronix {
     /// Returns an error if the database is closed, or the manifest cannot be
     /// written.
     pub fn restore_measurement(&self, measurement: &str) -> Result<bool> {
-        self.ensure_writable("restoring a measurement")?;
+        let _active = self.write_operation("restoring a measurement")?;
         self.check_open()?;
-        let was_pending = self
-            .catalog
-            .write()
-            .cancel_measurement_pending_drop(measurement)?;
+        let _pass = self.rollup_pass.write();
+        let mut catalog = self.catalog.write();
+        // GC records an immediately due deadline before its first unlink.
+        // Partial hard deletion is irreversible, including across restart.
+        if catalog.pending_measurement_drops().get(measurement)
+            == Some(&super::delete::HARD_DROP_STARTED)
+        {
+            return Ok(false);
+        }
+        let was_pending = catalog.cancel_measurement_pending_drop(measurement)?;
         if was_pending {
             info!(measurement, "Measurement restored from soft-delete");
         }
@@ -1342,9 +1310,12 @@ impl super::Chronix {
     /// flush window, so the memtable is released only once every segment it
     /// produced is in the catalog. A failure at any step keeps the memtable
     /// frozen for the next attempt and removes the files of this attempt.
-    #[allow(clippy::too_many_lines)]
     pub fn flush_shard(&self, shard_id: ShardId) -> Result<Vec<FlushResult>> {
-        self.ensure_writable("flush")?;
+        let _active = self.write_operation("flush")?;
+        self.flush_shard_in_pass(shard_id)
+    }
+
+    fn flush_shard_in_pass(&self, shard_id: ShardId) -> Result<Vec<FlushResult>> {
         let shard_flush_start = std::time::Instant::now();
         let outcome = self.shards.flush_shard_with(shard_id, |results| {
             self.register_flushed(shard_id, results)
@@ -1517,6 +1488,8 @@ impl super::Chronix {
 pub(crate) struct Retired {
     /// Segments whose catalog entry and file are both gone.
     pub(crate) removed: usize,
+    /// Per-segment failures to retire the entry or remove its files.
+    pub(crate) failed: usize,
     /// Segments taken out of every query but whose file a running scan still
     /// holds. Unlinked by the next [`Chronix::gc`].
     pub(crate) deferred: usize,

@@ -129,7 +129,12 @@ async fn a_dropped_measurement_can_be_restored_within_the_grace_period() {
         .send()
         .await
         .expect("drop");
-    assert_eq!(dropped.status(), 204, "the drop must be accepted");
+    assert_eq!(dropped.status(), 200);
+    let report: serde_json::Value = dropped.json().await.expect("drop report");
+    assert_eq!(report["kind"], "measurement");
+    assert_eq!(report["segments_removed"], 0);
+    assert!(report["scheduled_for_ms"].is_u64());
+    assert_eq!(report["complete"], false);
 
     // A drop that leaves the data fully readable through its whole grace
     // period is not a drop: the listing and the query API must both treat
@@ -204,7 +209,10 @@ async fn without_a_grace_period_there_is_nothing_to_restore() {
         .send()
         .await
         .expect("drop");
-    assert_eq!(dropped.status(), 204);
+    assert_eq!(dropped.status(), 200);
+    let report: serde_json::Value = dropped.json().await.expect("drop report");
+    assert!(report["scheduled_for_ms"].is_null());
+    assert_eq!(report["complete"], true);
 
     let restored = client()
         .post(format!("{base}/api/v1/measurements/power/restore"))

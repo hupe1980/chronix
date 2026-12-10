@@ -30,6 +30,9 @@ use chronix_engine::segment::{self, SegmentError};
 use crate::db::{catalog_dir_of, segments_dir_of, wal_dir_of};
 use crate::error::{DbError, Result};
 
+/// Durable intent recorded on the stable writer lock before erasing a live store.
+pub(crate) const ERASE_INTENT: &[u8] = b"chronix: erase live store v1\n";
+
 /// The JSON document's schema identifier.
 pub const SCHEMA: &str = "chronix.inspect/1";
 
@@ -85,6 +88,8 @@ pub enum DirState {
         /// The process.
         holder: LockHolder,
     },
+    /// An erase was committed. Writable open completes it before replay.
+    ErasePending,
     /// The last process closed it: the next open replays nothing.
     ClosedCleanly,
     /// The last process stopped without closing it: the next open replays
@@ -239,13 +244,17 @@ pub struct Inspection {
 /// # Errors
 ///
 /// [`DbError::InvalidRequest`] if `path` holds neither `catalog/` nor
-/// `segments/`. Everything else — a damaged file, a foreign format
+/// `segments/` and has no pending erase. Everything else — a damaged file, a foreign format
 /// generation — is reported in [`Inspection::problems`].
 pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspection> {
     let dir = path.as_ref();
     let catalog_dir = catalog_dir_of(dir);
     let segments_dir = segments_dir_of(dir);
-    if !catalog_dir.is_dir() && !segments_dir.is_dir() {
+    let lock = dir.join("LOCK");
+    if !catalog_dir.is_dir()
+        && !segments_dir.is_dir()
+        && dir_state(&lock, 0) != DirState::ErasePending
+    {
         return Err(DbError::InvalidRequest(format!(
             "{} is not a chronix data directory (no catalog/ or segments/)",
             dir.display()
@@ -539,7 +548,7 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
     });
 
     // ── Who holds it ───────────────────────────────────────────────────
-    let state = dir_state(&dir.join("LOCK"), wal.records_above_floor);
+    let state = dir_state(&lock, wal.records_above_floor);
 
     Ok(Inspection {
         schema: SCHEMA,
@@ -582,18 +591,51 @@ pub(crate) fn live_holder(data_dir: &Path) -> Option<LockHolder> {
     }
 }
 
+/// LOCK records contain a pid, hostname, timestamp and version, or a short
+/// lifecycle marker. Treat a special file or an oversized record as unreadable.
+fn read_lock_record(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("LOCK is not a regular file"));
+    }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text)?;
+    if text.len() > 4096 {
+        return Err(std::io::Error::other("oversized LOCK record"));
+    }
+    Ok(text)
+}
+
 /// Read `LOCK` and decide whether its holder is still running.
 fn dir_state(lock: &Path, records_above_floor: u64) -> DirState {
-    let text = match std::fs::read_to_string(lock) {
+    let text = match read_lock_record(lock) {
         Ok(t) => t,
-        Err(_) => {
+        Err(e) => {
             return DirState::Unknown {
                 holder: None,
-                reason: "no LOCK file".to_owned(),
+                reason: format!("cannot read LOCK: {e}"),
             };
         }
     };
+    if text.as_bytes() == ERASE_INTENT {
+        return DirState::ErasePending;
+    }
     let Some(holder) = LockHolder::parse(&text) else {
+        if !text.is_empty() {
+            return DirState::Unknown {
+                holder: None,
+                reason: "unrecognized LOCK record".into(),
+            };
+        }
         // Empty: the last close emptied it. A WAL with records above the
         // floor contradicts that — a holder record lost to a power cut — and
         // the WAL is the one that decides what the next open does.

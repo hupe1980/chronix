@@ -90,14 +90,14 @@ series forever:
   series actually holds, so **writing to a deleted series re-creates it** —
   which is what re-provisioning a device under a recycled identifier looks
   like.
-- Re-ingesting *into* an interval that is still tombstoned stays masked, until
-  compaction materialises the delete. This is the same rule Prometheus and
-  InfluxDB apply.
+- A later backfill into the deleted interval is visible. A tombstone applies to
+  the segments in scope when Chronix issued the delete.
 
-Deletes are durable as soon as they return, and the rows leave the disk when
-compaction next rewrites the affected segments. A delete can also be
-**partial** — a segment that cannot be read is skipped — so anything acting on
-an erasure obligation must check the reported `segments_skipped` and retry.
+Chronix persists the tombstones before returning. Compaction reclaims the
+masked rows when it rewrites those segments. Check `segments_skipped` for
+unreadable segments before treating the scan as complete. For a device
+handover, call the embedded database's `erase()` method to remove live local
+files in one operation. [Delete and drop](@/reference/rust-api.md#delete-and-drop).
 
 ## Retention and Rollups
 

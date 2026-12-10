@@ -423,13 +423,16 @@ async fn grpc_drop_measurement() {
         .unwrap();
 
     // Drop
-    client
+    let report = client
         .drop_measurement(proto::DropMeasurementRequest {
             measurement: "to_drop".to_string(),
         })
         .await
         .unwrap();
 
+    assert!(
+        matches!(report.into_inner().outcome, Some(proto::drop_measurement_response::Outcome::Measurement(r)) if r.segments_removed == 1 && r.segments_failed == 0)
+    );
     // Verify it's gone
     let result = client
         .get_schema(proto::SchemaRequest {
@@ -1054,7 +1057,7 @@ async fn grpc_drop_measurement_only_drops_the_callers_series() {
     write_as(&mut client, "tenant-a", 1.0).await;
     write_as(&mut client, "tenant-b", 42.0).await;
 
-    client
+    let report = client
         .drop_measurement(as_tenant(
             proto::DropMeasurementRequest {
                 measurement: "cpu".to_string(),
@@ -1063,6 +1066,10 @@ async fn grpc_drop_measurement_only_drops_the_callers_series() {
         ))
         .await
         .unwrap();
+
+    assert!(
+        matches!(report.into_inner().outcome, Some(proto::drop_measurement_response::Outcome::Series(r)) if r.deleted == 1 && r.segments_skipped == 0)
+    );
 
     let mut stream = client
         .query(as_tenant(

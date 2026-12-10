@@ -134,7 +134,7 @@ fn a_restored_database_does_not_share_files_with_the_original() {
 
     // Delete everything from the copy and reclaim its files.
     let req = copy.delete_builder().measurement("cpu").build().unwrap();
-    copy.execute_delete(&req).unwrap();
+    assert!(copy.execute_delete(&req).unwrap().is_complete());
     copy.compact().unwrap();
     copy.gc().unwrap();
     copy.close().unwrap();
@@ -267,7 +267,7 @@ fn a_delete_survives_a_backup_and_restore() {
         .range(0, 99 * 1_000_000)
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(count(&db), 100);
     db.backup(&backup).unwrap();
     db.close().unwrap();

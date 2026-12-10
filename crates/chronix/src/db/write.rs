@@ -148,7 +148,7 @@ impl super::Chronix {
         field: &str,
         column_type: chronix_core::ColumnType,
     ) -> Result<()> {
-        self.ensure_writable("declaring a field")?;
+        let _active = self.write_operation("declaring a field")?;
         self.check_open()?;
         let actions = self.schema.declare_field(measurement, field, column_type)?;
         if !actions.is_empty() {
@@ -185,7 +185,7 @@ impl super::Chronix {
     /// The write path. `enforce_window` is the only difference between a
     /// live insert and a backfill.
     fn write_batch(&self, points: &[Point], enforce_window: bool) -> Result<InsertResult> {
-        self.ensure_writable("insert")?;
+        let _active = self.write_operation("insert")?;
         let start = std::time::Instant::now();
         self.check_open()?;
         if points.is_empty() {

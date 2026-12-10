@@ -45,10 +45,10 @@ keep          = 4                        # a day of history
 ```
 
 The maintenance thread takes these, beside the flush, compaction, rollup and
-retention passes. The first runs at startup. Each writes
-`<directory>/<timestamp>`; the oldest are removed once more than `keep`
-remain, and an unfinished run is removed on sight. A failed run leaves the
-existing checkpoints alone.
+retention passes. The first runs at startup. Each writes a timestamped directory. After
+a successful run, the scheduler prunes its oldest marked checkpoints down
+to `keep` and cleans up interrupted marked runs. An open reader defers pruning
+until a later pass. Manual backups and unmarked directories remain in place.
 
 Point `directory` at a **different volume** from `data_dir` if the aim is
 surviving that volume: on the same filesystem the segments are hard-linked,

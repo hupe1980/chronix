@@ -649,25 +649,37 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         // A measurement is shared between tenants, so under multi-tenancy
         // "drop" means "delete this namespace's series of it" — dropping the
         // measurement itself would take every tenant's data and the schema.
-        match scope {
+        use proto::drop_measurement_response::Outcome;
+        let outcome = match scope {
             None => {
-                tokio::task::spawn_blocking(move || db.drop_measurement(&name))
+                let report = tokio::task::spawn_blocking(move || db.drop_measurement(&name))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?
                     .map_err(|e| ServerError::Db(e).to_grpc_status())?;
+                Outcome::Measurement(proto::MeasurementRetirement {
+                    segments_removed: report.segments_removed as u64,
+                    segments_deferred: report.segments_deferred as u64,
+                    segments_failed: report.segments_failed as u64,
+                    scheduled_for_ms: report.scheduled_for_ms,
+                })
             }
             Some(ns) => {
                 let request =
                     crate::namespace::scoped_delete_request(&db, Some(&ns), &name, [], None)
                         .map_err(|e| e.to_grpc_status())?;
-                tokio::task::spawn_blocking(move || db.execute_delete(&request))
+                let report = tokio::task::spawn_blocking(move || db.execute_delete(&request))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?
                     .map_err(|e| ServerError::Db(e).to_grpc_status())?;
+                Outcome::Series(proto::DeleteResponse {
+                    deleted: report.series_tombstoned,
+                    segments_skipped: report.segments_skipped,
+                })
             }
-        }
-
-        Ok(Response::new(proto::DropMeasurementResponse {}))
+        };
+        Ok(Response::new(proto::DropMeasurementResponse {
+            outcome: Some(outcome),
+        }))
     }
 
     /// Server metadata.

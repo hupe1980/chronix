@@ -18,6 +18,7 @@ from chronix_client.models import (
     Point,
     QueryResult,
     DeleteResult,
+    DropMeasurementResult,
     ServerInfo,
     TimeRange,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "ConnectionError",
     "DeadlineExceeded",
     "DeleteResult",
+    "DropMeasurementResult",
     "FieldValue",
     "MeasurementInfo",
     "Point",

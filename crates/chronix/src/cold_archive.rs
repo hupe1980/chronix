@@ -191,7 +191,10 @@ impl Chronix {
         // pass retires the very segments it leased, and one holding its own
         // lease would defer its own reclamation for ever.
         // See `db::leases`.
-        let (groups, read_lease) = self.cold_groups(cutoff, config.max_objects_per_run);
+        let (groups, read_lease) = {
+            let _active = self.write_operation("archiving cold segments")?;
+            self.cold_groups(cutoff, config.max_objects_per_run)
+        };
         let more_pending = groups.len() >= config.max_objects_per_run;
         if groups.is_empty() {
             return Ok(ArchiveOutcome::default());
@@ -221,7 +224,11 @@ impl Chronix {
         for group in groups {
             // Encoding is CPU- and I/O-bound and holds no lock across an
             // await; the upload is network-bound and holds nothing at all.
-            let encoded = match self.encode_group(&group) {
+            let encoded = {
+                let _active = self.write_operation("archiving cold segments")?;
+                self.encode_group(&group)
+            };
+            let encoded = match encoded {
                 Ok(Some(encoded)) => encoded,
                 Ok(None) => {
                     // Every row in the group was deleted. There is nothing to
@@ -296,6 +303,7 @@ impl Chronix {
 
         drop(read_lease);
         if !archived.is_empty() {
+            let _active = self.write_operation("archiving cold segments")?;
             self.drop_archived(&archived, &mut outcome);
         }
 

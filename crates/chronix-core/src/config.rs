@@ -628,7 +628,7 @@ pub struct ChronixConfig {
     pub checkpoints: Checkpoints,
     /// Open the directory for queries only (default: `false`).
     ///
-    /// Nothing is created, locked or written: the WAL is replayed into memory
+    /// A shared lock excludes writers. The WAL is replayed into memory
     /// and left on disk, no maintenance thread starts, and every write is
     /// refused with `ReadOnly`. A directory a running process holds is
     /// refused too — query that process instead. For a directory copied off

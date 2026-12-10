@@ -231,7 +231,7 @@ fn a_dropped_measurement_leaves_its_tenant_s_table_list() {
     );
 
     // Dropping it is the other thing entirely.
-    db.drop_measurement("power").unwrap();
+    assert!(db.drop_measurement("power").unwrap().is_complete());
     assert!(
         db.measurement_names_in(Some("tenant-a")).is_empty(),
         "a dropped measurement is still listed for the tenant"

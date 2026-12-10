@@ -354,6 +354,7 @@ const HANDLE_SURFACE: &[&str] = &[
     "drop_detector",
     // lifecycle
     "close",
+    "erase",
     "open",
     "open_small",
     "open_with_pool",

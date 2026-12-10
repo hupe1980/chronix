@@ -6,18 +6,10 @@
 //! — retention, a measurement drop, cold-tier archiving, compaction — must not
 //! unlink a file such a reader can still open.
 //!
-//! **A segment leaves the catalog when its rows leave the database; its file is
-//! unlinked when the last reader that could open it is gone.** This is RocksDB's
-//! per-`Version` reference count and Prometheus's `pendingReaders`, sized for
-//! this engine: a count per segment id, incremented under the catalog read lock
-//! the reader already takes to snapshot and consulted under the write lock the
-//! retirement already takes, so there is no window in which a reader holds an
-//! uncounted path.
-//!
-//! A segment still leased when it is retired is marked
-//! [`SegmentState::SoftDeleted`](chronix_core::SegmentState) — invisible to every
-//! query from then on — and its file is unlinked by the next
-//! [`gc`](super::Chronix::gc), which every maintenance pass runs.
+//! A scan acquires leases under the catalog read lock. Under the corresponding
+//! write lock, retirement hides segments from new scans and checks their leases
+//! before unlinking. A later [`gc`](super::Chronix::gc) reclaims retired files
+//! after the last lease is released or a filesystem failure is corrected.
 
 use std::collections::HashMap;
 

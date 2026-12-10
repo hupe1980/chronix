@@ -40,7 +40,9 @@ use super::{BackupManifest, catalog_dir_of, segments_dir_of, unix_ms_now, wal_di
 use crate::error::{DbError, Result};
 
 /// Name of the marker written last, and the only proof a backup finished.
-const MANIFEST_NAME: &str = "backup_manifest.json";
+pub(super) const MANIFEST_NAME: &str = "backup_manifest.json";
+/// Only directories created by the scheduler are eligible for automatic pruning.
+pub(super) const SCHEDULED_MARKER: &str = ".chronix-scheduled-checkpoint";
 
 impl Chronix {
     /// Take a checkpoint of this database into `target_dir`.
@@ -69,7 +71,11 @@ impl Chronix {
     /// I/O fails.
     #[must_use = "backup errors indicate incomplete backup"]
     pub fn backup(&self, target_dir: &Path) -> Result<BackupManifest> {
-        self.ensure_writable("a backup")?;
+        self.backup_to(target_dir, false)
+    }
+
+    fn backup_to(&self, target_dir: &Path, scheduled: bool) -> Result<BackupManifest> {
+        let _active = self.write_operation("a backup")?;
         self.check_open()?;
 
         // A checkpoint into the database's own directory would place a file
@@ -104,7 +110,7 @@ impl Chronix {
         // tell from a metric that does not exist.
         let started = std::time::Instant::now();
         let checkpoint =
-            || -> Result<BackupManifest> { self.checkpoint_inner(target_dir, started) };
+            || -> Result<BackupManifest> { self.checkpoint_inner(target_dir, started, scheduled) };
         let result = checkpoint();
         if result.is_err() {
             metrics::counter!("chronix_backup_failures_total").increment(1);
@@ -116,6 +122,7 @@ impl Chronix {
         &self,
         target_dir: &Path,
         started: std::time::Instant,
+        scheduled: bool,
     ) -> Result<BackupManifest> {
         // 1. Every acknowledged write into a segment. This is what makes the
         //    checkpoint point well-defined and the WAL unnecessary.
@@ -123,6 +130,10 @@ impl Chronix {
 
         info!(target = %target_dir.display(), "Starting database checkpoint");
 
+        let destination_lock = super::erase::DirectoryLock::acquire(target_dir, false)?;
+        if scheduled {
+            destination_lock.mark_scheduled_checkpoint()?;
+        }
         let target_segments = segments_dir_of(target_dir);
         let target_catalog = catalog_dir_of(target_dir);
         std::fs::create_dir_all(&target_segments)?;
@@ -211,6 +222,7 @@ impl Chronix {
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| DbError::Internal(format!("manifest serialization: {e}")))?;
         std::fs::write(target_dir.join(MANIFEST_NAME), manifest_json)?;
+        destination_lock.clear_record()?;
 
         metrics::histogram!("chronix_backup_duration_seconds")
             .record(started.elapsed().as_secs_f64());
@@ -319,7 +331,11 @@ impl Chronix {
         // database behind is one an operator can act on.
         Self::verify(backup_dir, &manifest)?;
 
-        std::fs::create_dir_all(target_dir)?;
+        if let Some(parent) = target_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(target_dir)?;
+        let destination_lock = super::erase::DirectoryLock::acquire(target_dir, false)?;
         let copied = (|| -> Result<()> {
             // `segments/` is **linked**, for the same reason the checkpoint
             // links it: those files are immutable, so restoring a large
@@ -345,12 +361,14 @@ impl Chronix {
                     Self::copy_dir_recursive(&src, &dst)?;
                 }
             }
+            destination_lock.clear_record()?;
             Ok(())
         })();
         if let Err(e) = copied {
             // Half a database is worse than none: the next thing an operator
             // does is point a server at this path.
-            let _ = std::fs::remove_dir_all(target_dir);
+            destination_lock.begin_erasure()?;
+            destination_lock.finish_erasure()?;
             return Err(e);
         }
 
@@ -519,52 +537,60 @@ impl Chronix {
             .strftime("%Y%m%dT%H%M%SZ")
             .to_string();
         let target = root.join(&stamp);
-        if target.exists() {
+        if let Err(e) = std::fs::create_dir(&target) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
             // Two runs inside one second, which only happens if the interval
             // is absurd. Not an error: the previous one is current.
             return Ok(None);
         }
-        self.backup(&target)?;
+        self.backup_to(&target, true)?;
         Self::prune_checkpoints(root, settings.keep);
         Ok(Some(target))
     }
 
-    /// Keep the newest `keep` complete checkpoints under `root`.
-    ///
-    /// A directory without a manifest is not a checkpoint — it is a run that
-    /// did not finish — and is removed regardless of the count, because it
-    /// is the one thing in here that cannot be restored and it is
-    /// indistinguishable from a good one by name alone.
+    /// Keep the newest completed scheduled copies and clean up interrupted
+    /// runs. A manual backup or unrelated directory has no scheduler marker.
     fn prune_checkpoints(root: &Path, keep: usize) {
-        let Ok(entries) = std::fs::read_dir(root) else {
+        use cap_std::fs::Dir;
+        let Ok(parent) = Dir::open_ambient_dir(root, cap_std::ambient_authority()) else {
             return;
         };
-        let mut complete: Vec<PathBuf> = Vec::new();
+        let Ok(entries) = parent.entries() else {
+            return;
+        };
+        let mut complete = Vec::new();
+        let mut obsolete = Vec::new();
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
+            let name = PathBuf::from(entry.file_name());
+            let Ok(dir) = cap_fs_ext::DirExt::open_dir_nofollow(&parent, &name) else {
+                continue;
+            };
+            if !dir
+                .symlink_metadata(SCHEDULED_MARKER)
+                .is_ok_and(|m| m.is_file())
+            {
                 continue;
             }
-            if path.join(MANIFEST_NAME).exists() {
-                complete.push(path);
-            } else if let Err(e) = std::fs::remove_dir_all(&path) {
-                warn!(path = %path.display(), error = %e, "checkpoint: could not remove an unfinished run");
+            match dir.symlink_metadata(MANIFEST_NAME) {
+                Ok(metadata) if metadata.is_file() => complete.push(name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => obsolete.push(name),
+                _ => continue,
             }
         }
-        // The names are timestamps in a sortable format, so this is oldest
-        // first without reading any metadata.
         complete.sort();
-        let keep = keep.max(1);
-        if complete.len() <= keep {
-            return;
-        }
-        for path in &complete[..complete.len() - keep] {
-            match std::fs::remove_dir_all(path) {
-                Ok(()) => {
-                    tracing::debug!(path = %path.display(), "checkpoint: pruned");
-                }
+        complete.truncate(complete.len().saturating_sub(keep.max(1)));
+        for (name, unfinished) in obsolete
+            .iter()
+            .map(|name| (name, true))
+            .chain(complete.iter().map(|name| (name, false)))
+        {
+            match super::erase::DirectoryLock::prune_checkpoint(&parent, name, unfinished) {
+                Ok(()) => tracing::debug!(checkpoint = %name.display(), "checkpoint: pruned"),
+                Err(DbError::LockFailed { .. }) => (), // A later pass retries after the reader closes.
                 Err(e) => {
-                    warn!(path = %path.display(), error = %e, "checkpoint: could not prune");
+                    warn!(checkpoint = %name.display(), error = %e, "checkpoint: could not prune")
                 }
             }
         }
@@ -578,6 +604,32 @@ mod tests {
     use chronix_core::ChronixConfig;
 
     use super::*;
+
+    #[test]
+    fn pruning_preserves_manual_backups_unrelated_directories_and_live_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Chronix::open(ChronixConfig::small(tmp.path().join("live"))).unwrap();
+        let root = tmp.path().join("snapshots");
+        let old = root.join("20260101T000000Z");
+        db.backup_to(&old, true).unwrap();
+        db.backup_to(&root.join("20260102T000000Z"), true).unwrap();
+        let manual = root.join("manual");
+        db.backup(&manual).unwrap();
+        let unrelated = root.join("other");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("keep"), b"keep").unwrap();
+        let mut cfg = ChronixConfig::small(&old);
+        cfg.read_only = true;
+        let reader = Chronix::open(cfg).unwrap();
+        Chronix::prune_checkpoints(&root, 1);
+        assert!(old.is_dir());
+        reader.close().unwrap();
+        Chronix::prune_checkpoints(&root, 1);
+        assert!(!old.exists());
+        assert!(manual.join(MANIFEST_NAME).exists());
+        assert_eq!(std::fs::read(unrelated.join("keep")).unwrap(), b"keep");
+        db.close().unwrap();
+    }
 
     /// The lease a checkpoint takes is the one a retirement honours.
     ///

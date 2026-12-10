@@ -25,7 +25,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = &next.selection.label; // picked by cross-validation
     println!("{model} forecasts {:?} …", &next.result.values[..3]);
     db.close()?;
-    std::fs::remove_dir_all("./chronix-data")?;
     Ok(())
 }
 ```
@@ -105,6 +104,14 @@ The embedded build carries only what it names.
 | `chronixd` | `kafka`, `mqtt` | off | Ingestion connectors, pure Rust |
 | `chronixd` | `otlp` | off | OTLP trace export of the server's own spans |
 | `chronixd` | `object-store` | off | Periodic cold archiving |
+
+## Erasing an embedded database
+
+For a device handover, stop users of the store and call `db.erase()?` on the writable
+handle. Chronix removes its live local data under the directory lock, including the WAL
+and materialised rollups. Manage checkpoints, exports and remote copies separately.
+For a single measurement, inspect the outcome of `drop_measurement` to see which
+segments were removed, deferred or failed. [Rust API](https://hupe1980.github.io/chronix/reference/rust-api/#delete-and-drop).
 
 ## Documentation
 

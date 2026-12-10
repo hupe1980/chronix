@@ -388,9 +388,41 @@ async def test_get_schema(mock_api):
 
 @pytest.mark.asyncio
 async def test_drop_measurement(mock_api):
-    mock_api.delete("/api/v1/measurements/old").respond(status_code=200, json={})
+    mock_api.delete("/api/v1/measurements/old").respond(json={
+        "kind": "measurement", "segments_removed": 1, "segments_failed": 1,
+        "segments_deferred": 0, "scheduled_for_ms": None, "complete": False,
+    })
     async with ChronixClient(BASE) as c:
-        await c.drop_measurement("old")
+        result = await c.drop_measurement("old")
+        assert result.segments_failed == 1
+        assert not result.complete
+
+
+@pytest.mark.asyncio
+async def test_drop_measurement_scoped(mock_api):
+    mock_api.delete("/api/v1/measurements/shared").respond(json={
+        "kind": "series", "deleted": 2, "segments_skipped": 1, "complete": False,
+    })
+    async with ChronixClient(BASE) as c:
+        result = await c.drop_measurement("shared")
+        assert result.series_tombstoned == 2
+        assert not result.complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    {"kind": "series", "deleted": 2},
+    {"kind": "series", "deleted": 2, "segments_skipped": False},
+    {"kind": "series", "deleted": 2, "segments_skipped": -1},
+    {"kind": "series", "deleted": 2, "segments_skipped": 0, "complete": False},
+    {"kind": "measurement", "segments_removed": 1, "segments_failed": 0,
+     "segments_deferred": "0", "scheduled_for_ms": None},
+])
+async def test_drop_rejects_invalid_outcome(mock_api, body):
+    mock_api.delete("/api/v1/measurements/m").respond(json=body)
+    async with ChronixClient(BASE) as c:
+        with pytest.raises(ValueError):
+            await c.drop_measurement("m")
 
 
 @pytest.mark.asyncio

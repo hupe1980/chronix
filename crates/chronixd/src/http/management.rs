@@ -170,6 +170,24 @@ pub async fn declare_field_handler(
     Ok(Json(measurement_schema_to_info(&name, &schema)))
 }
 
+/// Result of a management drop in a single-tenant or namespaced store.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum MeasurementDropReport {
+    Measurement {
+        segments_removed: usize,
+        segments_deferred: usize,
+        segments_failed: usize,
+        scheduled_for_ms: Option<u64>,
+        complete: bool,
+    },
+    Series {
+        deleted: u64,
+        segments_skipped: u64,
+        complete: bool,
+    },
+}
+
 /// `DELETE /api/v1/measurements/:name` — drop a measurement.
 pub async fn drop_measurement_handler(
     State(state): State<AppState>,
@@ -186,12 +204,19 @@ pub async fn drop_measurement_handler(
     // tenant's data and the schema with it — it means "delete this
     // namespace's series of cpu". Without a scope there is one tenant and
     // the real drop is what was asked for.
-    match scope {
+    let report = match scope {
         None => {
-            tokio::task::spawn_blocking(move || db.drop_measurement(&measurement_name))
-                .await
-                .map_err(|e| ServerError::Internal(e.to_string()))?
-                .map_err(ServerError::Db)?;
+            let outcome =
+                tokio::task::spawn_blocking(move || db.drop_measurement(&measurement_name))
+                    .await
+                    .map_err(|e| ServerError::Internal(e.to_string()))??;
+            MeasurementDropReport::Measurement {
+                segments_removed: outcome.segments_removed,
+                segments_deferred: outcome.segments_deferred,
+                segments_failed: outcome.segments_failed,
+                scheduled_for_ms: outcome.scheduled_for_ms,
+                complete: outcome.is_complete(),
+            }
         }
         Some(ns) => {
             let request = crate::namespace::scoped_delete_request(
@@ -201,19 +226,18 @@ pub async fn drop_measurement_handler(
                 [],
                 None,
             )?;
-            tokio::task::spawn_blocking(move || db.execute_delete(&request))
+            let outcome = tokio::task::spawn_blocking(move || db.execute_delete(&request))
                 .await
-                .map_err(|e| ServerError::Internal(e.to_string()))?
-                .map_err(ServerError::Db)?;
+                .map_err(|e| ServerError::Internal(e.to_string()))??;
+            MeasurementDropReport::Series {
+                deleted: outcome.series_tombstoned,
+                segments_skipped: outcome.segments_skipped,
+                complete: outcome.is_complete(),
+            }
         }
-    }
-
-    tracing::info!(
-        measurement = %name,
-        "audit: measurement dropped"
-    );
-
-    Ok(StatusCode::NO_CONTENT)
+    };
+    tracing::info!(measurement = %name, outcome = ?report, "audit: measurement drop");
+    Ok(Json(report))
 }
 
 /// `POST /api/v1/measurements/{name}/restore` — undo a pending drop.

@@ -152,7 +152,7 @@ await client.write(
 | `explain(measurement, time_range)` | Explain query plan |
 | `list_measurements()` | List measurements |
 | `get_schema(measurement)` | Get column schema |
-| `drop_measurement(measurement)` | Drop measurement |
+| `drop_measurement(measurement)` | Return a `DropMeasurementResult` with segment counts and the soft-delete deadline, or a `DeleteResult` for the scoped namespace. Check `.complete`. |
 | `delete(measurement, time_range=None, *, tags)` | Delete data; returns a `DeleteResult` — check `.complete` |
 | `prom_query(query, *, time)` | PromQL instant query |
 | `prom_query_range(query, start, end, step)` | PromQL range query |

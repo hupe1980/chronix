@@ -600,15 +600,18 @@ impl WalWriter {
             };
 
             let shutdown = Arc::clone(&self.periodic_shutdown);
-            let writer = Arc::clone(self);
+            let writer = Arc::downgrade(self);
             let handle = std::thread::Builder::new()
                 .name("wal-periodic-sync".into())
                 .spawn(move || {
                     while !shutdown.load(Ordering::Relaxed) {
-                        std::thread::sleep(interval);
+                        std::thread::park_timeout(interval);
                         if shutdown.load(Ordering::Relaxed) {
                             break;
                         }
+                        let Some(writer) = writer.upgrade() else {
+                            break;
+                        };
                         if let Err(e) = writer.sync() {
                             tracing::warn!(error = %e, "periodic WAL fsync failed");
                         }
@@ -636,6 +639,7 @@ impl WalWriter {
         self.periodic_shutdown.store(true, Ordering::Relaxed);
         let mut guard = self.periodic_handle.lock();
         if let Some(handle) = guard.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -1121,7 +1125,10 @@ impl Drop for WalWriter {
             let _ = inner.writer.get_ref().sync_all();
             self.periodic_shutdown.store(true, Ordering::Relaxed);
             let mut guard = self.periodic_handle.lock();
-            if let Some(handle) = guard.take() {
+            if let Some(handle) = guard.take()
+                && handle.thread().id() != std::thread::current().id()
+            {
+                handle.thread().unpark();
                 let _ = handle.join();
             }
         }));

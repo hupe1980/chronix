@@ -315,6 +315,13 @@ impl Iterator for BatchStream<'_> {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let _active = self.db.close_gate.read_recursive();
+        if !self.done
+            && let Err(e) = self.db.check_open()
+        {
+            self.done = true;
+            return Some(Err(e));
+        }
         loop {
             if self.done {
                 return None;

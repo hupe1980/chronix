@@ -60,8 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 1. Delete a single series by exact tags ────────────────
     println!("─── 1. Delete series: requests{{host=web-3}} ───");
     let tags_map = tags! { "host" => "web-3", "env" => "production" };
-    db.delete_series("requests", &tags_map)?;
-    println!("   Deleted");
+    let outcome = db.delete_series("requests", &tags_map)?;
+    assert!(outcome.is_complete());
+    assert_eq!(outcome.series_tombstoned, 1);
 
     let batch = db.execute(&plan)?;
     assert_eq!(batch.num_rows(), 80, "one whole series (20 points) removed");
@@ -138,12 +139,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("─── 5. Drop measurement 'temp_metrics' ───");
     let has_before = db.schema("temp_metrics").is_some();
-    db.drop_measurement("temp_metrics")?;
+    let outcome = db.drop_measurement("temp_metrics")?;
+    assert!(outcome.is_complete(), "unfinished drop: {outcome:?}");
+    assert!(outcome.segments_removed > 0);
     let has_after = db.schema("temp_metrics").is_some();
     assert!(has_before && !has_after, "the drop removed the schema");
     println!("   Schema existed before: {has_before}, after: {has_after}");
 
-    db.close()?;
+    // Retire this temporary database, including its remaining requests and WAL.
+    db.erase()?;
     println!("\n✅ Done");
 
     Ok(())

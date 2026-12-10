@@ -1,6 +1,6 @@
 +++
-title = "Chronix — the time-series database you add with Cargo"
-description = "An embedded-first time-series database in pure Rust: forecasting and anomaly detection in the engine, exact decimals, and PromQL, InfluxDB, OTLP and Flight SQL."
+title = "Chronix — embedded time-series database for Rust"
+description = "Store and query time-series data with Chronix, an embedded Rust database with SQL, PromQL, rollups, forecasting and a server for Grafana."
 template = "index.html"
 insert_anchor_links = "none"
 
@@ -9,8 +9,8 @@ bare_title = true
 eyebrow = "Embedded time-series database · Rust"
 tagline = "The time-series database you add with Cargo."
 lede = """
-Chronix runs **inside your binary** — on a 512 MB gateway or behind Grafana — and
-stores exact decimals, forecasts demand and detects anomalies.
+Embed Chronix in a Rust application or run it as a server behind Grafana.
+Query readings with SQL or PromQL, build rollups and forecast demand.
 """
 
 # Zola highlights Markdown, not Tera, so code lives here and the template
@@ -54,7 +54,7 @@ curl localhost:8086/api/v1/chronix/sql \\
 title = "In your binary"
 stat = "under 25 MiB"
 stat_note = "peak heap for an hour of gateway ingest and rollups"
-body = "Store readings in a local directory with a crash-safe WAL. Background maintenance builds rollups and enforces retention."
+body = "Store readings locally, build rollups in the background and erase the live database when a device changes hands."
 href = "@/guides/run-on-a-gateway.md"
 more = "Run it on a gateway"
 
@@ -62,7 +62,7 @@ more = "Run it on a gateway"
 title = "Analytics in the engine"
 stat = "ARIMA · ETS · CUSUM"
 stat_note = "matched against statsmodels and scipy"
-body = "Forecasting with calibrated intervals, anomaly detection, and detectors you declare once — persisted and advanced by the store like a rollup. Callable from Rust, SQL and PromQL-backed dashboards."
+body = "Forecast with calibrated intervals or declare a detector that writes verdicts as new readings arrive."
 href = "@/guides/forecast-and-detect.md"
 more = "Forecast and detect"
 

@@ -537,7 +537,7 @@ fn drop_measurement_end_to_end() {
     db.flush().unwrap();
 
     // Drop cpu measurement
-    db.drop_measurement("cpu").unwrap();
+    assert!(db.drop_measurement("cpu").unwrap().is_complete());
 
     // cpu query returns empty
     let plan = db
@@ -575,7 +575,7 @@ fn delete_series_filters_query_results() {
 
     // Delete series for srv-1
     let del_tags = tags! { "host" => "srv-1", "region" => "us-east" };
-    db.delete_series("cpu", &del_tags).unwrap();
+    assert!(db.delete_series("cpu", &del_tags).unwrap().is_complete());
 
     // Query — only srv-2 should remain (5 points)
     let plan = db
@@ -608,7 +608,7 @@ fn drop_nonexistent_measurement_is_noop() {
     let db = Chronix::open(default_config(tmp.path())).unwrap();
 
     // Should not error
-    db.drop_measurement("nonexistent").unwrap();
+    assert!(db.drop_measurement("nonexistent").unwrap().is_complete());
     db.close().unwrap();
 }
 
@@ -878,7 +878,7 @@ fn delete_series_filters_flushed_segment_data() {
 
     // Delete srv-1 — data is in segments, not memtable
     let del_tags = tags! { "host" => "srv-1", "region" => "us-east" };
-    db.delete_series("cpu", &del_tags).unwrap();
+    assert!(db.delete_series("cpu", &del_tags).unwrap().is_complete());
 
     // Query — only srv-2 should remain
     let plan = db
@@ -928,7 +928,7 @@ fn delete_series_filters_both_memtable_and_segment_data() {
 
     // Delete srv-1 — should affect both segment and memtable data
     let del_tags = tags! { "host" => "srv-1", "region" => "us-east" };
-    db.delete_series("cpu", &del_tags).unwrap();
+    assert!(db.delete_series("cpu", &del_tags).unwrap().is_complete());
 
     let plan = db
         .query()
@@ -1098,6 +1098,108 @@ fn last_value_from_flushed_segments() {
 
 // ── Drop measurement cleans bloom files ────────────────────────────
 
+// 053-database-erasure/SR-001
+#[test]
+fn drop_measurement_reports_file_failures() {
+    // A directory occupying a file's name produces a deterministic unlink
+    // error on both Unix and Windows (including when run as root).
+    for ext in ["series", "csx"] {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(default_config(tmp.path())).unwrap();
+        db.insert(&cpu_point("srv-1", 1, 1.0)).unwrap();
+        db.flush().unwrap();
+        let path = walkdir(&tmp.path().join("segments"), ext).pop().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..2 {
+            let report = db.drop_measurement("cpu").unwrap();
+            assert_eq!(report.segments_failed, 1);
+            assert_eq!(report.segments_removed, 0);
+            assert!(!report.is_complete());
+        }
+        db.close().unwrap();
+        let db = Chronix::open(default_config(tmp.path())).unwrap();
+        let report = db.drop_measurement("cpu").unwrap();
+        assert_eq!(report.segments_failed, 1);
+        std::fs::remove_dir(path).unwrap();
+        let report = db.drop_measurement("cpu").unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.segments_removed, 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retirement_and_orphan_cleanup_refuse_linked_shards() {
+    let source = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let db = Chronix::open(default_config(source.path())).unwrap();
+    db.insert(&cpu_point("srv-1", 1, 1.0)).unwrap();
+    db.flush().unwrap();
+    let segment = walkdir(&source.path().join("segments"), "csx")
+        .pop()
+        .unwrap();
+    let shard = segment.parent().unwrap();
+    let moved = outside.path().join("sensor-data");
+    std::fs::rename(shard, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, shard).unwrap();
+    let unrelated = moved.join("neighbor.csx");
+    std::fs::write(&unrelated, b"preserve").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert_eq!(report.segments_failed, 1);
+    assert!(!report.is_complete());
+    db.close().unwrap();
+    let reopened = Chronix::open(default_config(source.path())).unwrap();
+    assert!(unrelated.is_file());
+    assert!(moved.join(segment.file_name().unwrap()).is_file());
+    assert_eq!(reopened.drop_measurement("cpu").unwrap().segments_failed, 1);
+}
+
+#[test]
+fn reopen_finishes_interrupted_unlink_before_checkpoint() {
+    let source = TempDir::new().unwrap();
+    let db = Chronix::open(default_config(source.path())).unwrap();
+    db.insert(&cpu_point("srv-1", 1, 1.0)).unwrap();
+    db.flush().unwrap();
+    let plan = db.query().measurement("cpu").build().unwrap();
+    let reader = db.execute_iter(&plan).unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert_eq!(report.segments_deferred, 1);
+    // Keep the lease through shutdown so a background collection cannot
+    // finish the marker before the interrupted state is constructed.
+    db.close().unwrap();
+    drop(reader);
+    // An interrupted retirement may leave just the marker, or the sidecar
+    // pending after a filesystem recovers its directory entries.
+    let segment = walkdir(&source.path().join("segments"), "csx")
+        .pop()
+        .unwrap();
+    std::fs::remove_file(segment).unwrap();
+    let reopened = Chronix::open(default_config(source.path())).unwrap();
+    let checkpoint = TempDir::new().unwrap();
+    let manifest = reopened.backup(checkpoint.path()).unwrap();
+    assert_eq!(manifest.segments, 0);
+    Chronix::verify_backup(checkpoint.path()).unwrap();
+    assert!(walkdir(&source.path().join("segments"), "series").is_empty());
+}
+
+// 053-database-erasure/SR-002
+#[test]
+fn delete_series_reports_unreadable_segments() {
+    let tmp = TempDir::new().unwrap();
+    let db = Chronix::open(default_config(tmp.path())).unwrap();
+    let point = cpu_point("srv-1", 1, 1.0);
+    db.insert(&point).unwrap();
+    db.flush().unwrap();
+    let segment = walkdir(&tmp.path().join("segments"), "csx").pop().unwrap();
+    std::fs::write(segment, b"unreadable segment").unwrap();
+    let report = db
+        .delete_series("cpu", &tags! { "host" => "srv-1", "region" => "us-east" })
+        .unwrap();
+    assert_eq!(report.segments_skipped, 1);
+    assert!(!report.is_complete());
+}
+
 #[test]
 fn drop_measurement_removes_series_index_sidecars() {
     let tmp = TempDir::new().unwrap();
@@ -1114,7 +1216,9 @@ fn drop_measurement_removes_series_index_sidecars() {
     assert!(bloom_count_before > 0, "Expected bloom files after flush");
 
     // Drop measurement
-    db.drop_measurement("cpu").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert_eq!(report.segments_removed, bloom_count_before);
+    assert!(report.is_complete());
 
     // Verify bloom files removed
     let bloom_count_after = walkdir(&segments_dir, "series").len();
@@ -1315,7 +1419,7 @@ fn tombstone_filtering_with_string_fields() {
     db.flush().unwrap();
 
     // Delete the series
-    db.delete_series("events", &tags_map).unwrap();
+    assert!(db.delete_series("events", &tags_map).unwrap().is_complete());
 
     // Query — all rows should be filtered out by tombstones
     let plan = db
@@ -1971,6 +2075,9 @@ fn soft_delete_and_restore_measurement() {
         .unwrap();
     let db = Chronix::open(config).unwrap();
 
+    assert!(db.drop_measurement("cpu").unwrap().is_complete());
+    assert!(!db.is_measurement_pending_drop("cpu"));
+
     // Insert data
     for i in 0..20 {
         db.insert(&cpu_point("srv", i * 1000, i as f64)).unwrap();
@@ -1987,7 +2094,9 @@ fn soft_delete_and_restore_measurement() {
     assert_eq!(db.execute(&plan).unwrap().num_rows(), 20);
 
     // Drop measurement (soft-delete due to TTL)
-    db.drop_measurement("cpu").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert!(report.scheduled_for_ms.is_some());
+    assert!(!report.is_complete());
     assert!(db.is_measurement_pending_drop("cpu"));
 
     // A "drop" that leaves the data fully readable for the whole grace
@@ -2032,28 +2141,35 @@ fn soft_delete_and_restore_measurement() {
 #[test]
 fn a_pending_measurement_drop_survives_a_restart() {
     let tmp = TempDir::new().unwrap();
-    let cfg = || {
+    let cfg = |ttl_seconds| {
         ChronixConfig::builder()
             .data_dir(tmp.path())
             .memtable_flush_threshold(1024 * 1024)
-            .soft_delete_ttl(Some(std::time::Duration::from_secs(3600)))
+            .soft_delete_ttl(Some(std::time::Duration::from_secs(ttl_seconds)))
             .build()
             .unwrap()
     };
 
-    let db = Chronix::open(cfg()).unwrap();
+    let db = Chronix::open(cfg(3600)).unwrap();
     for i in 0..10 {
         db.insert(&cpu_point("srv", i * 1000, i as f64)).unwrap();
     }
     db.flush().unwrap();
-    db.drop_measurement("cpu").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert!(report.scheduled_for_ms.is_some());
+    assert!(!report.is_complete());
     assert!(db.is_measurement_pending_drop("cpu"));
     db.close().unwrap();
 
     // Reopen: the pending drop, and the masking it causes, must both
     // still hold — not reset by the restart that a real deployment sees
     // every time it upgrades or is rescheduled.
-    let db = Chronix::open(cfg()).unwrap();
+    let db = Chronix::open(cfg(7200)).unwrap();
+    assert_eq!(
+        db.drop_measurement("cpu").unwrap(),
+        report,
+        "retry preserves the original deadline"
+    );
     assert!(
         db.is_measurement_pending_drop("cpu"),
         "a restart must not silently un-drop a measurement"
@@ -2073,6 +2189,43 @@ fn a_pending_measurement_drop_survives_a_restart() {
     assert_eq!(db.execute(&plan).unwrap().num_rows(), 10);
 
     db.close().unwrap();
+}
+
+#[test]
+fn an_interrupted_hard_drop_cannot_be_restored() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let tmp = TempDir::new().unwrap();
+    let mut config = default_config(tmp.path());
+    config.soft_delete_ttl = Some(Duration::ZERO);
+    let db = Chronix::open(config.clone()).unwrap();
+    // A recent point advances the retention clock beyond this zero-length TTL.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let ts = i64::try_from((now + Duration::from_secs(30)).as_nanos()).unwrap();
+    db.insert(&cpu_point("srv", ts, 1.0)).unwrap();
+    db.flush().unwrap();
+    let sidecar = walkdir(&tmp.path().join("segments"), "series")
+        .pop()
+        .unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    assert!(
+        db.drop_measurement("cpu")
+            .unwrap()
+            .scheduled_for_ms
+            .is_some()
+    );
+    assert_eq!(db.gc_pending_measurement_drops().unwrap(), 0);
+    let retry = db.drop_measurement("cpu").unwrap();
+    assert_eq!(retry.scheduled_for_ms, None);
+    assert_eq!(retry.segments_failed, 1);
+    assert!(!db.restore_measurement("cpu").unwrap());
+    db.close().unwrap();
+    let db = Chronix::open(config).unwrap();
+    assert!(!db.restore_measurement("cpu").unwrap());
+    std::fs::remove_dir(sidecar).unwrap();
+    assert_eq!(db.gc_pending_measurement_drops().unwrap(), 1);
+    assert!(!db.is_measurement_pending_drop("cpu"));
 }
 
 // ── Predicate Delete ───────────────────────────────────────────────
@@ -2288,7 +2441,9 @@ fn a_soft_deletes_grace_survives_a_clock_that_ran_ahead() {
     }
     db.flush().unwrap();
 
-    db.drop_measurement("cpu").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert!(report.scheduled_for_ms.is_some());
+    assert!(!report.is_complete());
     assert!(db.is_measurement_pending_drop("cpu"));
 
     std::thread::sleep(std::time::Duration::from_millis(10));

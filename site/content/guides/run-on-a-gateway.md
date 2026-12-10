@@ -4,7 +4,7 @@ description = "Fit Chronix on a 512 MB gateway: the small preset, memory budgets
 weight = 90
 +++
 
-Chronix runs on a 512 MB gateway with `Chronix::open_small` (or `[database]` settings to match). This guide explains what that preset sets, how to size memory, and what to expect from flash storage.
+Chronix runs on a 512 MB gateway with `Chronix::open_small` (or `[database]` settings to match). For a device handover, release other handles and call `db.erase()?` to remove its live local history. [Decommission an embedded store](@/guides/operate.md#decommission-an-embedded-store).
 
 ## Workload Profiles
 

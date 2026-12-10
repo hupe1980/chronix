@@ -1,6 +1,6 @@
 +++
 title = "Rust API"
-description = "A map of the chronix crate's public API onto docs.rs: opening a database, writing, querying, analytics, maintenance and errors."
+description = "Open and query an embedded Chronix database in Rust, inspect partial deletions, and erase a device’s live data under the writer lock."
 weight = 100
 aliases = ["/reference/embedded-api/"]
 +++
@@ -210,10 +210,11 @@ cardinality limit before any are committed.
 
 ### Delete and Drop
 
-Both delete entry points resolve to the same implementation:
-`delete_series(measurement, tags)` builds a `DeleteRequest` with the series'
-tags and calls `execute_delete`, so both flush first and both evict the
-last-value cache.
+`delete_series(measurement, tags)` selects one exact series. An empty tag map
+selects the untagged series. Use `execute_delete` to match a subset of tags
+across series or restrict the time range. Both return a `DeleteOutcome` with
+`series_tombstoned` and `segments_skipped`. Check `is_complete()` before
+acknowledging the delete. A skipped segment can still hold matching points.
 
 **A delete produces tombstones, and a tombstone is `{ series_canonical,
 time_range, segments }`:**
@@ -268,10 +269,22 @@ not misidentified as tags. Collision-proof canonical series keys
 (`measurement\0tag1=v1\0tag2=v2`) are computed per row and matched against the
 tombstone set. Supports both plain `Utf8` and dictionary-encoded
 (`Dictionary<Int32, Utf8>`) tag columns.
-- **`drop_measurement(measurement)`** — removes the measurement schema from the
-  `SchemaRegistry`, deletes all catalog entries, segment files (`.csx`), and
-  series sidecar files (`.series`) on disk, and clears the bloom filter
-  entries. This is an atomic, irreversible operation.
+
+**Dropping a measurement.** Inspect the returned `DropMeasurementOutcome`. A
+removed segment counts once both its data file and its series index are gone.
+A running scan can defer removal until GC. An I/O failure leaves work
+outstanding. With a soft-delete TTL, the outcome gives the deadline when the
+whole measurement becomes eligible for hard deletion. Retrying an immediate drop
+checks outstanding retirement markers. Check `is_complete()` before reporting
+that the files addressed by this call are gone.
+
+**Erasing a local database.** When decommissioning a device, stop its users,
+release readers, and call `db.erase()?` on the writable handle. This consumes
+the handle and removes the live local database, including the WAL, catalog,
+raw segments and materialised rollups. The operation holds the directory lock
+through cleanup. An empty lock file can remain. The caller manages independent
+checkpoints, exports and remote archives. Filesystem removal cannot certify
+physical media sanitization.
 
 ### Segment Lifecycle
 
@@ -281,24 +294,16 @@ Segments progress through three states tracked by `SegmentState`:
 |----------------|--------------------------------------------------|
 | `Active`       | Normal segment, readable by queries              |
 | `Compacting`   | Being processed by the compaction engine          |
-| `SoftDeleted`  | Retired, and still on disk because a running read holds it |
+| `SoftDeleted`  | Retired from queries and awaiting physical cleanup |
 
-**A segment leaves the catalog when its rows leave the database; its file is
-unlinked when the last reader that could open it is gone.** Retention, a
-measurement drop, cold-tier archiving and a compaction's inputs all retire
-segments through one path, which removes the catalog entry, clears the derived
-indexes and unlinks the file — in one manifest transition, fsynced once, with
-the unlink after the sync so a crash can only ever leave a file nothing points
-at.
+A scan leases the segments it will read. Retirement marks them in the catalog
+so that new queries skip them. Chronix can unlink a retired segment and its
+sidecar once all leases are released. A durable retirement marker lets GC
+retry after an I/O failure. Maintenance runs GC automatically.
 
-A scan is lazy: it snapshots the catalog and opens each segment when it reaches
-it, so it holds a **lease** on that snapshot for its lifetime. A retirement
-that finds a leased segment marks it `SoftDeleted` instead — invisible to every
-query from that moment, its rows gone, its bytes waiting for `gc()`, which runs
-on every maintenance pass. `Chronix::statistics().leased_segments` reports how
-many segments a running read is holding, and
-`RetentionResult::segments_awaiting_readers` how many a pass had to defer;
-`bytes_freed` counts only what was actually unlinked.
+`Chronix::statistics().leased_segments` reports how many segments running reads
+hold. `RetentionResult::segments_awaiting_readers` counts those deferred by a
+retention pass.
 
 All query paths (`execute()`, `execute_stream()`, `execute_iter()`,
 `last_value()`) filter out retired segments via

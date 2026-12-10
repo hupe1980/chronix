@@ -93,7 +93,7 @@ for pair in "default_http_addr:HTTP" "default_grpc_addr:gRPC" "default_flight_ad
   fi
 done
 # Ports the docs used to claim, none of which the server has ever bound.
-if grep -rnE '\b(4242|5555|5556|5557)\b' $PUBLISHED 2>/dev/null; then
+if grep -rnE '\b(4242|4243|4244|5555|5556|5557)\b' $PUBLISHED 2>/dev/null; then
   note "documentation references a port the server does not listen on"
 fi
 

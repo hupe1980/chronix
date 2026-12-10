@@ -163,11 +163,17 @@ fn build_session_context(db: &Arc<Chronix>, namespace: Option<String>) -> Sessio
     // Configure RuntimeEnv with spill-to-disk and a bounded
     // memory pool so that large GROUP BY / ORDER BY queries spill instead
     // of OOM-killing the process.
-    let spill_dir = db.spill_dir();
+    // A session owns its random spill subdirectory from construction. After
+    // close the previous directory belongs to another opener; detached
+    // sessions can never create a fresh spill there.
+    let _active = db.close_gate.read_recursive();
+    let disk_mode = if db.check_open().is_ok() {
+        DiskManagerMode::Directories(vec![db.spill_dir()])
+    } else {
+        DiskManagerMode::Disabled
+    };
     let runtime_env = RuntimeEnvBuilder::new()
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![spill_dir])),
-        )
+        .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(disk_mode))
         .with_memory_pool(Arc::new(FairSpillPool::new(config.per_query_memory_limit)))
         .build_arc()
         .expect("failed to build DataFusion RuntimeEnv");

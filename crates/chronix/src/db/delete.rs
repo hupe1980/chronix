@@ -11,46 +11,60 @@ use chronix_engine::index::SegmentCatalogEntry;
 #[cfg(feature = "streaming")]
 use chronix_streaming::cdc::CdcEvent;
 
-use crate::delete::{DeleteBuilder, DeleteOutcome, DeleteRequest};
+use crate::delete::{DeleteBuilder, DeleteOutcome, DeleteRequest, DropMeasurementOutcome};
 use crate::error::{DbError, Result};
 
+/// A pending drop with this deadline has started irreversible reclamation.
+pub(super) const HARD_DROP_STARTED: u64 = 0;
+
 impl super::Chronix {
-    /// Drop an entire measurement and all its data.
+    /// Drop a measurement and report the disposition of its segments.
     ///
-    /// This removes:
-    /// * All on-disk segments for the measurement
-    /// * The measurement schema from the catalog and registry
-    /// * Bloom filters for the dropped segments
-    /// * Time-index entries for the dropped segments
+    /// An immediate drop flushes buffered rows, retires segment/sidecar pairs,
+    /// and clears the measurement schema and derived indexes. A running scan
+    /// keeps its leased files until garbage collection can reclaim them. A
+    /// failed unlink stays tracked for retry. With a soft-delete TTL, the
+    /// measurement is hidden and the outcome carries its collection deadline.
     ///
-    /// In-flight memtable data is flushed first so that all data is in
-    /// segments before removal.  The cardinality tracker (`known_series`)
-    /// is cleared to reflect the reduced series universe — it will be
-    /// lazily rebuilt by subsequent inserts.
+    /// This describes the work of this call. For a database handoff, use
+    /// [`erase`](Self::erase) to remove the local database under its writer lock.
     ///
     /// # Errors
     ///
     /// Returns an error if the database is closed, flush fails, or
-    /// segment deletion encounters an I/O error.
-    pub fn drop_measurement(&self, measurement: &str) -> Result<()> {
-        self.ensure_writable("dropping a measurement")?;
+    /// schema persistence fails. Per-segment failures, leased files and a
+    /// configured soft-delete grace period are reported in the outcome.
+    pub fn drop_measurement(&self, measurement: &str) -> Result<DropMeasurementOutcome> {
+        let _active = self.write_operation("dropping a measurement")?;
+        let _pass = self.rollup_pass.write();
         self.check_open()?;
 
-        // When soft_delete_ttl is configured, mark the measurement
-        // as pending deletion instead of immediately removing data.
-        // The background GC pass will hard-delete it after the TTL elapses.
-        //
-        // Persisted in the catalog manifest, not an in-memory map: the same
-        // fix as a tombstone — an in-memory-only pending drop is
-        // undone by every restart, which silently un-drops a measurement an
-        // operator was told was gone and forgets the deadline that was
-        // supposed to reclaim its disk.
         if let Some(ttl) = self.config.soft_delete_ttl {
+            let mut catalog = self.catalog.write();
+            if let Some(&deadline_ms) = catalog.pending_measurement_drops().get(measurement) {
+                // A failed sync can leave a pending marker in memory. Confirm
+                // durability before acknowledging the original deadline.
+                catalog.sync_manifest()?;
+                if deadline_ms == HARD_DROP_STARTED {
+                    drop(catalog);
+                    return self.hard_delete_measurement(measurement);
+                }
+                return Ok(DropMeasurementOutcome {
+                    scheduled_for_ms: Some(deadline_ms),
+                    ..Default::default()
+                });
+            }
+            if catalog.get_schema(measurement).is_none()
+                && catalog.segments_for_measurement(measurement).is_empty()
+            {
+                return Ok(DropMeasurementOutcome::default());
+            }
             let now_ms = super::unix_ms_now();
-            let deadline_ms = now_ms + ttl.as_millis() as u64;
-            self.catalog
-                .write()
-                .set_measurement_pending_drop(measurement, deadline_ms)?;
+            let deadline_ms = now_ms
+                .saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX))
+                .max(1);
+            catalog.set_measurement_pending_drop(measurement, deadline_ms)?;
+            drop(catalog);
             info!(
                 measurement,
                 deadline_ms,
@@ -58,48 +72,53 @@ impl super::Chronix {
                 "Measurement marked for soft-delete; will be hard-deleted after TTL"
             );
 
-            // Emit CDC event so subscribers know about the pending drop.
             #[cfg(feature = "streaming")]
             self.cdc_bus.publish(CdcEvent::MeasurementDropped {
                 measurement: measurement.to_string(),
                 seq: 0,
             });
 
-            return Ok(());
+            return Ok(DropMeasurementOutcome {
+                scheduled_for_ms: Some(deadline_ms),
+                ..Default::default()
+            });
         }
 
-        // Original hard-delete path (soft_delete_ttl = None).
         self.hard_delete_measurement(measurement)
     }
 
-    /// Internal hard-delete implementation for a measurement.
-    ///
-    /// Flushes memtables, retires every segment of the measurement, and
-    /// clears the catalog, schema, indexes and caches. Used by the immediate
-    /// `drop_measurement`
-    pub(super) fn hard_delete_measurement(&self, measurement: &str) -> Result<()> {
-        // 1. Flush all shards so memtable data lands in segments
+    /// Reclaim a measurement while the caller holds the rollup pass lock.
+    pub(super) fn hard_delete_measurement(
+        &self,
+        measurement: &str,
+    ) -> Result<DropMeasurementOutcome> {
         self.flush()?;
 
-        // 2. Collect segment IDs for this measurement
-        let entries: Vec<SegmentCatalogEntry> = {
-            let catalog = self.catalog.read();
-            catalog
+        // Snapshot and retire under the same lock as compaction's catalog
+        // swap, so a replacement segment cannot slip between those steps.
+        let retired = {
+            let mut catalog = self.catalog.write();
+            let entries: Vec<_> = catalog
                 .segments_for_measurement(measurement)
                 .into_iter()
                 .cloned()
-                .collect()
+                .collect();
+            self.retire_segments_locked(&mut catalog, &entries)
         };
-
-        // 3. Retire every segment of the measurement — the same path
-        //    retention, compaction and archiving take, so a scan already
-        //    holding one of these paths keeps its answer and the file goes on
-        //    the next GC instead.
-        self.retire_segments(&entries);
+        let outcome = DropMeasurementOutcome {
+            segments_removed: retired.removed,
+            segments_deferred: retired.deferred,
+            segments_failed: retired.failed,
+            scheduled_for_ms: None,
+        };
+        // A catalog failure may have left an active segment. Preserve its
+        // schema and any pending TTL drop so callers and GC can retry.
+        if outcome.segments_failed > 0 {
+            return Ok(outcome);
+        }
 
         {
             let mut catalog = self.catalog.write();
-            // 4. Remove schema from catalog
             catalog.remove_schema(measurement)?;
 
             // Cancel any pending soft-delete: this *is* the hard delete it
@@ -109,14 +128,9 @@ impl super::Chronix {
             catalog.cancel_measurement_pending_drop(measurement)?;
         }
 
-        // 5. Remove schema from in-memory registry
         let _ = self.schema.remove(measurement);
 
-        // 6. Reset cardinality tracker.
-        //
-        // Selectively remove only series belonging to the dropped measurement.
-        // Canonical forms are prefixed with `measurement\0`, so `starts_with`
-        // is unambiguous (NUL cannot appear in measurement or tag names).
+        // A NUL separates the measurement from the rest of each canonical key.
         {
             let prefix = format!("{measurement}\0");
             self.known_series
@@ -124,68 +138,54 @@ impl super::Chronix {
             self.recount_namespace_series();
         }
 
-        // 7. Forget the measurement in the namespace index.
-        //
-        // That index answers "may this namespace see this measurement", and a
-        // dropped measurement exists for nobody. It follows the *measurement*
-        // rather than its rows on purpose: retention emptying a measurement
-        // must leave the table resolvable, or a tenant whose sensor went quiet
-        // for longer than the retention window gets a planning error where an
-        // empty result belongs.
         self.namespace_measurements.retain(|_, set| {
             set.remove(measurement);
             !set.is_empty()
         });
 
-        // 8. Evict the measurement from the last-value cache. The
-        //    per-segment indexes went with the retirement in step 3.
         self.lvc.evict_measurement(measurement);
 
-        info!(measurement, segments = entries.len(), "Measurement dropped");
+        info!(measurement, ?outcome, "Measurement dropped");
 
-        // Emit CDC event for subscribers (seq auto-assigned by publish)
         #[cfg(feature = "streaming")]
         self.cdc_bus.publish(CdcEvent::MeasurementDropped {
             measurement: measurement.to_string(),
             seq: 0,
         });
 
-        Ok(())
+        Ok(outcome)
     }
 
     /// Delete every stored point of one series.
     ///
-    /// "Every stored point" is meant literally, and the distinction matters:
-    /// the tombstone's upper bound is resolved to the newest timestamp the
-    /// series actually has, so a point written *afterwards* re-creates the
-    /// series rather than disappearing into a standing delete. Re-provisioning
-    /// a device under an identifier that had once been deleted is the ordinary
-    /// case here.
+    /// A later write can re-create the series.
     ///
-    /// This delegates to [`execute_delete`](Self::execute_delete) rather than
-    /// repeating it, so both paths flush first and both evict the last-value
-    /// cache.
+    /// Tags identify the complete series key. An empty map selects the untagged
+    /// series. Use [`execute_delete`](Self::execute_delete) for tag predicates.
     ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or the delete fails.
-    pub fn delete_series(&self, measurement: &str, tags: &BTreeMap<String, String>) -> Result<()> {
-        self.ensure_writable("deleting")?;
+    pub fn delete_series(
+        &self,
+        measurement: &str,
+        tags: &BTreeMap<String, String>,
+    ) -> Result<DeleteOutcome> {
+        let _active = self.write_operation("deleting")?;
         // Validated here rather than only inside the CDC event: a tag set the
         // canonical form cannot represent is a bad request whether or not
         // anybody is subscribed.
         let key = SeriesKey::new(measurement.to_string(), tags.clone())
             .map_err(|e| DbError::InvalidRequest(format!("invalid series key: {e}")))?;
-        #[cfg(not(feature = "streaming"))]
-        let _ = &key;
 
+        let _writer = self.rollup_pass.read();
         let req = DeleteRequest {
             measurement: measurement.to_string(),
             tag_filters: tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             time_start: None,
             time_end: None,
         };
-        self.execute_delete(&req)?;
+        let outcome = self.execute_delete_in_pass(&req, Some(&key))?;
 
         #[cfg(feature = "streaming")]
         self.cdc_bus.publish(CdcEvent::SeriesDeleted {
@@ -195,7 +195,7 @@ impl super::Chronix {
             seq: 0,
         });
 
-        Ok(())
+        Ok(outcome)
     }
 
     /// Reclaim tombstones that can no longer mask anything.
@@ -213,9 +213,9 @@ impl super::Chronix {
     ///
     /// Returns the number of tombstones reclaimed.
     pub fn gc_tombstones(&self) -> usize {
-        if self.config.read_only {
+        let Ok(_active) = self.write_operation("reclaiming tombstones") else {
             return 0;
-        }
+        };
         let removed = {
             let mut catalog = self.catalog.write();
             match catalog.reclaim_tombstones() {
@@ -268,11 +268,7 @@ impl super::Chronix {
     /// series actually has, so the delete covers exactly the data that exists
     /// and a later write re-creates the series.
     ///
-    /// The delete is durable before this returns: the resolved tombstones are
-    /// appended to the catalog manifest and fsynced. They are logged to the
-    /// data WAL as well, so a point-in-time restore replays them, but the
-    /// catalog is what makes the delete survive a restart — the data WAL is
-    /// truncated once the memtable it covers has been flushed.
+    /// Chronix persists resolved tombstones in the catalog manifest before returning.
     ///
     /// # Errors
     ///
@@ -281,12 +277,16 @@ impl super::Chronix {
     #[must_use = "delete errors must be handled"]
     pub fn execute_delete(&self, req: &DeleteRequest) -> Result<DeleteOutcome> {
         let _writer = self.rollup_pass.read();
-        self.execute_delete_in_pass(req)
+        self.execute_delete_in_pass(req, None)
     }
 
     /// The caller holds the rollup pass gate for a correction or a refresh.
-    pub(super) fn execute_delete_in_pass(&self, req: &DeleteRequest) -> Result<DeleteOutcome> {
-        self.ensure_writable("deleting")?;
+    pub(super) fn execute_delete_in_pass(
+        &self,
+        req: &DeleteRequest,
+        exact_series: Option<&SeriesKey>,
+    ) -> Result<DeleteOutcome> {
+        let _active = self.write_operation("deleting")?;
         self.check_open()?;
 
         // Flush all memtables so series not yet on disk are included in the scan.
@@ -318,6 +318,13 @@ impl super::Chronix {
         // window. That is the resolved upper bound for an unranged delete.
         let mut matched: BTreeMap<String, (SeriesKey, i64)> = BTreeMap::new();
 
+        let mut record_match = |key: SeriesKey, ts: i64| {
+            matched
+                .entry(key.canonical_form().to_owned())
+                .and_modify(|(_, max_ts)| *max_ts = (*max_ts).max(ts))
+                .or_insert((key, ts));
+        };
+
         // Every segment scanned, including those that matched nothing: the
         // tombstone is reclaimable only once all of them have been rewritten,
         // and a segment that was skipped must keep it alive.
@@ -329,6 +336,11 @@ impl super::Chronix {
         let mut segments_skipped: u64 = 0;
 
         let segments_dir = self.segments_dir();
+        let tag_refs: Vec<(&str, &str)> = req
+            .tag_filters
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         for entry in &entries {
             scanned_segments.push(entry.segment_id.0);
 
@@ -354,12 +366,17 @@ impl super::Chronix {
                 continue;
             }
 
-            // Build tag filter refs
-            let tag_refs: Vec<(&str, &str)> = req
-                .tag_filters
+            // The segment records each column's role. A string field with the
+            // requested name must never satisfy a tag predicate.
+            let tag_names: Vec<_> = reader
+                .column_metadata()
                 .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .filter(|col| col.role == chronix_engine::segment::metadata::roles::TAG)
+                .map(|col| col.name.as_str())
                 .collect();
+            if tag_refs.iter().any(|(name, _)| !tag_names.contains(name)) {
+                continue;
+            }
 
             let filtered = chronix_query::filter::filter_batch(&batch, start, end, &tag_refs)?;
 
@@ -367,24 +384,18 @@ impl super::Chronix {
                 continue;
             }
 
-            // Tombstone all matching series hashes — use schema registry
-            // to identify actual tag columns (not just Utf8 fields).
-            let tags_col_names: Vec<String> = self
-                .schema(measurement)
-                .map(|ms| ms.tag_names().into_iter().map(String::from).collect())
-                .unwrap_or_else(|| {
-                    // Fallback: infer from Utf8 columns if schema is missing
-                    filtered
-                        .schema()
-                        .fields()
-                        .iter()
-                        .filter(|f| {
-                            f.name() != chronix_core::TIME_COLUMN
-                                && f.data_type() == &arrow::datatypes::DataType::Utf8
-                        })
-                        .map(|f| f.name().clone())
-                        .collect()
-                });
+            let tag_columns: Vec<_> = tag_names
+                .iter()
+                .map(|&name| {
+                    let array = filtered
+                        .column_by_name(name)
+                        .and_then(|col| col.as_any().downcast_ref::<arrow::array::StringArray>())
+                        .ok_or_else(|| {
+                            DbError::Internal(format!("segment tag {name} has no UTF-8 column"))
+                        })?;
+                    Ok::<_, DbError>((name, array))
+                })
+                .collect::<Result<_>>()?;
 
             // The newest timestamp per series is what resolves an unranged
             // delete's upper bound, so the row loop cannot stop at the first
@@ -394,24 +405,35 @@ impl super::Chronix {
                 .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
                 .ok_or_else(|| DbError::Internal("segment has no timestamp column".into()))?;
 
+            if let Some(target) = exact_series {
+                // Equality filtering already matched every requested tag. A
+                // row belongs to this exact series if all other tags are null.
+                // Reuse the caller's validated key once per matching segment.
+                let extra_tags: Vec<_> = tag_columns
+                    .iter()
+                    .filter(|(name, _)| !tag_refs.iter().any(|(required, _)| required == name))
+                    .map(|(_, array)| *array)
+                    .collect();
+                let newest = (0..filtered.num_rows())
+                    .filter(|&row| extra_tags.iter().all(|tag| tag.is_null(row)))
+                    .map(|row| ts_col.value(row))
+                    .max();
+                if let Some(ts) = newest {
+                    record_match(target.clone(), ts);
+                }
+                continue;
+            }
+
             for row in 0..filtered.num_rows() {
                 let mut tags = BTreeMap::new();
-                for col_name in &tags_col_names {
-                    if let Some(col) = filtered.column_by_name(col_name)
-                        && let Some(arr) = col.as_any().downcast_ref::<arrow::array::StringArray>()
-                        && arr.is_valid(row)
-                    {
-                        tags.insert(col_name.clone(), arr.value(row).to_string());
+                for &(name, values) in &tag_columns {
+                    if values.is_valid(row) {
+                        tags.insert(name.to_owned(), values.value(row).to_owned());
                     }
                 }
-                let Ok(key) = SeriesKey::new(measurement.clone(), tags) else {
-                    continue;
-                };
-                let ts = ts_col.value(row);
-                matched
-                    .entry(key.canonical_form().to_string())
-                    .and_modify(|(_, max_ts)| *max_ts = (*max_ts).max(ts))
-                    .or_insert((key, ts));
+                let key = SeriesKey::new(measurement.clone(), tags)
+                    .map_err(|e| DbError::Internal(format!("invalid stored series key: {e}")))?;
+                record_match(key, ts_col.value(row));
             }
         }
 

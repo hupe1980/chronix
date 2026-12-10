@@ -575,6 +575,8 @@ async fn delete_only_removes_the_requesting_namespaces_data() {
     );
 }
 
+/// 053-database-erasure/SR-007
+///
 /// `DELETE /api/v1/measurements/{name}` called `drop_measurement`, which
 /// removes the measurement itself — every tenant's data and the shared
 /// schema. Under multi-tenancy it has to mean "delete my series".
@@ -591,7 +593,12 @@ async fn dropping_a_measurement_only_drops_the_callers_series() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "drop in tenant-a");
+    assert_eq!(resp.status(), StatusCode::OK, "drop in tenant-a");
+    let report: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(report["kind"], "series");
+    assert_eq!(report["deleted"], 1);
+    assert_eq!(report["segments_skipped"], 0);
+    assert_eq!(report["complete"], true);
 
     assert!(
         query_json(&base, "tenant-a", "mem").await.is_empty(),

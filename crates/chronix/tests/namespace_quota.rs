@@ -163,8 +163,11 @@ fn delete_and_retention_release_the_quota() {
             .is_err()
     );
 
-    db.delete_series("m", &tags_for(Some("tenant-a"), "gone"))
-        .unwrap();
+    assert!(
+        db.delete_series("m", &tags_for(Some("tenant-a"), "gone"))
+            .unwrap()
+            .is_complete()
+    );
     assert_eq!(db.namespace_usage("tenant-a").series, 1);
     db.insert(&point("m", Some("tenant-a"), "new", 1000 * HOUR))
         .unwrap();
@@ -377,7 +380,7 @@ proptest! {
                 }
                 Op::DeleteSeries { ns, host } => {
                     let ns = format!("ns{ns}");
-                    db.delete_series("m", &tags_for(Some(&ns), &format!("h{host}"))).unwrap();
+                    assert!(db.delete_series("m", &tags_for(Some(&ns), &format!("h{host}"))).unwrap().is_complete());
                 }
                 Op::Retain => {
                     db.flush().unwrap();

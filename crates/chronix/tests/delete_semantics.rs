@@ -68,6 +68,57 @@ fn host_tags(host: &str) -> BTreeMap<String, String> {
     tags! { "host" => host }
 }
 
+/// 053-database-erasure/SR-006
+#[test]
+fn deleting_one_series_requires_its_complete_tag_set() {
+    let tmp = TempDir::new().unwrap();
+    let db = open_db(&tmp);
+    let bare = BTreeMap::new();
+    let host = host_tags("a");
+    let tagged = tags! { "host" => "a", "zone" => "west" };
+    for (ts, tags) in [(1, &bare), (2, &host), (3, &tagged)] {
+        let key = SeriesKey::new("cpu", tags.clone()).unwrap();
+        db.insert(&Point::new(key, fields! { "v" => ts }, ts).unwrap())
+            .unwrap();
+    }
+    for (tags, remaining) in [(&bare, vec![2, 3]), (&host, vec![3])] {
+        let result = db.delete_series("cpu", tags).unwrap();
+        assert_eq!(result.series_tombstoned, 1);
+        assert!(result.is_complete());
+        assert_eq!(visible_timestamps(&db), remaining);
+    }
+    db.close().unwrap();
+    let db = open_db(&tmp);
+    assert_eq!(visible_timestamps(&db), vec![3]);
+    let predicate = db
+        .delete_builder()
+        .measurement("cpu")
+        .tag("host", "a")
+        .build()
+        .unwrap();
+    assert!(db.execute_delete(&predicate).unwrap().is_complete());
+    assert!(visible_timestamps(&db).is_empty());
+}
+
+#[test]
+fn a_string_field_cannot_match_a_tag_delete() {
+    let tmp = TempDir::new().unwrap();
+    let db = open_db(&tmp);
+    let key = SeriesKey::new("cpu", host_tags("a")).unwrap();
+    db.insert(&Point::new(key, fields! { "label" => "west" }, 1).unwrap())
+        .unwrap();
+    let req = db
+        .delete_builder()
+        .measurement("cpu")
+        .tag("label", "west")
+        .build()
+        .unwrap();
+    let result = db.execute_delete(&req).unwrap();
+    assert!(result.is_complete());
+    assert_eq!(result.series_tombstoned, 0);
+    assert_eq!(visible_timestamps(&db), vec![1]);
+}
+
 /// A predicate delete with a time range must delete only that range.
 ///
 /// The request says "delete host=a between 2000 and 3000". Points at 1000 and
@@ -119,7 +170,7 @@ fn a_ranged_delete_leaves_last_value_intact() {
         .range(2_000, 3_000)
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
 
     let last = db.last_value("cpu", &host_tags("a")).unwrap();
     assert_eq!(
@@ -150,7 +201,7 @@ fn a_ranged_delete_stays_ranged_across_a_restart() {
             .range(2_000, 3_000)
             .build()
             .unwrap();
-        db.execute_delete(&req).unwrap();
+        assert!(db.execute_delete(&req).unwrap().is_complete());
         assert_eq!(visible_timestamps(&db), vec![1_000, 4_000]);
         db.close().unwrap();
     }
@@ -177,7 +228,11 @@ fn writing_after_delete_series_recreates_the_series() {
     db.insert(&point("a", 1_000)).unwrap();
     db.flush().unwrap();
 
-    db.delete_series("cpu", &host_tags("a")).unwrap();
+    assert!(
+        db.delete_series("cpu", &host_tags("a"))
+            .unwrap()
+            .is_complete()
+    );
     assert!(
         visible_timestamps(&db).is_empty(),
         "the delete must take effect"
@@ -209,7 +264,11 @@ fn a_recreated_series_survives_flush_and_restart() {
         let db = open_db(&tmp);
         db.insert(&point("a", 1_000)).unwrap();
         db.flush().unwrap();
-        db.delete_series("cpu", &host_tags("a")).unwrap();
+        assert!(
+            db.delete_series("cpu", &host_tags("a"))
+                .unwrap()
+                .is_complete()
+        );
         db.insert(&point("a", 5_000)).unwrap();
         db.flush().unwrap();
         assert_eq!(visible_timestamps(&db), vec![5_000]);
@@ -245,7 +304,7 @@ fn an_unranged_delete_still_removes_the_whole_series() {
         .tag("host", "a")
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
 
     assert_eq!(
         visible_timestamps(&db),
@@ -281,7 +340,11 @@ fn a_delete_survives_wal_truncation_and_restart() {
         let db = Chronix::open(config.clone()).unwrap();
         db.insert(&point("doomed", 1_000)).unwrap();
         db.flush().unwrap();
-        db.delete_series("cpu", &host_tags("doomed")).unwrap();
+        assert!(
+            db.delete_series("cpu", &host_tags("doomed"))
+                .unwrap()
+                .is_complete()
+        );
 
         // Write and flush enough to roll the WAL past the delete's record.
         // Flushing as we go keeps the writer under its unflushed-file limit,
@@ -327,7 +390,11 @@ fn reclaiming_tombstones_does_not_resurrect_deleted_rows() {
     }
     db.flush().unwrap();
 
-    db.delete_series("cpu", &host_tags("a")).unwrap();
+    assert!(
+        db.delete_series("cpu", &host_tags("a"))
+            .unwrap()
+            .is_complete()
+    );
     let before = visible_timestamps(&db);
 
     // Run the reclaim pass directly. It must be a no-op while the segments the
@@ -362,7 +429,11 @@ fn a_delete_survives_compaction() {
         db.flush().unwrap();
     }
 
-    db.delete_series("cpu", &host_tags("a")).unwrap();
+    assert!(
+        db.delete_series("cpu", &host_tags("a"))
+            .unwrap()
+            .is_complete()
+    );
     db.compact().unwrap();
     db.gc_tombstones();
 
@@ -407,7 +478,7 @@ fn a_ranged_delete_keeps_the_series_in_the_cardinality_budget() {
         .range(2_000, 3_000)
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(
         db.statistics().series_count,
         1,
@@ -424,7 +495,7 @@ fn a_ranged_delete_keeps_the_series_in_the_cardinality_budget() {
         .before(3_000)
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(
         db.statistics().series_count,
         1,
@@ -445,7 +516,7 @@ fn a_ranged_delete_keeps_the_series_in_the_cardinality_budget() {
         .tag("host", "a")
         .build()
         .unwrap();
-    db.execute_delete(&req).unwrap();
+    assert!(db.execute_delete(&req).unwrap().is_complete());
     assert_eq!(
         db.statistics().series_count,
         0,
@@ -466,13 +537,16 @@ fn a_write_after_a_delete_is_visible_inside_the_deleted_interval() {
         db.insert(&point("a", ts)).unwrap();
     }
     db.flush().unwrap();
-    db.execute_delete(&chronix::DeleteRequest {
-        measurement: "cpu".into(),
-        tag_filters: vec![("host".into(), "a".into())],
-        time_start: Some(1500),
-        time_end: Some(2500),
-    })
-    .unwrap();
+    assert!(
+        db.execute_delete(&chronix::DeleteRequest {
+            measurement: "cpu".into(),
+            tag_filters: vec![("host".into(), "a".into())],
+            time_start: Some(1500),
+            time_end: Some(2500),
+        })
+        .unwrap()
+        .is_complete()
+    );
     assert_eq!(visible_timestamps(&db), vec![1000, 3000]);
 
     // Re-write inside the deleted interval: visible from the memtable...
@@ -535,7 +609,11 @@ fn an_unclean_restart_replays_writes_over_a_tombstone() {
         }
         // Deletes the whole series — and flushes on the way, which is why a
         // WAL record for the tombstone could never have been needed.
-        db.delete_series("cpu", &host_tags("doomed")).unwrap();
+        assert!(
+            db.delete_series("cpu", &host_tags("doomed"))
+                .unwrap()
+                .is_complete()
+        );
         assert_eq!(db.last_value("cpu", &host_tags("doomed")).unwrap(), None);
 
         // Re-create the deleted series, and add to the survivor. Neither

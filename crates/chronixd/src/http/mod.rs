@@ -35,6 +35,7 @@ pub use detectors::{declare_detector_handler, drop_detector_handler, list_detect
 #[cfg(feature = "mcp")]
 pub(crate) use explain::promql_explain;
 pub use explain::{PromqlExplainRequest, promql_explain_handler};
+pub(crate) use management::MeasurementDropReport;
 pub use management::{
     create_rollup_handler, declare_field_handler, delete_batch_handler, delete_handler,
     delete_rollup_handler, drop_measurement_handler, export_dashboards_handler,

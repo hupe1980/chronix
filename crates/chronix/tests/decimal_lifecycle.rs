@@ -321,7 +321,7 @@ fn deleting_a_range_of_a_decimal_series_leaves_the_rest_exact() {
         .range(1_000, 1_009)
         .build()
         .unwrap();
-    db.execute_delete(&request).unwrap();
+    assert!(db.execute_delete(&request).unwrap().is_complete());
 
     let batch = scan(&db, "meter");
     let remaining: Vec<String> = (0..batch.num_rows())

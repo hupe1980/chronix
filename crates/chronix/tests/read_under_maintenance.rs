@@ -241,6 +241,7 @@ fn a_tag_filtered_read_stays_complete_across_a_compaction() {
 /// A `drop_measurement` under a running scan of that measurement.
 ///
 /// The drop unlinks every segment file it can; the scan already holds them.
+// 053-database-erasure/SR-001
 #[test]
 fn a_scan_outlives_a_drop_of_its_own_measurement() {
     let dir = tempfile::tempdir().unwrap();
@@ -272,7 +273,10 @@ fn a_scan_outlives_a_drop_of_its_own_measurement() {
     let mut stream = db.execute_iter(&plan).unwrap();
     let mut rows = stream.next().unwrap().unwrap().num_rows();
 
-    db.drop_measurement("cpu").unwrap();
+    let report = db.drop_measurement("cpu").unwrap();
+    assert_eq!(report.segments_deferred, 6);
+    assert_eq!(report.segments_removed, 0);
+    assert!(!report.is_complete());
 
     for batch in stream {
         rows += batch.unwrap().num_rows();

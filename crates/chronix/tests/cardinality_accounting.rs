@@ -53,7 +53,7 @@ fn drop_measurement_returns_series_to_the_cardinality_budget() {
     assert_eq!(db.statistics().series_count, 4, "four series are live");
 
     // Drop them all. The budget must be free again.
-    db.drop_measurement("m1").unwrap();
+    assert!(db.drop_measurement("m1").unwrap().is_complete());
     assert_eq!(
         db.statistics().series_count,
         0,
@@ -86,7 +86,7 @@ fn delete_series_returns_its_slot_to_the_cardinality_budget() {
 
     let mut tags = BTreeMap::new();
     tags.insert("host".to_string(), "a".to_string());
-    db.delete_series("m", &tags).unwrap();
+    assert!(db.delete_series("m", &tags).unwrap().is_complete());
     assert_eq!(
         db.statistics().series_count,
         1,
@@ -121,7 +121,7 @@ fn repeated_create_and_drop_cycles_do_not_exhaust_the_budget() {
             8,
             "cycle {cycle}: exactly eight series are live"
         );
-        db.drop_measurement("cycling").unwrap();
+        assert!(db.drop_measurement("cycling").unwrap().is_complete());
         assert_eq!(
             db.statistics().series_count,
             0,

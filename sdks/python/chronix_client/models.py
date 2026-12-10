@@ -101,6 +101,13 @@ class TimeRange:
         return {"start": self.start, "end": self.end}
 
 
+def _unsigned_field(data: dict[str, object], name: str) -> int:
+    value = data.get(name)
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
 @dataclass(slots=True, frozen=True)
 class DeleteResult:
     """Outcome of a predicate delete.
@@ -122,10 +129,47 @@ class DeleteResult:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "DeleteResult":
-        return cls(
-            series_tombstoned=int(data.get("deleted", 0) or 0),
-            segments_skipped=int(data.get("segments_skipped", 0) or 0),
+        result = cls(
+            series_tombstoned=_unsigned_field(data, "deleted"),
+            segments_skipped=_unsigned_field(data, "segments_skipped"),
         )
+        if "complete" in data and data["complete"] is not result.complete:
+            raise ValueError("complete disagrees with segments_skipped")
+        return result
+
+
+@dataclass(slots=True, frozen=True)
+class DropMeasurementResult:
+    """Disposition of the segment files addressed by a measurement drop."""
+
+    segments_removed: int
+    segments_deferred: int
+    segments_failed: int
+    scheduled_for_ms: int | None
+
+    @property
+    def complete(self) -> bool:
+        """Whether every addressed segment was reclaimed."""
+        return (
+            self.scheduled_for_ms is None
+            and self.segments_failed == 0
+            and self.segments_deferred == 0
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "DropMeasurementResult":
+        result = cls(
+            segments_removed=_unsigned_field(data, "segments_removed"),
+            segments_deferred=_unsigned_field(data, "segments_deferred"),
+            segments_failed=_unsigned_field(data, "segments_failed"),
+            scheduled_for_ms=(
+                None if data["scheduled_for_ms"] is None
+                else _unsigned_field(data, "scheduled_for_ms")
+            ),
+        )
+        if "complete" in data and data["complete"] is not result.complete:
+            raise ValueError("complete disagrees with measurement retirement")
+        return result
 
 
 @dataclass(slots=True, frozen=True)

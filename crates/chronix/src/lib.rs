@@ -128,7 +128,7 @@ pub use db::Chronix;
 pub use db::DatabaseStatistics;
 pub use db::SegmentInfo;
 pub use db::{CardinalityScope, CardinalityStats, MAX_CARDINALITY_LIMIT, NameCount};
-pub use delete::{DeleteBuilder, DeleteOutcome, DeleteRequest};
+pub use delete::{DeleteBuilder, DeleteOutcome, DeleteRequest, DropMeasurementOutcome};
 pub use detector::{DetectorBuilder, DetectorDeclaration, DetectorInfo, DetectorStatus, Season};
 pub use error::DbError;
 pub use error::InsertResult;

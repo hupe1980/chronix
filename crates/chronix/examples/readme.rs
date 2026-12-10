@@ -16,6 +16,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = &next.selection.label; // picked by cross-validation
     println!("{model} forecasts {:?} …", &next.result.values[..3]);
     db.close()?;
-    std::fs::remove_dir_all("./chronix-data")?;
     Ok(())
 }

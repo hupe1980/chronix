@@ -20,7 +20,7 @@
       "url": {{ config.base_url | json_encode | safe }},
       "codeRepository": {{ config.extra.repo_url | json_encode | safe }},
       "programmingLanguage": "Rust",
-      "runtimePlatform": "Linux, macOS, Windows",
+      "runtimePlatform": "Linux, macOS",
       "version": {{ config.extra.version | json_encode | safe }},
       "license": [{% for l in config.extra.licenses %}{{ l | json_encode | safe }}{% if not loop.last %}, {% endif %}{% endfor %}],
       "author": {"@type": "Person", "name": {{ config.author | default(value="hupe1980") | json_encode | safe }}, "url": {{ config.extra.repo_url | json_encode | safe }}}
@@ -29,7 +29,7 @@
       "@type": "SoftwareApplication",
       "name": "Chronix",
       "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "Linux, macOS, Windows",
+      "operatingSystem": "Linux, macOS",
       "softwareVersion": {{ config.extra.version | json_encode | safe }},
       "description": {{ config.description | json_encode | safe }},
       "url": {{ config.base_url | json_encode | safe }},

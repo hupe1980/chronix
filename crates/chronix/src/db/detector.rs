@@ -29,7 +29,7 @@ impl super::Chronix {
     ///   name — drop it first; a declaration is never silently redefined.
     #[cfg(feature = "analytics")]
     pub fn declare_detector(&self, declaration: DetectorDeclaration) -> Result<()> {
-        self.ensure_writable("declaring a detector")?;
+        let _active = self.write_operation("declaring a detector")?;
         self.check_open()?;
         declaration.validate()?;
         #[cfg(feature = "field-encryption")]
@@ -77,7 +77,7 @@ impl super::Chronix {
     ///
     /// [`DbError::NotFound`] if no detector has this name.
     pub fn drop_detector(&self, name: &str) -> Result<()> {
-        self.ensure_writable("dropping a detector")?;
+        let _active = self.write_operation("dropping a detector")?;
         self.check_open()?;
         let _pass = self.detector_pass.lock();
         let removed = self
@@ -241,7 +241,7 @@ impl super::Chronix {
     /// so nothing is skipped, and the others still advance.
     #[cfg(feature = "analytics")]
     pub fn advance_detectors(&self) -> Result<usize> {
-        self.ensure_writable("advancing detectors")?;
+        let _active = self.write_operation("advancing detectors")?;
         self.check_open()?;
         let _pass = self.detector_pass.lock();
         let records: Vec<(String, Vec<u8>, Vec<u8>)> = self

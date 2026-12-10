@@ -48,7 +48,7 @@ impl super::Chronix {
     /// target. A rollup that fails keeps its watermark, so nothing is
     /// skipped; retention will not drop the raw data it needs.
     pub fn materialise_rollups(&self) -> Result<usize> {
-        self.ensure_writable("materialising rollups")?;
+        let _active = self.write_operation("materialising rollups")?;
         let _pass = self.rollup_pass.write();
         self.check_open()?;
 
@@ -226,12 +226,15 @@ impl super::Chronix {
         if self.schema(&config.target_measurement).is_none() {
             return Ok(()); // nothing materialised there yet
         }
-        let outcome = self.execute_delete_in_pass(&crate::delete::DeleteRequest {
-            measurement: config.target_measurement.clone(),
-            tag_filters: Vec::new(),
-            time_start: Some(from),
-            time_end: Some(to.saturating_sub(1)),
-        })?;
+        let outcome = self.execute_delete_in_pass(
+            &crate::delete::DeleteRequest {
+                measurement: config.target_measurement.clone(),
+                tag_filters: Vec::new(),
+                time_start: Some(from),
+                time_end: Some(to.saturating_sub(1)),
+            },
+            None,
+        )?;
         if outcome.segments_skipped > 0 {
             return Err(DbError::Internal(format!(
                 "recomputing {}: {} segment(s) of the target could not be read, so the old \
@@ -280,7 +283,7 @@ impl super::Chronix {
     /// Returns an error if `name` is not a rollup, or if the recomputation
     /// fails.
     pub fn refresh_rollup(&self, name: &str, start: i64, end: i64) -> Result<usize> {
-        self.ensure_writable("refreshing a rollup")?;
+        let _active = self.write_operation("refreshing a rollup")?;
         let _pass = self.rollup_pass.write();
         self.check_open()?;
         let config = {
@@ -626,7 +629,7 @@ impl super::Chronix {
     }
 
     fn register_rollup(&self, config: RollupConfig, accept_equivalent: bool) -> Result<()> {
-        self.ensure_writable("creating a rollup")?;
+        let _active = self.write_operation("creating a rollup")?;
         self.check_open()?;
         if config.source_measurement == config.target_measurement {
             return Err(DbError::InvalidRequest(
@@ -720,7 +723,7 @@ impl super::Chronix {
     /// Returns an error if the database is closed or the rollup
     /// doesn't exist.
     pub fn delete_rollup(&self, name: &str) -> Result<bool> {
-        self.ensure_writable("deleting a rollup")?;
+        let _active = self.write_operation("deleting a rollup")?;
         let _pass = self.rollup_pass.write();
         self.check_open()?;
         let mut catalog = self.catalog.write();
