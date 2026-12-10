@@ -144,7 +144,9 @@ fn a_measurement_pending_a_drop_is_gone_from_a_tenants_catalog_too() {
         vec!["metrics".to_string(), "payroll".to_string()]
     );
 
-    assert!(db.drop_measurement("payroll").unwrap().is_complete());
+    let outcome = db.drop_measurement("payroll").unwrap();
+    assert!(outcome.scheduled_for_ms.is_some());
+    assert!(!outcome.is_complete());
     assert!(
         db.is_measurement_pending_drop("payroll"),
         "the grace period is configured, so this is a pending drop"
