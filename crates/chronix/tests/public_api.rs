@@ -49,6 +49,7 @@ const SURFACE: &[&str] = &[
     "DbError",
     "DeleteBuilder",
     "DeleteOutcome",
+    "DropMeasurementOutcome",
     "DeleteRequest",
     "DetectorBuilder",
     "DetectorDeclaration",
