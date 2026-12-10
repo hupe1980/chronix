@@ -135,7 +135,7 @@ one interpolates to a quantile that is plausible and wrong.
 
 #### Querying
 
-```promql
+```text
 histogram_quantile(0.99, http_latency)    # p99, from the native buckets
 histogram_count(http_latency)             # observations
 histogram_sum(http_latency)               # their sum
@@ -188,7 +188,7 @@ name you exported.
 A stored histogram also answers `foo_bucket`, `foo_count` and `foo_sum`, so an
 existing panel needs no change:
 
-```promql
+```text
 http_latency_bucket                             # every boundary, ending at le="+Inf"
 http_latency_count
 http_latency_sum

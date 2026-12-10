@@ -54,7 +54,7 @@ Chronix::User::"alice"                  a JWT subject, an API key name, a cert C
 
 **A team reads and writes its own namespace:**
 
-```cedar
+```text
 permit(
   principal in Chronix::Role::"platform-team",
   action in [Chronix::Action::"Read", Chronix::Action::"Write"],
@@ -64,7 +64,7 @@ permit(
 
 **An ingest key writes, and only writes, and only there:**
 
-```cedar
+```text
 permit(
   principal == Chronix::User::"telegraf",
   action == Chronix::Action::"Write",
@@ -74,7 +74,7 @@ permit(
 
 **Nobody deletes production except the on-call role:**
 
-```cedar
+```text
 forbid(
   principal,
   action == Chronix::Action::"Delete",
@@ -87,7 +87,7 @@ forbid(
 **Every administrative capability at once** — `Admin` is an action *group*,
 so this is `in`, not `==`:
 
-```cedar
+```text
 permit(
   principal in Chronix::Role::"root",
   action in Chronix::Action::"Admin",
@@ -97,7 +97,7 @@ permit(
 
 **One capability, which is the point of having twelve:**
 
-```cedar
+```text
 permit(
   principal == Chronix::User::"backup-runner",
   action == Chronix::Action::"ManageBackups",
