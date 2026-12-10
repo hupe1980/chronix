@@ -1001,7 +1001,7 @@ middleware additionally checks that the principal is permitted to act on the
 target namespace (`Chronix::Namespace` resource type). Policies can restrict
 users to specific namespaces:
 
-```text
+```cedar
 permit(
   principal in Chronix::Role::"team_a",
   action,

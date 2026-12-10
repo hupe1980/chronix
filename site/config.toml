@@ -29,6 +29,7 @@ bottom_footnotes = true
 insert_anchor_links = "heading"
 
 [markdown.highlighting]
+extra_grammars = ["grammars/cedar.json", "grammars/promql.json"]
 # Two themes, switched by the `prefers-color-scheme` CSS the theme emits, so
 # code blocks stay readable in both without a JavaScript toggle.
 style = "class"

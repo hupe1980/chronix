@@ -71,7 +71,7 @@ the same observations three times over.
 A native histogram is one metric, not a family, so a percentile needs no
 `rate()` over a bucket series:
 
-```text
+```promql
 histogram_quantile(0.99, http_latency)    # native
 histogram_avg(http_latency)
 histogram_fraction(0, 0.25, http_latency) # share under 250 ms
@@ -80,7 +80,7 @@ histogram_fraction(0, 0.25, http_latency) # share under 250 ms
 For a **heatmap** panel, query the classic view and set *Format* to
 `Heatmap` — Grafana reads the `le` labels as it always has:
 
-```text
+```promql
 http_latency_bucket
 ```
 
@@ -88,7 +88,7 @@ http_latency_bucket
 
 ### PromQL Examples
 
-```text
+```promql
 # CPU usage rate per host
 rate(cpu_usage{host=~"server-.*"}[5m])
 
@@ -271,7 +271,7 @@ Use Grafana Alerting with the Prometheus data source:
 
 Example alert: *CPU usage above 90% for 5 minutes*
 
-```text
+```promql
 avg by (host) (rate(cpu_usage[5m])) > 0.90
 ```
 
