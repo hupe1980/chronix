@@ -115,15 +115,9 @@ curl -G localhost:8086/api/v1/query --data-urlencode 'explain_empty=true' --data
 
 ## 2. Flight SQL Data Source
 
-For analytical queries returning large Arrow tables.
-
-### Prerequisites
-
-Install the [Grafana Flight SQL plugin](https://grafana.com/grafana/plugins/grafana-flightsql-datasource/):
-
-```bash
-grafana-cli plugins install grafana-flightsql-datasource
-```
+For SQL panels that return Arrow tables, install the archived Flight SQL plugin
+in self-hosted Grafana using the [upstream installation guide](https://github.com/influxdata/grafana-flightsql-datasource#local-installation).
+Select **FlightSQL** when adding the data source.
 
 ### Configuration
 
