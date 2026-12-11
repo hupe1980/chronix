@@ -381,6 +381,26 @@ impl PluginRegistry {
         self.register_model_with_info(info, factory)
     }
 
+    /// Register an explicitly selected inference provider. Each model
+    /// instance holds its own training window and shares the provider handle.
+    /// Built-in automatic selection never invokes registered providers.
+    pub fn register_forecast_provider(
+        &self,
+        info: PluginInfo,
+        provider: Arc<dyn crate::forecast::ForecastProvider>,
+    ) -> Result<(), PluginError> {
+        let name = info.name.clone();
+        self.register_model_with_info(
+            info,
+            Arc::new(move |_| {
+                Ok(Box::new(crate::forecast::provider::ProviderModel::new(
+                    &name,
+                    Arc::clone(&provider),
+                )))
+            }),
+        )
+    }
+
     /// Register a custom forecast model factory with explicit metadata.
     pub fn register_model_with_info(
         &self,

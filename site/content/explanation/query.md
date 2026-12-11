@@ -111,8 +111,8 @@ names the choice.
 
 ## SQL
 
-SQL is [Apache DataFusion](https://datafusion.apache.org/) 55 with each
-measurement as a table, scoped to the caller's namespace. Chronix adds:
+Chronix uses Apache DataFusion for SQL. Each measurement is a table in the
+caller's namespace. [Apache DataFusion](https://datafusion.apache.org/).
 
 - **The scan** (`ChronixExec`): time-range and tag filters, projection, field
   predicates for zone maps, the `_time` ordering above, and statistics for the

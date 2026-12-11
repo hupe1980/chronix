@@ -361,6 +361,7 @@ impl Chronix {
             catalog_memory_bytes,
             measurement_count,
             wal_sequence,
+            wal_fsyncs: self.wal.fsync_count(),
             tombstone_count,
             leased_segments,
         }

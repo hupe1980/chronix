@@ -32,7 +32,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
@@ -44,17 +44,17 @@ rust-version = "1.95"
 [workspace.dependencies]
 # Internal crates. `cargo publish` needs the `version`; members inherit these with
 # `chronix-core.workspace = true`.
-chronix = { path = "crates/chronix", version = "0.12.0" }
-chronix-core = { path = "crates/chronix-core", version = "0.12.0" }
-chronix-engine = { path = "crates/chronix-engine", version = "0.12.0" }
-chronix-security = { path = "crates/chronix-security", version = "0.12.0" }
-chronix-streaming = { path = "crates/chronix-streaming", version = "0.12.0" }
-chronix-encoding = { path = "crates/chronix-encoding", version = "0.12.0" }
-chronix-query = { path = "crates/chronix-query", version = "0.12.0" }
-chronix-analytics = { path = "crates/chronix-analytics", version = "0.12.0" }
+chronix = { path = "crates/chronix", version = "0.13.0" }
+chronix-core = { path = "crates/chronix-core", version = "0.13.0" }
+chronix-engine = { path = "crates/chronix-engine", version = "0.13.0" }
+chronix-security = { path = "crates/chronix-security", version = "0.13.0" }
+chronix-streaming = { path = "crates/chronix-streaming", version = "0.13.0" }
+chronix-encoding = { path = "crates/chronix-encoding", version = "0.13.0" }
+chronix-query = { path = "crates/chronix-query", version = "0.13.0" }
+chronix-analytics = { path = "crates/chronix-analytics", version = "0.13.0" }
 # Frozen and not published, so a path-only dependency is enough.
 chronix-meta = { path = "crates/chronix-meta" }
-chronixd = { path = "crates/chronixd", version = "0.12.0" }
+chronixd = { path = "crates/chronixd", version = "0.13.0" }
 chronix-cluster = { path = "crates/chronix-cluster" }
 
 # Optional, off by default: the `rust_decimal` interop feature on
@@ -134,7 +134,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 
 # Arrow Flight
-arrow-flight = { version = "59", features = ["flight-sql", "tls-aws-lc"] }
+arrow-flight = { version = "60.1", features = ["flight-sql", "tls-aws-lc"] }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
@@ -147,14 +147,14 @@ zstd = "0.13"
 memmap2 = "0.9"
 
 # Pinned to DataFusion's version, so the cold tier registers with the SQL engine.
-object_store = { version = "0.13", features = ["aws", "gcp", "azure"] }
+object_store = { version = "0.14.2", features = ["aws", "gcp", "azure"] }
 
 # Arrow. `prettyprint` for the examples, which also build without DataFusion.
-arrow = { version = "59", features = ["prettyprint"] }
-parquet = { version = "59", features = ["arrow"] }
+arrow = { version = "60.1", features = ["prettyprint"] }
+parquet = { version = "60.1", features = ["arrow"] }
 
 # SQL engine
-datafusion = "55"
+datafusion = "56"
 
 # Concurrency
 crossbeam-skiplist = "0.1"
@@ -207,7 +207,7 @@ snap = "1"
 redb = "4"
 
 # Optional ingestion connectors.
-krafka = { version = "0.32.1", default-features = false, features = ["rustls-aws-lc-rs"] }
+krafka = { version = "0.33.1", default-features = false, features = ["rustls-aws-lc-rs"] }
 # No default features: `use-rustls` is unused here and pulls a vulnerable
 # `rustls-webpki` and `ring`. MQTT is plaintext.
 rumqttc = { version = "0.25", default-features = false }
@@ -229,7 +229,7 @@ opt-level = 3
 
 # ── Workspace-wide lint configuration ───────────────────────────────
 [workspace.lints.rust]
-unsafe_code = "warn"
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 # Correctness

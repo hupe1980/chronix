@@ -69,6 +69,32 @@ impl DropMeasurementOutcome {
     }
 }
 
+/// Files and derived buckets verified by a selective physical deletion.
+#[must_use = "retain the receipt as evidence of the completed operation"]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PhysicalDeleteReceipt {
+    /// Exact series identity, including every tag.
+    pub series: SeriesKey,
+    /// Inclusive lower timestamp in Unix nanoseconds.
+    pub start_ns: i64,
+    /// Inclusive upper timestamp in Unix nanoseconds.
+    pub end_ns: i64,
+    /// Retired segment files, relative to the live segments directory.
+    pub segments: Vec<std::path::PathBuf>,
+    /// Materialised rollup buckets repaired, as (rollup name, bucket start in ns).
+    pub rollup_buckets: Vec<(String, i64)>,
+    /// WAL files containing selected input or affected aggregates when checked.
+    pub wal_files: Vec<std::path::PathBuf>,
+    /// Local archive being verified, when supplied by the caller.
+    pub archive_root: Option<std::path::PathBuf>,
+    /// Parquet objects rewritten or removed, relative to the archive root.
+    pub cold_files: Vec<std::path::PathBuf>,
+    /// Always zero on a completed operation. An unreadable input is an error.
+    pub segments_skipped: u64,
+    /// Unix milliseconds after durable file replacement and verification.
+    pub verified_at_ms: u64,
+}
+
 /// A predicate-based delete request.
 #[derive(Debug, Clone)]
 pub struct DeleteRequest {

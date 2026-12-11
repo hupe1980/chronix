@@ -255,7 +255,7 @@ fn candidates(
                     model_type: ModelType::Arima,
                     factory: Box::new(move || Box::new(ArimaModel::new(p, d, q))),
                 });
-                if let Some(m) = period {
+                if let Some(m) = period.filter(|&period| period <= min_train) {
                     // Two standard seasonal shapes: a seasonal AR, and the
                     // seasonal MA of the airline model. Searching (P,Q) as
                     // well would multiply the fits for a choice that is
@@ -305,7 +305,7 @@ fn candidates(
     }
 
     match period {
-        Some(m) if min_train >= 2 * m => {
+        Some(m) if min_train / 2 >= m => {
             out.push(Candidate {
                 label: format!("Holt-Winters additive[{m}]"),
                 model_type: ModelType::HoltWinters,
@@ -330,7 +330,10 @@ fn candidates(
         }
         Some(m) => rejected.push((
             format!("Holt-Winters[{m}]"),
-            format!("needs two seasons ({}) per fold, got {min_train}", 2 * m),
+            format!(
+                "needs two seasons ({}) per fold, got {min_train}",
+                m.saturating_mul(2)
+            ),
         )),
         None => rejected.push((
             "Holt-Winters / SARIMA".into(),
@@ -369,7 +372,7 @@ pub fn select_model(
     let n = values.len();
     // One training window plus one test window is the floor; below it there is
     // nothing to validate against and the honest answer is "not enough data".
-    let min_required = horizon * 2 + 4;
+    let min_required = horizon.saturating_mul(2).saturating_add(4);
     if n < min_required {
         return Err(ForecastError::InsufficientData {
             min: min_required,
@@ -381,9 +384,10 @@ pub fn select_model(
     // Reserve the last `horizon` observations for the final fold's test
     // window, and leave room for the origins to step forward.
     let min_train = n
-        .saturating_sub(horizon * folds)
+        .saturating_sub(horizon.saturating_mul(folds))
         .max(n / 2)
         .min(n - horizon);
+    let folds = folds.min(n - horizon - min_train + 1);
     let period = options
         .period
         .filter(|m| *m >= 2)

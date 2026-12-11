@@ -793,6 +793,13 @@ pub(crate) async fn forecast(ctx: &Ctx, args: ForecastArgs) -> Result<Output, To
     if args.horizon == 0 || args.horizon > 10_000 {
         return Err(ToolError::new("horizon must be between 1 and 10000 points"));
     }
+    let model = args.model.clone().unwrap_or_else(|| "auto".into());
+    if !matches!(
+        model.as_str(),
+        "auto" | "ses" | "holt" | "holt_winters" | "arima" | "sarima" | "linear_regression"
+    ) {
+        return Err(ToolError::new("MCP forecast supports built-in models only"));
+    }
     let start = ctx.time("start", args.start.as_ref(), "now-7d")?;
     let end = ctx.time("end", args.end.as_ref(), "now")?;
     let labels = args.labels.clone().unwrap_or_default();
@@ -821,7 +828,6 @@ pub(crate) async fn forecast(ctx: &Ctx, args: ForecastArgs) -> Result<Output, To
         }
         None => None,
     };
-    let model = args.model.clone().unwrap_or_else(|| "auto".into());
     let db = ctx.state.db.clone();
     let horizon = args.horizon;
     let min = args.min;

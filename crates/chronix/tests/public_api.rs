@@ -49,6 +49,7 @@ const SURFACE: &[&str] = &[
     "DbError",
     "DeleteBuilder",
     "DeleteOutcome",
+    "PhysicalDeleteReceipt",
     "DropMeasurementOutcome",
     "DeleteRequest",
     "DetectorBuilder",
@@ -396,6 +397,8 @@ const HANDLE_SURFACE: &[&str] = &[
     // delete
     "delete_builder",
     "delete_series",
+    "delete_series_physical",
+    "resume_physical_delete",
     "drop_measurement",
     "execute_delete",
     "is_measurement_pending_drop",

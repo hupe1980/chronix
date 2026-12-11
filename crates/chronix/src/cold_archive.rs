@@ -145,6 +145,25 @@ impl Chronix {
             ));
         }
 
+        let local_path = if std::path::Path::new(&config.remote_url).is_absolute() {
+            Some(std::path::PathBuf::from(&config.remote_url))
+        } else {
+            url::Url::parse(&config.remote_url)
+                .ok()
+                .filter(|url| url.scheme() == "file")
+                .map(|url| {
+                    url.to_file_path()
+                        .map_err(|()| DbError::InvalidRequest("invalid local archive URL".into()))
+                })
+                .transpose()?
+        };
+        let _local_lock = if let Some(path) = local_path {
+            std::fs::create_dir_all(&path)?;
+            Some(crate::db::physical_delete::archive::Archive::open(&path)?)
+        } else {
+            None
+        };
+
         // The archive writes plaintext Parquet into a bucket, so an
         // encrypted column cannot go: the whole point of encrypting it is
         // that the bytes at rest are ciphertext, and a background pass that

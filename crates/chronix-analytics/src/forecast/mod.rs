@@ -42,6 +42,7 @@ mod holt_winters;
 mod linear_regression;
 pub mod optimizer;
 mod parallel;
+pub(crate) mod provider;
 pub mod quantile;
 mod result;
 mod selection;
@@ -67,6 +68,7 @@ pub use holt::HoltLinearModel;
 pub use holt_winters::HoltWintersModel;
 pub use linear_regression::LinearRegressionModel;
 pub use parallel::{parallel_fit, parallel_fit_predict, parallel_predict};
+pub use provider::ForecastProvider;
 pub use quantile::{CalibrationStrategy, QuantileConfig, QuantileForecast, QuantileForecaster};
 pub use result::{ForecastResult, ModelParams, ModelType};
 pub use selection::{

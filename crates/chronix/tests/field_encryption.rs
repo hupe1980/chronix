@@ -15,15 +15,6 @@
 // nothing here to test and `FieldEncryption` does not reach the engine.
 #![cfg(feature = "field-encryption")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// test code may unwrap
-// `std::env::set_var` is `unsafe` since Rust 2024 because it mutates process
-// state other threads may be reading. Every variable this file uses is set
-// **once**, before any test body runs, and none is ever changed or removed —
-// so there is no mutation to race with. A test that needs a *different* key
-// for the same key id points it at a different variable; one that needs a
-// missing key names a variable nobody sets.
-#![allow(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -35,29 +26,34 @@ use chronix::{Chronix, fields, tags};
 use chronix_core::FieldEncryption;
 use tempfile::TempDir;
 
-/// Every key this file uses, set once before any test body runs.
-///
-/// `Once` rather than per-test `set_var`: the tests in a binary run in
-/// parallel, and mutating the environment beside a thread that reads it is
-/// exactly the race `set_var` was made `unsafe` for.
-fn keys() {
-    static SET: std::sync::Once = std::sync::Once::new();
-    SET.call_once(|| {
-        for (var, seed) in [
-            ("CHRONIX_TEST_KEY_PHI", 7u8),
-            ("CHRONIX_TEST_KEY_RIGHT", 3),
-            ("CHRONIX_TEST_KEY_WRONG", 9),
-            ("CHRONIX_TEST_KEY_COMPACT", 5),
-            ("CHRONIX_TEST_KEY_TAG", 11),
-            ("CHRONIX_TEST_KEY_BACKUP", 13),
-            ("CHRONIX_TEST_KEY_EXPORT", 17),
-        ] {
-            let encoded = base64::engine::general_purpose::STANDARD.encode([seed; 32]);
-            // SAFETY: inside `Once`, before any test body has run, and
-            // nothing in this file ever changes or removes a variable.
-            unsafe { std::env::set_var(var, encoded) };
-        }
-    });
+/// Run this test in a child whose environment is set before any threads start.
+fn ran_in_child() -> bool {
+    let thread = std::thread::current();
+    let test = thread.name().expect("named test");
+    if std::env::var("CHRONIX_ENCRYPTION_FIXTURE").as_deref() == Ok(test) {
+        return false;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test, "--nocapture"])
+        .env("CHRONIX_ENCRYPTION_FIXTURE", test)
+        .env_remove("CHRONIX_TEST_KEY_NOBODY_SETS_THIS");
+    for (var, seed) in [
+        ("CHRONIX_TEST_KEY_PHI", 7u8),
+        ("CHRONIX_TEST_KEY_RIGHT", 3),
+        ("CHRONIX_TEST_KEY_WRONG", 9),
+        ("CHRONIX_TEST_KEY_COMPACT", 5),
+        ("CHRONIX_TEST_KEY_TAG", 11),
+        ("CHRONIX_TEST_KEY_BACKUP", 13),
+        ("CHRONIX_TEST_KEY_EXPORT", 17),
+    ] {
+        child.env(
+            var,
+            base64::engine::general_purpose::STANDARD.encode([seed; 32]),
+        );
+    }
+    assert!(child.status().unwrap().success(), "{test} failed");
+    true
 }
 
 fn settings(column: &str, key_id: &str, var: &str) -> FieldEncryption {
@@ -132,7 +128,9 @@ fn all_segment_bytes(dir: &Path) -> Vec<u8> {
 /// every other level.
 #[test]
 fn the_plaintext_is_not_in_the_segment_file() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let secret = "PATIENT-0000-SECRET-VALUE";
 
@@ -166,7 +164,9 @@ fn the_plaintext_is_not_in_the_segment_file() {
 /// The same database without the key cannot read the column.
 #[test]
 fn a_missing_key_is_a_startup_error() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let err = open_with(
         dir.path(),
@@ -187,7 +187,9 @@ fn a_missing_key_is_a_startup_error() {
 /// A different key cannot read what the first one wrote.
 #[test]
 fn the_wrong_key_cannot_read_the_column() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let db = open_with(
         dir.path(),
@@ -225,7 +227,9 @@ fn the_wrong_key_cannot_read_the_column() {
 /// write that asked for it, and every read still works.
 #[test]
 fn compaction_keeps_the_column_encrypted() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let secret = "SECRET-SURVIVES-COMPACTION";
     let db = open_with(
@@ -263,7 +267,9 @@ fn compaction_keeps_the_column_encrypted() {
 /// claims to hide, a foot away.
 #[test]
 fn a_tag_column_cannot_be_encrypted() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let db = open_with(dir.path(), settings("clinic", "t", "CHRONIX_TEST_KEY_TAG")).unwrap();
     db.insert(&point("x", 1_000)).unwrap();
@@ -283,7 +289,9 @@ fn a_tag_column_cannot_be_encrypted() {
 /// copy most likely to leave the machine.
 #[test]
 fn a_backup_of_an_encrypted_database_is_ciphertext() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("db");
     let backup = dir.path().join("backup");
@@ -311,7 +319,9 @@ fn a_backup_of_an_encrypted_database_is_ciphertext() {
 /// An encrypted column does not leave the segment format.
 #[test]
 fn an_export_of_an_encrypted_column_is_refused() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let db = open_with(
         dir.path(),
@@ -357,6 +367,9 @@ fn an_export_of_an_encrypted_column_is_refused() {
 /// A declaration that names a key nobody declared is refused at build time.
 #[test]
 fn an_undeclared_key_is_a_configuration_error() {
+    if ran_in_child() {
+        return;
+    }
     let enc = FieldEncryption {
         columns: BTreeMap::from([("patient_id".to_owned(), "missing".to_owned())]),
         keys: BTreeMap::new(),
@@ -379,7 +392,9 @@ fn an_undeclared_key_is_a_configuration_error() {
 /// two have very different next steps.
 #[test]
 fn a_restore_without_the_key_says_what_is_wrong() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("db");
     let backup = dir.path().join("backup");
@@ -464,7 +479,6 @@ fn all_wal_bytes(dir: &Path) -> Vec<u8> {
 /// the only copy of them is the WAL. Runs in a child process.
 fn write_then_crash(test: &str, env: &str, dir: &Path, secret: &str) {
     if let Ok(child_dir) = std::env::var(env) {
-        keys();
         let db = open_with(
             Path::new(&child_dir),
             settings("patient_id", "phi", "CHRONIX_TEST_KEY_PHI"),
@@ -491,7 +505,9 @@ fn write_then_crash(test: &str, env: &str, dir: &Path, secret: &str) {
 /// the append until the flush — the window this closes.
 #[test]
 fn the_plaintext_is_not_in_the_wal() {
-    keys();
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let secret = "PATIENT-1111-WAL-SECRET";
     let db = open_with(
@@ -519,6 +535,9 @@ fn the_plaintext_is_not_in_the_wal() {
 /// After a crash the sealed values come back from the WAL with the key.
 #[test]
 fn sealed_wal_records_replay_with_the_key() {
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let secret = "PATIENT-2222-REPLAYED";
     write_then_crash(
@@ -527,7 +546,6 @@ fn sealed_wal_records_replay_with_the_key() {
         dir.path(),
         secret,
     );
-    keys();
     let db = open_with(
         dir.path(),
         settings("patient_id", "phi", "CHRONIX_TEST_KEY_PHI"),
@@ -541,6 +559,9 @@ fn sealed_wal_records_replay_with_the_key() {
 /// lose part of it.
 #[test]
 fn a_sealed_wal_record_without_its_key_refuses_the_open() {
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     write_then_crash(
         "a_sealed_wal_record_without_its_key_refuses_the_open",
@@ -567,6 +588,9 @@ fn a_sealed_wal_record_without_its_key_refuses_the_open() {
 /// The right key id with the wrong key bytes does not open a sealed section.
 #[test]
 fn a_sealed_wal_record_under_the_wrong_key_bytes_refuses_the_open() {
+    if ran_in_child() {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     write_then_crash(
         "a_sealed_wal_record_under_the_wrong_key_bytes_refuses_the_open",
@@ -574,7 +598,6 @@ fn a_sealed_wal_record_under_the_wrong_key_bytes_refuses_the_open() {
         dir.path(),
         "PATIENT-4444",
     );
-    keys();
     let Err(err) = open_with(
         dir.path(),
         settings("patient_id", "phi", "CHRONIX_TEST_KEY_WRONG"),

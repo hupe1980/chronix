@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `chronixd` in cluster mode — the frozen Multi-Raft tier.
 //!
 //! The standalone server is `chronixd`; this crate adds Meta and Data node

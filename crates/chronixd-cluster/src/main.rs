@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `chronixd-cluster` — `chronixd` with the frozen Meta/Data node roles.
 //!
 //! ```text

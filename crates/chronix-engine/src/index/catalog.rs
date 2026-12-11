@@ -477,6 +477,31 @@ impl SegmentCatalog {
         Ok(())
     }
 
+    /// Publish the new file of a single rewritten segment. Keep its original
+    /// position and ID, which determine last-write-wins among overlapping files.
+    /// The caller can unlink the old file once this manifest record is durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the input vanished or its update cannot be synced.
+    pub fn replace_segment(&mut self, entry: SegmentCatalogEntry) -> Result<()> {
+        if !self
+            .get_segments_for_shard(&entry.shard_id)
+            .iter()
+            .any(|e| e.segment_id == entry.segment_id)
+        {
+            return Err(IndexError::Io(std::io::Error::other(
+                "segment to rewrite is absent",
+            )));
+        }
+        let record = ManifestEntry::AddSegment(entry);
+        self.append_manifest(&record)?;
+        self.apply_manifest_entry(record);
+        self.sync_manifest()?;
+        self.maybe_snapshot();
+        Ok(())
+    }
+
     /// Remove a segment from the catalog by its ID.
     ///
     /// Returns the removed entry if found.
@@ -1333,8 +1358,14 @@ impl SegmentCatalog {
                 // before pushing. This handles WAL replay of soft_delete_segment
                 // which re-adds segments with updated state.
                 let shard_entries = self.segments.entry(seg.shard_id).or_default();
-                shard_entries.retain(|e| e.segment_id != seg.segment_id);
-                shard_entries.push(seg);
+                if let Some(old) = shard_entries
+                    .iter_mut()
+                    .find(|e| e.segment_id == seg.segment_id)
+                {
+                    *old = seg;
+                } else {
+                    shard_entries.push(seg);
+                }
             }
             ManifestEntry::RemoveSegment(id) => {
                 for entries in self.segments.values_mut() {
@@ -1834,8 +1865,8 @@ mod tests {
 
     /// A compaction is **one** fsync, whatever it retires.
     ///
-    /// On flash the fsync rate is the wear rate, and compaction runs every
-    /// maintenance interval.
+    /// One manifest commit bounds sync calls per compaction even as the
+    /// number of retired segments grows.
     #[test]
     fn a_compaction_costs_one_manifest_fsync() {
         let dir = tempfile::tempdir().unwrap();

@@ -9,6 +9,8 @@ Chronix provides built-in time-series analytics: forecasting (6 models),
 anomaly detection (6 detectors), and multivariate analysis — all accelerated
 on a SIMD/rayon CPU compute engine.
 
+To register your own model, select it explicitly and compare it with SES on the same held-out readings. [Compare a forecast provider](@/guides/forecast-provider.md).
+
 ## Forecast Models
 
 ### Available Models

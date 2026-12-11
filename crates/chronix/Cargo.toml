@@ -75,6 +75,7 @@ datafusion = { workspace = true, optional = true }
 fs2.workspace = true
 cap-std.workspace = true
 cap-fs-ext.workspace = true
+crc32c.workspace = true
 futures = { workspace = true, optional = true }
 async-stream = { workspace = true, optional = true }
 parking_lot.workspace = true
@@ -102,8 +103,6 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-# The catalog's framing, so tests can build records the replay scanner accepts.
-crc32c.workspace = true
 proptest.workspace = true
 criterion = { workspace = true }
 
@@ -316,4 +315,12 @@ required-features = ["analytics"]
 
 [[test]]
 name = "auto_forecast"
+required-features = ["analytics"]
+
+[[example]]
+name = "forecast_provider"
+required-features = ["analytics"]
+
+[[test]]
+name = "forecast_provider"
 required-features = ["analytics"]

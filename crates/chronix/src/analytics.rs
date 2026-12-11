@@ -11,7 +11,8 @@ pub struct ForecastConfig {
     pub model: Option<String>,
     /// Confidence level for prediction intervals, strictly between 0 and 1.
     ///
-    /// The models compute a 95 % interval and it is rescaled to this level,
+    /// Registered providers must return the requested interval level.
+    /// Built-in models compute a 95 % interval and it is rescaled to this level,
     /// which is exact for the symmetric normal intervals they produce. For an
     /// empirical, possibly asymmetric interval, use
     /// [`QuantileForecaster`](chronix_analytics::forecast::QuantileForecaster).

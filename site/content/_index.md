@@ -48,15 +48,13 @@ curl localhost:8086/api/v1/chronix/sql \\
 ```
 """
 
-# Every number below is stated, with the test or bench that pins it, in the
-# README or on docs/performance.md. Change one there first.
 [[extra.cards]]
 title = "In your binary"
-stat = "under 25 MiB"
-stat_note = "peak heap for an hour of gateway ingest and rollups"
-body = "Store readings locally, build rollups in the background and erase the live database when a device changes hands."
-href = "@/guides/run-on-a-gateway.md"
-more = "Run it on a gateway"
+stat = "246 MiB"
+stat_note = "peak process RSS during a 50-meter event-day on Apple M4 Pro"
+body = "The workload retains 25 hours of one-second readings and three years of quarter-hour means. Reproduce the disk, memory and recovery measurements on your gateway."
+href = "@/guides/edge-budget.md"
+more = "Measure an edge deployment"
 
 [[extra.cards]]
 title = "Analytics in the engine"

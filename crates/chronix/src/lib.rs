@@ -67,7 +67,7 @@
 //! [changelog](https://github.com/hupe1980/chronix/blob/main/CHANGELOG.md).
 
 #![warn(missing_docs)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![allow(clippy::module_name_repetitions)]
 
 /// Analytics configuration types for the Rust API.
@@ -128,6 +128,7 @@ pub use db::Chronix;
 pub use db::DatabaseStatistics;
 pub use db::SegmentInfo;
 pub use db::{CardinalityScope, CardinalityStats, MAX_CARDINALITY_LIMIT, NameCount};
+pub use delete::PhysicalDeleteReceipt;
 pub use delete::{DeleteBuilder, DeleteOutcome, DeleteRequest, DropMeasurementOutcome};
 pub use detector::{DetectorBuilder, DetectorDeclaration, DetectorInfo, DetectorStatus, Season};
 pub use error::DbError;

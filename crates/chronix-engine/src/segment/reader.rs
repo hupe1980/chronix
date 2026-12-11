@@ -235,6 +235,18 @@ impl SegmentReader {
         // default read-ahead window, reducing page faults on sequential scans.
         data.advise(Advice::Sequential)?;
 
+        let (header, metadata) = Self::parse_metadata(&data)?;
+        Ok(Self {
+            data,
+            header,
+            metadata,
+            path,
+            #[cfg(feature = "field-encryption")]
+            key_provider: None,
+        })
+    }
+
+    fn parse_metadata(data: &[u8]) -> Result<(SegmentHeader, SegmentMetadata)> {
         if data.len() < HEADER_SIZE + FOOTER_SIZE {
             return Err(SegmentError::CorruptFile {
                 detail: format!(
@@ -262,7 +274,10 @@ impl SegmentReader {
         }
 
         // Verify independent metadata checksum
-        let metadata_start = footer.metadata_offset as usize;
+        let metadata_start =
+            usize::try_from(footer.metadata_offset).map_err(|_| SegmentError::CorruptFile {
+                detail: "metadata offset exceeds the address space".to_owned(),
+            })?;
         if metadata_start < footer_start {
             let metadata_bytes = &data[metadata_start..footer_start];
             let computed_meta_crc = crc32c::crc32c(metadata_bytes);
@@ -302,14 +317,7 @@ impl SegmentReader {
             });
         }
 
-        Ok(Self {
-            data,
-            header,
-            metadata,
-            path,
-            #[cfg(feature = "field-encryption")]
-            key_provider: None,
-        })
+        Ok((header, metadata))
     }
 
     /// Returns the segment header.
@@ -1404,6 +1412,44 @@ mod tests {
         let key = SeriesKey::new("cpu_usage", tags).unwrap();
         let fields = BTreeMap::from([("cpu".to_string(), FieldValue::F64(cpu))]);
         Point::new(key, fields, ts).unwrap()
+    }
+
+    #[test]
+    fn validates_metadata_before_exposing_a_mapping() {
+        let header = SegmentHeader {
+            version: crate::segment::header::VERSION,
+            flags: 0,
+            created_at: 0,
+            min_timestamp: 0,
+            max_timestamp: 0,
+            row_count: 0,
+            column_count: 0,
+            series_count: 0,
+            compression: 2,
+            sort_order: 0,
+        };
+        let metadata = SegmentMetadata {
+            columns: vec![],
+            row_group_blocks: vec![],
+            zstd_dictionary: None,
+        }
+        .to_bytes()
+        .unwrap();
+        let mut bytes = header.to_bytes();
+        bytes.extend_from_slice(&metadata);
+        let footer = SegmentFooter {
+            metadata_offset: HEADER_SIZE as u64,
+            row_group_count: 0,
+            checksum: crc32c::crc32c(&bytes),
+            metadata_checksum: crc32c::crc32c(&metadata),
+        };
+        bytes.extend_from_slice(&footer.to_bytes());
+        assert_eq!(SegmentReader::parse_metadata(&bytes).unwrap().0, header);
+        bytes[HEADER_SIZE] ^= 1;
+        assert!(matches!(
+            SegmentReader::parse_metadata(&bytes),
+            Err(SegmentError::ChecksumMismatch { .. })
+        ));
     }
 
     #[test]

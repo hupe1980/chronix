@@ -135,30 +135,37 @@ fn schema_to_arrow(ms: &MeasurementSchema, keep_namespace: bool) -> SchemaRef {
 
     let fields: Vec<Field> = columns
         .into_iter()
-        .map(|col| match col.role {
-            ColumnRole::Timestamp => Field::new(
-                chronix_core::TIME_COLUMN,
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                false,
-            ),
-            // `_start` sits beside `_time` and reads as a `TIMESTAMP`, so
-            // `_time - _start` is an interval; null where none was sent.
-            ColumnRole::StartTimestamp => Field::new(
-                &col.name,
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
-            ColumnRole::Tag => Field::new(&col.name, DataType::Utf8, true),
-            ColumnRole::Field => {
-                // A *field* of timestamp type is an ordinary column here, so
-                // it is presented as SQL's timestamp rather than the storage
-                // layer's `Int64`; everything else is the shared mapping.
-                let dt = if col.column_type == ColumnType::Timestamp {
-                    DataType::Timestamp(TimeUnit::Nanosecond, None)
-                } else {
-                    chronix_query::column_type_to_arrow(col.column_type)
-                };
-                Field::new(&col.name, dt, true)
+        .map(|col| {
+            let field = match col.role {
+                ColumnRole::Timestamp => Field::new(
+                    chronix_core::TIME_COLUMN,
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    false,
+                ),
+                // `_start` sits beside `_time` and reads as a `TIMESTAMP`, so
+                // `_time - _start` is an interval; null where none was sent.
+                ColumnRole::StartTimestamp => Field::new(
+                    &col.name,
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    true,
+                ),
+                ColumnRole::Tag => Field::new(&col.name, DataType::Utf8, true),
+                ColumnRole::Field => {
+                    // A *field* of timestamp type is an ordinary column here, so
+                    // it is presented as SQL's timestamp rather than the storage
+                    // layer's `Int64`; everything else is the shared mapping.
+                    let dt = if col.column_type == ColumnType::Timestamp {
+                        DataType::Timestamp(TimeUnit::Nanosecond, None)
+                    } else {
+                        chronix_query::column_type_to_arrow(col.column_type)
+                    };
+                    Field::new(&col.name, dt, true)
+                }
+            };
+            if keep_namespace {
+                field.with_metadata(crate::db::role_metadata(col.role))
+            } else {
+                field
             }
         })
         .collect();
@@ -443,7 +450,7 @@ impl TableProvider for ChronixTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
@@ -459,7 +466,7 @@ impl TableProvider for ChronixTableProvider {
             self.db.clone(),
             self.measurement.clone(),
             self.schema.clone(),
-            projection.map(Vec::as_slice),
+            projection,
             pushdown.time_start,
             pushdown.time_end,
             pushdown.tag_filters,

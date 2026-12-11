@@ -16,7 +16,7 @@
 //! | Prometheus  | 8086        | `/metrics` endpoint on HTTP server   |
 
 #![warn(missing_docs)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 // ── The server's security surface is not optional ───────────────────────
 //

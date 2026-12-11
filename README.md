@@ -42,14 +42,18 @@ Building from source requires Rust 1.95 or newer. Install the server with `cargo
 
 - **It runs inside your binary.** A file-locked directory, a crash-safe WAL and one
   maintenance thread that flushes, compacts, rolls up and enforces retention. The gateway
-  preset peaks **under 25 MiB** of heap for an hour of ingest and rollups.
+  preset peaks **under 25 MiB** of heap for an hour of ingest and rollups. For longer
+  retention windows, measure RSS, disk usage and recovery on the target filesystem.
+  [Edge budget](https://hupe1980.github.io/chronix/guides/edge-budget/).
 - **Read a whole quarter with one timestamp.** Declare a tier at startup with
   `ensure_rollup`, then read a bucket by its start. Live and stored buckets have
   the same boundaries, typed empty results and integer sample counts.
   [Rollups and retention](https://hupe1980.github.io/chronix/guides/rollups-and-retention/).
+- **Erase a series interval with a receipt.** Reclaim exact-series history from live segments, the WAL, materialised rollups and a specified local Parquet archive. [Physical series deletion](https://hupe1980.github.io/chronix/guides/physical-series-deletion/).
 - **Analytics are in the engine.** Forecasting with the model picked by cross-validation,
   anomaly detection, and detectors you declare once and the store keeps — callable from Rust,
-  SQL and the server. Estimates are checked against statsmodels and scipy.
+  SQL and the server. Embedded applications can also register a forecast provider and
+  compare it with a built-in model on held-out data. [Forecast providers](https://hupe1980.github.io/chronix/guides/forecast-provider/).
 - **Exact where exactness is the point.** A `Decimal` field type keeps meter registers and
   prices exact through every write path, aggregate and wire format. Pcodec compresses
   realistic meter data **5–29×**, and decimal registers up to **475×**.
@@ -129,6 +133,8 @@ segments were removed, deferred or failed. [Rust API](https://hupe1980.github.io
 Pre-1.0: a minor release may change the API, and the changelog lists every break. The on-disk
 format is **generation 2 and frozen** — a later release does nothing to a data directory. A
 directory written by chronix 0.7 or earlier is refused at open with the remedy in the message.
+
+Report suspected vulnerabilities through the [security policy](SECURITY.md).
 
 ## License
 

@@ -97,12 +97,6 @@ fn reject_nested_introspection(plan: &LogicalPlan) -> DfResult<()> {
 ///
 /// Returns [`DataFusionError::Plan`] naming the offending construct.
 pub fn verify_read_only(plan: &LogicalPlan) -> DfResult<()> {
-    // `DescribeTable` names a table and produces its column list — strictly
-    // less than the `SELECT *` the caller could already run.
-    if matches!(plan, LogicalPlan::DescribeTable(_)) {
-        return Ok(());
-    }
-
     // Verify what an EXPLAIN wraps, not the wrapper: `verify_plan` looks at
     // the node it is given, and an `Explain` around an `Insert` is not a
     // DML node.

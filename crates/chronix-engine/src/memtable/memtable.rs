@@ -675,10 +675,6 @@ impl Default for Memtable {
     }
 }
 
-// SAFETY: `SkipMap` is `Send + Sync`, and all other fields are atomic types.
-// The `Memtable` is safe to share across threads.
-// (This is automatically derived, but we document it explicitly.)
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,6 +1174,15 @@ mod calibration {
 
     #[global_allocator]
     static ALLOC: Counting = Counting;
+
+    #[test]
+    fn allocator_accounts_for_allocation_and_release() {
+        let before = thread_live();
+        let allocation = std::hint::black_box(vec![0u8; 1024]);
+        assert_eq!(thread_live() - before, 1024);
+        drop(allocation);
+        assert_eq!(thread_live(), before);
+    }
 
     /// A gateway's shape: 50 series, two fields, a few hundred
     /// points each. The estimate must land within a quarter of what the

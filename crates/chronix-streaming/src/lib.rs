@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! # Chronix Streaming
 //!
 //! The reactive layer of Chronix:

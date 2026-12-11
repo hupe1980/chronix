@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! # Chronix Engine
 //!
 //! The storage engine of Chronix — everything between an accepted write and

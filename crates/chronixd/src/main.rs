@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `chronixd` — the Chronix time-series database server.
 //!
 //! ```text

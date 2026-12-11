@@ -629,18 +629,17 @@ async fn flight_do_put_reaches_the_series_quota() {
             transaction_id: None,
         };
         let descriptor = FlightDescriptor::new_cmd(cmd.as_any().encode_to_vec());
-        let data: Vec<_> =
-            arrow_flight::utils::batches_to_flight_data(schema.as_ref(), vec![batch])
-                .unwrap()
-                .into_iter()
-                .enumerate()
-                .map(|(i, mut d)| {
-                    if i == 0 {
-                        d.flight_descriptor = Some(descriptor.clone());
-                    }
-                    d
-                })
-                .collect();
+        let data: Vec<_> = arrow_flight::utils::batches_to_flight_data(schema.as_ref(), [&batch])
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut d)| {
+                if i == 0 {
+                    d.flight_descriptor = Some(descriptor.clone());
+                }
+                d
+            })
+            .collect();
         with_namespace(futures::stream::iter(data), "f")
     };
 

@@ -103,7 +103,12 @@ impl CrossValidator {
             ));
         }
 
-        let required = self.min_train_size + self.horizon;
+        if self.min_train_size == 0 || self.horizon == 0 || self.n_folds == 0 {
+            return Err(ForecastError::InvalidInput(
+                "training size, horizon and fold count must be positive".into(),
+            ));
+        }
+        let required = self.min_train_size.saturating_add(self.horizon);
         if n < required {
             return Err(ForecastError::InvalidInput(format!(
                 "need at least {} observations (min_train={} + horizon={}), got {}",
@@ -113,6 +118,13 @@ impl CrossValidator {
 
         // Calculate step size so that folds are evenly spaced.
         let available = n - self.min_train_size - self.horizon;
+        if self.n_folds > available + 1 {
+            return Err(ForecastError::InvalidInput(format!(
+                "requested {} folds but only {} distinct training origins fit",
+                self.n_folds,
+                available + 1
+            )));
+        }
         let step = if self.n_folds <= 1 {
             0
         } else {
@@ -143,8 +155,9 @@ impl CrossValidator {
             model.fit(train_ts, train_vals)?;
 
             let forecast = model.predict(test_end - test_start)?;
-            let predicted = &forecast.values[..test_vals.len().min(forecast.values.len())];
-            let actual = &test_vals[..predicted.len()];
+            forecast.validate_prediction(train_ts[train_ts.len() - 1], test_vals.len())?;
+            let predicted = &forecast.values;
+            let actual = test_vals;
 
             let rmse = diagnostics::rmse(actual, predicted).unwrap_or(f64::NAN);
             let mae = diagnostics::mae(actual, predicted).unwrap_or(f64::NAN);
@@ -298,6 +311,19 @@ mod tests {
             .unwrap();
         assert_eq!(result.folds.len(), 1);
         assert_eq!(result.folds[0].train_size, 30);
+    }
+
+    #[test]
+    fn refuses_more_folds_than_distinct_origins() {
+        let (ts, vals) = make_linear_data(42);
+        for (train, horizon, folds) in [(30, 10, 4), (30, usize::MAX, 1), (30, 10, usize::MAX)] {
+            let cv =
+                CrossValidator::new(CrossValidationMode::ExpandingWindow, train, horizon, folds);
+            assert!(
+                cv.evaluate(&ts, &vals, || Box::new(SesModel::new(None)))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

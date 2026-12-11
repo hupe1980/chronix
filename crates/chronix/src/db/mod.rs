@@ -17,6 +17,7 @@ mod erase;
 pub(crate) mod exec;
 pub(crate) mod leases;
 mod lifecycle;
+pub(crate) mod physical_delete;
 mod query;
 mod rollup;
 mod stream;
@@ -117,6 +118,8 @@ pub struct DatabaseStatistics {
     pub measurement_count: usize,
     /// Current WAL sequence number.
     pub wal_sequence: u64,
+    /// Successful WAL data-file syncs since open, including foreground and periodic syncs.
+    pub wal_fsyncs: u64,
     /// Number of tombstoned (soft-deleted) series.
     pub tombstone_count: usize,
     /// Segment files a running scan has been handed and may still open.
@@ -461,7 +464,7 @@ impl Chronix {
     /// unreadable, or WAL replay fails.
     pub fn open(config: ChronixConfig) -> Result<Self> {
         let executor = exec::Executor::new(config.parallelism);
-        Self::open_with_executor(config, executor)
+        Self::open_with_executor(config, executor, false)
     }
 
     /// Open a database whose queries and analytics run on the host's rayon
@@ -482,11 +485,15 @@ impl Chronix {
     ///
     /// Same failure modes as [`Chronix::open`].
     pub fn open_with_pool(config: ChronixConfig, pool: Arc<rayon::ThreadPool>) -> Result<Self> {
-        Self::open_with_executor(config, exec::Executor::injected(pool))
+        Self::open_with_executor(config, exec::Executor::injected(pool), false)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn open_with_executor(config: ChronixConfig, executor: exec::Executor) -> Result<Self> {
+    fn open_with_executor(
+        config: ChronixConfig,
+        executor: exec::Executor,
+        recovering: bool,
+    ) -> Result<Self> {
         let data_dir = &config.data_dir;
         let read_only = config.read_only;
         if read_only {
@@ -494,6 +501,17 @@ impl Chronix {
         }
         let lock = erase::DirectoryLock::acquire(data_dir, read_only)?;
 
+        let pending = physical_delete::intent::exists(data_dir)?;
+        if pending != recovering {
+            return Err(DbError::InvalidRequest(
+                if pending {
+                    "a selective deletion is pending; call Chronix::resume_physical_delete"
+                } else {
+                    "no selective deletion is pending"
+                }
+                .into(),
+            ));
+        }
         info!(data_dir = %data_dir.display(), read_only, "Opening Chronix database");
 
         // Ensure sub-directories exist
@@ -574,6 +592,7 @@ impl Chronix {
             wal,
             (blooms, tag_index),
             known_series,
+            recovering,
         )
     }
 
@@ -601,6 +620,7 @@ impl Chronix {
         wal: Arc<WalWriter>,
         (blooms, tag_index): (BTreeMap<u64, SeriesBloomFilter>, TagInvertedIndex),
         mut known_series: HashSet<String>,
+        recovering: bool,
     ) -> Result<Self> {
         let read_only = config.read_only;
         let data_dir = config.data_dir.clone();
@@ -849,7 +869,7 @@ impl Chronix {
             db.flush()?;
         }
         db.load_detector_marks();
-        if !read_only {
+        if !read_only && !recovering {
             crate::maintenance::spawn(&db);
         }
         Ok(db)

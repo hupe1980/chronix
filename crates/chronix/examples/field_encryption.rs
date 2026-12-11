@@ -1,8 +1,4 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-// examples favour brevity
-// `set_var` is `unsafe` since Rust 2024. This example is single-threaded and
-// sets its variable once, before the database exists.
-#![allow(unsafe_code)]
 //! # Per-Column Encryption
 //!
 //! A named field's data blocks are AES-256-GCM encrypted inside the `.csx`
@@ -65,20 +61,21 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-
-    // ── 1. The key, from the environment ───────────────────────
-    //
-    // In production a secrets manager injects this. Here we generate one and
-    // set it before the database exists.
-    let key = [0x5au8; 32];
-    let encoded = {
+    if std::env::var_os("CHRONIX_EXAMPLE_KEY_PHI").is_none() {
         use base64::Engine as _;
-        base64::engine::general_purpose::STANDARD.encode(key)
-    };
-    // SAFETY: single-threaded, once, before anything reads the environment.
-    unsafe { std::env::set_var("CHRONIX_EXAMPLE_KEY_PHI", &encoded) };
-
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .env(
+                "CHRONIX_EXAMPLE_KEY_PHI",
+                base64::engine::general_purpose::STANDARD.encode([0x5au8; 32]),
+            )
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err("encryption example failed".into())
+        };
+    }
+    let dir = tempfile::tempdir()?;
     let declaration = FieldEncryption {
         // Column names are global: a `patient_id` is sensitive in every
         // measurement that has one.

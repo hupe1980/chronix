@@ -27,12 +27,23 @@ impl Chronix {
         };
 
         let cfg = config.unwrap_or_default();
-        let (timestamps, values) =
-            self.fetch_series_data(measurement, field, tags, start_ns, end_ns)?;
-        let (timestamps, values) = match cfg.step_ns {
-            Some(step) => bucket_mean(&timestamps, &values, start_ns, end_ns, step)?,
-            None => (timestamps, values),
-        };
+        if !(cfg.confidence > 0.0 && cfg.confidence < 1.0)
+            || cfg.lower_bound.is_some_and(|floor| !floor.is_finite())
+        {
+            return Err(DbError::InvalidRequest(
+                "forecast requires a confidence strictly between zero and one and a finite floor"
+                    .into(),
+            ));
+        }
+        let (timestamps, values) = self.forecast_training_data(
+            measurement,
+            field,
+            tags,
+            start_ns,
+            end_ns,
+            cfg.step_ns,
+            horizon,
+        )?;
 
         if values.len() < 2 {
             return Err(DbError::Internal(
@@ -75,19 +86,22 @@ impl Chronix {
             },
         };
 
-        let result = self
+        let mut result = self
             .executor
             .run(|| {
                 model.fit(&timestamps, &values)?;
-                model.predict(horizon)
+                model.predict_at_confidence(horizon, cfg.confidence)
             })
             .map_err(|e| DbError::Internal(e.to_string()))?;
-
-        // Every model builds a 95 % interval; rescale it to the requested
-        // `confidence`.
-        let mut result = result
-            .with_confidence(cfg.confidence)
-            .map_err(|e| DbError::Internal(e.to_string()))?;
+        if result.confidence_level.to_bits() != cfg.confidence.to_bits() {
+            return Err(DbError::InvalidRequest(format!(
+                "requested confidence {}, model returned {}",
+                cfg.confidence, result.confidence_level
+            )));
+        }
+        result
+            .validate_prediction(timestamps[timestamps.len() - 1], horizon)
+            .map_err(|e| DbError::InvalidRequest(format!("forecast output: {e}")))?;
         if let Some(min) = cfg.lower_bound {
             result.clamp_below(min);
         }
@@ -124,7 +138,7 @@ impl Chronix {
         options: Option<chronix_analytics::forecast::AutoForecastOptions>,
     ) -> Result<chronix_analytics::forecast::AutoForecast> {
         let (timestamps, values) =
-            self.fetch_series_data(measurement, field, tags, start_ns, end_ns)?;
+            self.forecast_training_data(measurement, field, tags, start_ns, end_ns, None, horizon)?;
         let options = options.unwrap_or_default();
         self.executor
             .run(|| {
@@ -164,15 +178,50 @@ impl Chronix {
         horizon: usize,
         options: Option<chronix_analytics::forecast::AutoForecastOptions>,
     ) -> Result<chronix_analytics::forecast::AutoForecast> {
-        let (timestamps, values) =
-            self.fetch_series_data(measurement, field, tags, start_ns, end_ns)?;
-        let (timestamps, values) = bucket_mean(&timestamps, &values, start_ns, end_ns, step_ns)?;
+        let (timestamps, values) = self.forecast_training_data(
+            measurement,
+            field,
+            tags,
+            start_ns,
+            end_ns,
+            Some(step_ns),
+            horizon,
+        )?;
         let options = options.unwrap_or_default();
         self.executor
             .run(|| {
                 chronix_analytics::forecast::auto_forecast(&timestamps, &values, horizon, &options)
             })
             .map_err(|e| DbError::Internal(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forecast_training_data(
+        &self,
+        measurement: &str,
+        field: &str,
+        tags: &[(&str, &str)],
+        start: i64,
+        end: i64,
+        step: Option<i64>,
+        horizon: usize,
+    ) -> Result<(Vec<i64>, Vec<f64>)> {
+        let limits = &self.config().analytics;
+        if horizon == 0 || horizon > limits.max_forecast_horizon {
+            return Err(DbError::InvalidRequest(format!(
+                "forecast horizon {horizon} must be in 1..={} (analytics.max_forecast_horizon)",
+                limits.max_forecast_horizon
+            )));
+        }
+        let (timestamps, values) = self.fetch_series_data(measurement, field, tags, start, end)?;
+        let (mut timestamps, mut values) = match step {
+            Some(step) => bucket_mean(&timestamps, &values, start, end, step)?,
+            None => (timestamps, values),
+        };
+        let skip = timestamps.len().saturating_sub(limits.max_training_points);
+        timestamps.drain(..skip);
+        values.drain(..skip);
+        Ok((timestamps, values))
     }
 
     /// Detect anomalies in a series.
@@ -271,8 +320,7 @@ impl Chronix {
 
     /// Fetch raw (timestamps, values) for a single field+tags combination.
     ///
-    /// Uses memtable scan for in-memory data. For persisted data, build
-    /// a query via [`Chronix::query()`] and [`Chronix::execute()`].
+    /// Streams the selected time range across memtables and persisted segments.
     pub fn fetch_series_data(
         &self,
         measurement: &str,
@@ -289,12 +337,15 @@ impl Chronix {
         }
         builder = builder.range(start_ns, end_ns);
         let plan = builder.build()?;
-        let batches = self.execute_stream(&plan)?;
+        let batches = self
+            .execute_iter(&plan)?
+            .with_max_total_bytes(self.config().max_query_result_bytes);
 
         let mut timestamps = Vec::new();
         let mut values = Vec::new();
 
-        for batch in &batches {
+        for batch in batches {
+            let batch = batch?;
             let schema = batch.schema();
 
             // Find timestamp column
@@ -355,7 +406,7 @@ fn bucket_mean(
     // One accumulator per bucket; a window of more than a million steps is
     // a step chosen too small, not a series worth fitting.
     const MAX_BUCKETS: i64 = 1_000_000;
-    let buckets = end.saturating_sub(start).max(0) / step + 1;
+    let buckets = (end.saturating_sub(start).max(0) / step).saturating_add(1);
     if buckets > MAX_BUCKETS {
         return Err(DbError::InvalidRequest(format!(
             "step {step} ns splits the window into {buckets} buckets; at most {MAX_BUCKETS}"

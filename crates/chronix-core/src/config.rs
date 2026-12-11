@@ -656,12 +656,12 @@ impl ChronixConfig {
     ///
     /// Compared to the default configuration:
     ///
-    /// - **Memory budget ≈ 48 MB** — 8 MB memtable flush threshold,
-    ///   24 MB total memtable budget, 16 MB segment cache.
-    /// - **Flash-friendly WAL** — `Periodic(5s)` fsync coalesces syncs to
-    ///   reduce write amplification and flash wear; up to ~5 s of the most
-    ///   recent writes may be lost on power failure. Choose
-    ///   [`FsyncPolicy::PerBatch`] instead if that is not acceptable.
+    /// - **Memory settings** — 8 MiB memtable flush threshold within a 24 MiB
+    ///   total memtable budget, and a 16 MiB segment cache. Peak process RSS
+    ///   also includes scans, compaction, catalogs and the runtime.
+    /// - **Periodic WAL** — sync every five seconds. A process killed between
+    ///   syncs can lose acknowledged batches. Choose [`FsyncPolicy::PerBatch`]
+    ///   to wait for each batch sync before acknowledgement.
     /// - **Single compaction worker** — bounds background CPU and I/O.
     /// - **Serial queries and analytics** — [`Parallelism::Serial`]: a scan
     ///   or forecast runs on the caller's thread and starts no other.

@@ -717,11 +717,7 @@ async fn stream_batches(batches: Vec<RecordBatch>) -> Result<Response<DoGetStrea
     let schema_flight_data: FlightData = arrow_flight::SchemaAsIpc::new(&schema, &options).into();
 
     let data_gen = IpcDataGenerator::default();
-    // Arrow 59 removed the pre-IPC-format-1.0 `preserve_dict_id` path; the
-    // tracker now only decides whether a replaced dictionary is an error.
     let mut dictionary_tracker = DictionaryTracker::new(false);
-    // Arrow 59 threads a reusable compression scratch buffer through encoding
-    // instead of allocating one per batch.
     let mut ipc_write_context = arrow::ipc::writer::IpcWriteContext::default();
 
     // Build an iterator that yields schema, then each batch's encoded data.

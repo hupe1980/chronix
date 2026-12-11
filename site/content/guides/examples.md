@@ -37,6 +37,7 @@ cargo run -p chronix --features object-store --example cold_tier
 | Example | Description |
 |---------|-------------|
 | [forecast](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/forecast.rs) | All forecast models: Linear Regression, SES, Holt, Holt-Winters, ARIMA, SARIMA |
+| [forecast_provider](@/guides/forecast-provider.md) | Compare a registered hourly load predictor with built-in SES over five held-out days |
 | [anomaly_detection](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/anomaly_detection.rs) | All anomaly methods: Z-Score, Modified Z-Score, IQR, Dynamic Threshold, Forecast Residual |
 | [declared_detector](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/declared_detector.rs) | A PV plant-health monitor the store keeps: a quarter-hour performance ratio judged against the same quarter hour on the Berlin wall clock, a simulated year across both clock changes, a 15 % degradation caught within hours |
 | [continuous_forecast](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/continuous_forecast.rs) | Continuous forecasting engine with accuracy tracking and automatic refit |
@@ -90,3 +91,5 @@ cargo run -p chronix --features object-store --example cold_tier
 | [quickstart](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/quickstart.rs) | The program from the Getting Started page — open, write, query, close |
 | [quantile_forecast](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/quantile_forecast.rs) | Prediction intervals from empirical residual quantiles, with conformal correction |
 | [cold_tier](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/cold_tier.rs) | Tiering segments to object storage as Hive-partitioned Parquet, and querying them with SQL (needs `--features object-store`) |
+
+Measure a full retained household store and process-kill recovery with the [edge budget harness](@/guides/edge-budget.md).

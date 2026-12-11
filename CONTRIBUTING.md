@@ -32,6 +32,18 @@ Preflight runs what CI gates on. `cargo fmt --all` formats and always succeeds; 
 - Run tests in both the default and the feature builds (preflight does): an assertion can
   hold with a feature on and fail without it.
 
+## Unsafe code
+
+Eleven workspace packages forbid unsafe code at their production roots. The engine
+and analytics crates deny it by default. Keep each exception beside its safety
+argument. Analytics uses CPU feature checks before calling architecture-specific
+SIMD kernels. The engine maps immutable segment files and issues page advice.
+Published segment files must stay immutable while readers hold their mappings.
+Test and benchmark allocation counters delegate to the system allocator.
+
+CI uses Miri for SIMD comparisons, segment metadata parsing and allocator accounting.
+Native tests exercise file-backed mappings and platform-specific kernels.
+
 ## Documentation
 
 The site at <https://hupe1980.github.io/chronix> is built from `site/` with
@@ -90,7 +102,8 @@ After a release, check that every crate rendered on docs.rs.
 
 ## Reporting issues
 
-Search existing issues first, include a minimal reproduction, and say what you expected and
+Report vulnerabilities through the private channel in [SECURITY.md](SECURITY.md).
+For other issues, search existing issues first, include a minimal reproduction, and say what you expected and
 what happened.
 
 ## License

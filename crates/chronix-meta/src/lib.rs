@@ -29,7 +29,7 @@
 // here would only move the conversion into every trait impl of a frozen tier.
 #![allow(clippy::result_large_err)]
 #![warn(missing_docs)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![allow(clippy::module_name_repetitions)]
 
 /// gRPC-based MetaNode admin API — server and client.

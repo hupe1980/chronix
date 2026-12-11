@@ -1374,9 +1374,8 @@ mod tests {
     ///
     /// It did the opposite on the batch path — the path every write to the
     /// database takes — which made `FsyncPolicy::Periodic(5s)` identical to
-    /// `PerWrite`. The preset exists for flash-backed embedded storage, where
-    /// the fsync rate is the wear rate, so "identical to `PerWrite`" is the
-    /// whole cost the setting was chosen to avoid. The single-record `append`
+    /// `PerWrite`. The preset coalesces sync calls on flash-backed embedded
+    /// storage. The single-record `append`
     /// honoured the policy, so the two paths disagreed about what one policy
     /// meant, and nothing compared them.
     #[test]

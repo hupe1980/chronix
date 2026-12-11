@@ -4,7 +4,7 @@ description = "Fit Chronix on a 512 MB gateway: the small preset, memory budgets
 weight = 90
 +++
 
-Chronix runs on a 512 MB gateway with `Chronix::open_small` (or `[database]` settings to match). For a device handover, release other handles and call `db.erase()?` to remove its live local history. [Decommission an embedded store](@/guides/operate.md#decommission-an-embedded-store).
+For a memory-constrained gateway, start with `Chronix::open_small` (or `[database]` settings to match). Measure the full workload before choosing RAM. [Edge resource budget](@/guides/edge-budget.md). For a device handover, release other handles and call `db.erase()?` to remove its live local history. [Decommission an embedded store](@/guides/operate.md#decommission-an-embedded-store).
 
 ## Workload Profiles
 
@@ -19,16 +19,13 @@ monitoring.
 ```toml
 [database]
 wal_fsync_policy = "periodic_5000" # fsync every 5 s, not every batch
-memtable_flush_threshold = 200000  # Rows; fewer, larger flushes
+memtable_flush_threshold = 67108864 # Bytes, 64 MiB per flush
 max_memtable_memory = 268435456    # 256 MiB across all shards
 compaction_concurrency = 4         # More parallel compaction
 compression = "lz4"                # Cheapest to write
 ```
 
-`wal_fsync_policy` is the one with a real trade: `per_write` survives a
-power cut with no loss, `per_batch` loses at most one in-flight batch, and
-`periodic_<ms>` bounds the fsync *rate* — which on flash is the wear rate —
-at the cost of a bounded window of unsynced writes.
+`per_write` and `per_batch` wait for the corresponding WAL sync before acknowledging a write or batch. `periodic_<ms>` allows an acknowledged batch to remain in the process buffer between syncs. Power-loss behavior also depends on the filesystem and storage controller honoring flushes. Flash wear depends on bytes written, the device and its write amplification. [Measure writes and recovery](@/guides/edge-budget.md).
 
 **An encrypted column costs nothing measurable on the write path.** Its
 values are sealed in the write-ahead log once per batch per key, and on
@@ -43,7 +40,7 @@ Analytical queries over large ranges — dashboards, model training.
 ```toml
 [database]
 wal_fsync_policy = "per_batch"
-segment_cache_size = 512           # Decoded segments held in memory
+segment_cache_size = 536870912     # Bytes, 512 MiB cache budget
 enable_last_value_cache = true     # Sub-100 µs "latest value" reads
 compression = "zstd"               # Smaller segments, less I/O per scan
 zstd_level = 6
@@ -60,7 +57,7 @@ below for what the budget actually contains.
 
 ### What the engine holds
 
-`DatabaseStatistics::resident_memory_bytes()` is the sum of five terms, each
+`DatabaseStatistics::resident_memory_bytes()` is the sum of four terms, each
 reported separately and each exported as a gauge:
 
 | Term | Gauge | Grows with |

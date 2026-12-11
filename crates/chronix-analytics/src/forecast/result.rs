@@ -166,6 +166,72 @@ pub enum ModelParams {
 }
 
 impl ForecastResult {
+    pub(crate) fn at_native_confidence(self, requested: f64) -> Result<Self, super::ForecastError> {
+        if !(requested > 0.0 && requested < 1.0)
+            || requested.to_bits() != self.confidence_level.to_bits()
+        {
+            return Err(super::ForecastError::InvalidInput(format!(
+                "requested confidence {requested}, provider returned {}",
+                self.confidence_level
+            )));
+        }
+        Ok(self)
+    }
+
+    /// Validate the shape, timeline and interval of a completed prediction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incomplete horizon, non-finite or unordered
+    /// bounds, timestamps at or before training, or an invalid confidence level.
+    pub fn validate_prediction(
+        &self,
+        last_observation: i64,
+        horizon: usize,
+    ) -> Result<(), super::ForecastError> {
+        use super::ForecastError;
+        if horizon == 0
+            || [
+                self.values.len(),
+                self.timestamps.len(),
+                self.confidence_lower.len(),
+                self.confidence_upper.len(),
+            ]
+            .into_iter()
+            .any(|length| length != horizon)
+        {
+            return Err(ForecastError::InvalidInput(format!(
+                "forecast must contain {horizon} values, timestamps and interval pairs"
+            )));
+        }
+        if !(self.confidence_level > 0.0 && self.confidence_level < 1.0) {
+            return Err(ForecastError::InvalidInput(
+                "forecast confidence must be strictly between zero and one".into(),
+            ));
+        }
+        let mut previous = last_observation;
+        for i in 0..horizon {
+            let (lo, point, hi) = (
+                self.confidence_lower[i],
+                self.values[i],
+                self.confidence_upper[i],
+            );
+            if self.timestamps[i] <= previous
+                || !lo.is_finite()
+                || !point.is_finite()
+                || !hi.is_finite()
+                || lo > point
+                || point > hi
+            {
+                return Err(ForecastError::InvalidInput(format!(
+                    "invalid forecast timestamp, point or interval at step {i}"
+                )));
+            }
+            previous = self.timestamps[i];
+        }
+        Ok(())
+    }
+
     /// Clamp the point forecast and both interval bounds at `min`.
     ///
     /// For a quantity that cannot go below a known floor — power, a count, a

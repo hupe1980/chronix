@@ -21,6 +21,14 @@ pub(super) struct DirectoryLock {
 }
 
 impl DirectoryLock {
+    /// Confirm ambient storage APIs still address the root held by this lock.
+    pub(super) fn same_root(&self, path: &Path) -> io::Result<bool> {
+        use cap_fs_ext::MetadataExt;
+        let actual = Dir::open_ambient_dir(path, cap_std::ambient_authority())?.dir_metadata()?;
+        let held = self.root.dir_metadata()?;
+        Ok((actual.dev(), actual.ino()) == (held.dev(), held.ino()))
+    }
+
     /// Pin the storage root before processing relative catalog paths.
     pub(super) fn segments_dir(&self) -> io::Result<Dir> {
         cap_fs_ext::DirExt::open_dir_nofollow(&self.root, "segments")
@@ -197,6 +205,32 @@ impl DirectoryLock {
     pub(super) fn begin_erasure(&self) -> io::Result<()> {
         self.root.open(".")?.sync_all()?;
         self.write_record(ERASE_INTENT)
+    }
+
+    /// A closed query can leave arbitrary rows in its scratch files after a
+    /// process crash. No live session holds these when selective erase runs.
+    pub(super) fn clear_query_scratch(&self) -> io::Result<()> {
+        use cap_fs_ext::{DirExt, MetadataExt};
+        let mut dirs = match self.root.open_dir_nofollow("spill") {
+            Ok(dir) => vec![dir],
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        while let Some(dir) = dirs.pop() {
+            for entry in dir.entries()? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(dir.open_dir_nofollow(entry.file_name())?);
+                } else if !kind.is_file() || entry.metadata()?.nlink() != 1 {
+                    return Err(io::Error::other(
+                        "unexpected link or file type in query scratch",
+                    ));
+                }
+            }
+        }
+        self.verify_removal("spill", self.root.remove_dir_all("spill"))?;
+        self.root.open(".")?.sync_all()
     }
 
     pub(super) fn finish_erasure(&self) -> Result<()> {

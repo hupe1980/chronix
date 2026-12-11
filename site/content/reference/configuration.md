@@ -79,7 +79,7 @@ let config = ChronixConfig::builder()
 
 ### Analytics
 
-Two bounds, both enforced by the SQL forecast aggregates — and that is the
+Two bounds, enforced by embedded forecasts and the SQL forecast aggregates — and that is the
 whole section. The model, the detector, the confidence level and the anomaly
 threshold are arguments to the analytics API rather than settings, so a
 per-call choice stays a per-call choice; the section has no key for them and
@@ -88,7 +88,7 @@ refuses a file that sets one.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `analytics.max_forecast_horizon` | `usize` | 8760 | Most points one `forecast()` may predict. A call over it is a planning error naming this setting — refused rather than clamped, because a silently shortened forecast is a wrong answer |
-| `analytics.max_training_points` | `usize` | 1,000,000 | Most input points one series feeds a model; the **newest** are kept. `0` means no bound |
+| `analytics.max_training_points` | `usize` | 1,000,000 | Most observations fed to a model. The newest are kept. The value must be positive |
 
 ---
 

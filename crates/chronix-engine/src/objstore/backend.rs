@@ -261,7 +261,11 @@ impl ObjectStoreBackend {
         let url = Url::parse(url_str)?;
         match url.scheme() {
             "file" => {
-                let path = url.path();
+                let path = url
+                    .to_file_path()
+                    .map_err(|()| ObjStoreError::InvalidConfig {
+                        detail: "file URL must name a local filesystem path".into(),
+                    })?;
                 Ok(Arc::new(LocalFileSystem::new_with_prefix(path).map_err(
                     |e| ObjStoreError::InvalidConfig {
                         detail: format!("invalid local path: {e}"),
@@ -643,9 +647,7 @@ impl StorageBackend for ObjectStoreBackend {
             // Cache entry is too small (corrupt?) — fall through to remote
         }
 
-        // Fetch the range directly from remote with retry for transient errors.
-        // object_store 0.13 ranges are `u64`, so this no longer narrows the
-        // offset through `usize` on a 32-bit host.
+        // Keep the remote offset at full width on 32-bit hosts.
         let obj_path = Self::to_obj_path(path);
         let end = offset.checked_add(length as u64).ok_or_else(|| {
             crate::storage::StorageError::InvalidPath {

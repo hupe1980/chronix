@@ -900,8 +900,9 @@ mod tests {
         // must both be preserved after dedup.
         let schema = Arc::new(Schema::new(vec![
             Field::new(chronix_core::TIME_COLUMN, DataType::Int64, false),
-            Field::new("host", DataType::Utf8, true)
-                .with_metadata([("role".into(), "tag".into())].into()),
+            Field::new("host", DataType::Utf8, true).with_metadata(
+                std::collections::HashMap::from([("role".into(), "tag".into())]),
+            ),
             Field::new("value", DataType::Float64, false),
         ]));
 

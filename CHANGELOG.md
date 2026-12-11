@@ -3,6 +3,21 @@
 Notable changes to Chronix, in [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 format. Before 1.0 a breaking change bumps the minor version and a fix the patch.
 
+## [0.13.0] - 2026-12-11
+
+- Added `delete_series_physical` and `resume_physical_delete` for offline,
+  exact-series reclamation with a serializable receipt covering managed hot
+  files, verifiable rollup buckets, WAL files and an optional local archive.
+  Rollup repair requires per-field counts. Local archives now record column roles
+  so selective erasure can distinguish string fields from tags.
+- Embedded Rust applications can register a named forecast provider. Its native
+  prediction intervals are preserved and its output is validated before return.
+- Added a reproducible edge benchmark for retained storage, resident memory,
+  process writes and recovery after a writer is killed.
+- Updated the query stack to DataFusion 56, Arrow 60, and object_store 0.14.
+  The resolved XML parser includes the fixes for RUSTSEC-2026-0194 and RUSTSEC-2026-0195.
+- Updated the Kafka connector to Krafka 0.33.1.
+
 ## [0.12.0] - 2026-12-10
 
 - `Chronix::erase(self)` removes the live local database under the writer lock.

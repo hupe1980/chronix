@@ -35,11 +35,7 @@ pub(super) fn extract_timestamps(
 
 /// Invoke a scalar UDF the way DataFusion does, for tests.
 ///
-/// DataFusion 55 replaced `invoke_batch(&[ColumnarValue], usize)` with
-/// `invoke_with_args(ScalarFunctionArgs)`, which carries the argument fields,
-/// the resolved return field and the session config alongside the values.
-/// Tests only care about the values and the row count, so this builds the rest
-/// from the UDF's own `return_type` — the same way the physical planner does.
+/// The argument fields and return field match the physical planner's inputs.
 #[cfg(test)]
 pub(super) fn invoke_udf(
     udf: &dyn datafusion::logical_expr::ScalarUDFImpl,

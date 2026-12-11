@@ -21,7 +21,7 @@
 //!   configuration with builder pattern.
 
 #![warn(missing_docs)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![allow(clippy::module_name_repetitions)]
 
 pub mod config;

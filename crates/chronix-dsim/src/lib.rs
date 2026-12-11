@@ -23,7 +23,8 @@
 //! sim.check_invariants();
 //! ```
 
-#![deny(clippy::all, missing_docs, unsafe_code)]
+#![deny(clippy::all, missing_docs)]
+#![forbid(unsafe_code)]
 
 mod checker;
 mod clock;

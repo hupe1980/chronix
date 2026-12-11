@@ -5,14 +5,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # Each entry states why it is accepted and what would clear it. An `ignore`
 # without a reason is how an advisory list stops being read.
 ignore = [
-  # quick-xml < 0.41 — two denial-of-service parsing bugs, pulled in only by
-  # `object_store`, which pins `^0.39`. Reachable only when parsing an XML
-  # response from an S3/Azure endpoint, i.e. from the object store the
-  # operator configured, and only with the optional `object-store` feature
-  # enabled. Clears when object_store relaxes its quick-xml requirement;
-  # re-check on every object_store bump.
-  "RUSTSEC-2026-0194",
-  "RUSTSEC-2026-0195",
   # chrono and chrono-tz — unmaintained, not vulnerable, and Arrow's, not ours:
   # chronix uses jiff. chrono comes with every Arrow build; chrono-tz only with
   # DataFusion (`sql`), so an embedded build has none and needs no ignore.

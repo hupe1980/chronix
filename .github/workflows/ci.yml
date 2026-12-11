@@ -243,6 +243,8 @@ jobs:
             echo "── $name"
             cargo run -q -p chronix --all-features --example "$name"
           done
+      - name: Verify crash recovery at each edge budget cut point
+        run: python3 scripts/edge-budget.py --cuts-only --binary target/debug/examples/edge_budget
 
   site:
     # The documentation site is content, so it can rot silently. `zola build`
@@ -410,11 +412,6 @@ jobs:
           fi
 
   deny:
-    # The single advisory gate. `cargo audit` used to run beside this and was
-    # removed: it reads `Cargo.lock` with no feature resolution, so it reported
-    # `rkyv` — which no build graph reaches, even under `--all-features` — and
-    # it cannot see the justifications in `deny.toml`. Two advisory lists means
-    # two places to record an accepted risk, and only one of them was read.
     name: Dependency Check
     runs-on: ubuntu-latest
     steps:
@@ -422,6 +419,11 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: --all-features
+      - name: Check standalone fuzz dependencies
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command-arguments: advisories
       # An unused dependency is not a warning, so nothing else here can see
       # one — and a consumer inherits it.
       - uses: taiki-e/install-action@v2
@@ -470,10 +472,11 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      # No `--skip` list: the tests Miri cannot run carry
-      # `#[cfg_attr(miri, ignore)]` themselves, so adding one cannot silently
-      # break this job.
       - run: cargo +nightly miri test -p chronix-core
+      - run: cargo +nightly miri test -p chronix-analytics --lib scalar_vs_arch
+      - run: cargo +nightly miri test -p chronix-engine --lib allocator_accounts_for_allocation_and_release
+      # File-backed mmap needs a native kernel. Exercise the same metadata parser in Miri.
+      - run: cargo +nightly miri test -p chronix-engine --lib validates_metadata_before_exposing_a_mapping
 
   msrv:
     name: MSRV (1.95)

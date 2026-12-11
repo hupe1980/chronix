@@ -4,7 +4,7 @@ description = "Cedar actions and policy schema, the audit log format, hardening 
 weight = 90
 +++
 
-The reference for every security control in `chronixd`: Cedar actions and policies, the audit log, hardening settings, key rotation, webhook signing and transport details. For a step-by-step setup, start with [Secure a server](@/guides/secure-a-server.md).
+The reference for every security control in `chronixd`: Cedar actions and policies, the audit log, hardening settings, key rotation, webhook signing and transport details. For a step-by-step setup, start with [Secure a server](@/guides/secure-a-server.md). Report a vulnerability through the [private reporting channel](https://github.com/hupe1980/chronix/security/advisories/new).
 
 ## Authorization (Cedar)
 

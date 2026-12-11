@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
 use std::hint::black_box;
 use tempfile::TempDir;
 
@@ -220,15 +220,6 @@ fn bench_insert_batch_namespaced(c: &mut Criterion) {
 /// column's plaintext out of the log.
 #[cfg(feature = "field-encryption")]
 fn bench_insert_batch_sealed(c: &mut Criterion) {
-    use base64::Engine as _;
-    // SAFETY: set once, before any benchmark runs, and never changed.
-    #[allow(unsafe_code)]
-    unsafe {
-        std::env::set_var(
-            "CHRONIX_BENCH_SEAL_KEY",
-            base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
-        );
-    }
     let mut group = c.benchmark_group("insert_batch_sealed");
     let points = make_points(10_000);
     group.throughput(Throughput::Elements(10_000));
@@ -1170,7 +1161,23 @@ criterion_group!(
     bench_detector_pass,
     bench_inspect,
 );
-criterion_main!(benches);
+fn main() {
+    #[cfg(feature = "field-encryption")]
+    if std::env::var_os("CHRONIX_BENCH_SEAL_KEY").is_none() {
+        use base64::Engine as _;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(std::env::args_os().skip(1))
+            .env(
+                "CHRONIX_BENCH_SEAL_KEY",
+                base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            )
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+}
 
 // ── SQL Query Engine Benchmarks ────────────────────────────────────
 

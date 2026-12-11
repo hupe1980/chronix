@@ -286,6 +286,8 @@ through cleanup. An empty lock file can remain. The caller manages independent
 checkpoints, exports and remote archives. Filesystem removal cannot certify
 physical media sanitization.
 
+**Selective physical deletion.** `db.delete_series_physical(&key, start_ns, end_ns, archive_root)?` consumes the sole writable handle and returns a serializable receipt covering hot files, rollup buckets, WAL files, and the specified local Parquet archive. Use `Chronix::resume_physical_delete(config, archive_root)` to finish an interrupted request. [Physical series deletion](@/guides/physical-series-deletion.md)
+
 ### Segment Lifecycle
 
 Segments progress through three states tracked by `SegmentState`:

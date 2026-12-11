@@ -311,6 +311,16 @@ async fn forecast_with_a_step_fits_at_that_step() {
         "{fc}"
     );
 
+    // 054-umbrella-edge-contract/SR-007. A client cannot select a provider
+    // registered by the embedding application.
+    let custom = call(
+        &c,
+        "forecast",
+        json!({"model":"operator_provider","horizon":1}),
+    )
+    .await;
+    assert_eq!(custom.is_error, Some(true));
+    assert!(text(&custom).contains("built-in models only"));
     // A step that would cut the window past the cap is refused, with a way out.
     let too_fine = call(
         &c,

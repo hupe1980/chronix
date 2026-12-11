@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
-#![allow(unsafe_code)] // a global allocator is the point of this test
 //! A corrupt pco block must not be able to ask for a large allocation.
 //!
 //! Every other codec in this crate reads its value count from a header this
@@ -27,9 +26,10 @@ thread_local! {
 
 struct Watching;
 
-// SAFETY-equivalent reasoning: this forwards every call to `System` unchanged
+// SAFETY: this forwards every call to `System` unchanged
 // and only records sizes. `try_with` is used because the thread-local may
 // already be destroyed during thread teardown.
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Watching {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = MAX_ALLOC.try_with(|m| m.set(m.get().max(layout.size())));

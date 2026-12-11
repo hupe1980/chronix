@@ -344,7 +344,7 @@ async fn flight_do_put_carries_an_exact_decimal() {
     };
     let descriptor = FlightDescriptor::new_cmd(pack_any(&cmd));
     let flight_data: Vec<arrow_flight::FlightData> =
-        arrow_flight::utils::batches_to_flight_data(schema.as_ref(), vec![batch])
+        arrow_flight::utils::batches_to_flight_data(schema.as_ref(), [&batch])
             .unwrap()
             .into_iter()
             .enumerate()
@@ -784,7 +784,7 @@ async fn put(
     };
     let descriptor = FlightDescriptor::new_cmd(pack_any(&cmd));
     let flight_data: Vec<arrow_flight::FlightData> =
-        arrow_flight::utils::batches_to_flight_data(schema.as_ref(), vec![batch])
+        arrow_flight::utils::batches_to_flight_data(schema.as_ref(), [&batch])
             .unwrap()
             .into_iter()
             .enumerate()
