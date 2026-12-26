@@ -199,7 +199,7 @@ required-features = ["sql"]
 
 [[test]]
 name = "documented_sql"
-required-features = ["sql", "streaming"]
+required-features = ["sql", "webhook"]
 
 [[test]]
 name = "sql_decimal_semantics"

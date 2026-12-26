@@ -175,7 +175,7 @@ cedar-policy = "4"
 snap = "1"
 
 # Optional ingestion connectors.
-krafka = { version = "0.43.0", default-features = false, features = ["rustls-aws-lc-rs"] }
+krafka = { version = "0.43.1", default-features = false, features = ["rustls-aws-lc-rs"] }
 # `rumqttc` itself still pins a vulnerable `rustls-webpki`; this is its
 # maintained fork, on the rustls and the provider above.
 rumqttc = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["use-rustls-no-provider"] }

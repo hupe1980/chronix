@@ -49,7 +49,7 @@ unchanged: a 0.14 directory opens as it is.
 
 ### Changed
 
-- The Kafka connector uses Krafka 0.43.0.
+- The Kafka connector uses Krafka 0.43.1.
 
 ## [0.14.0] - 2026-12-26
 

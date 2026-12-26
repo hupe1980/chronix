@@ -164,7 +164,7 @@ jobs:
       - run: cargo clippy -p chronix --features security --all-targets -- -D warnings
       # Without and with the webhook channel: `DELIVER webhook(…)` is refused or built.
       - run: cargo test -p chronix --features pipeline
-      - run: cargo test -p chronix --features pipeline,webhook --test trigger_delivery
+      - run: cargo test -p chronix --features pipeline,webhook --test trigger_delivery --test documented_sql
       - run: cargo check -p chronix-engine --no-default-features --all-targets
       # The embedded build, without DataFusion.
       - run: cargo clippy -p chronix --no-default-features --all-targets -- -D warnings
