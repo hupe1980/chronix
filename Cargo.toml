@@ -177,7 +177,6 @@ jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_r
 aes-gcm = "0.11"
 hmac = "0.13"
 sha2 = "0.11"
-subtle = "2"
 zeroize = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"

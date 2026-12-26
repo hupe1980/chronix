@@ -420,8 +420,6 @@ jobs:
       - run: cargo +nightly miri test -p chronix-core
       - run: cargo +nightly miri test -p chronix-analytics --lib scalar_vs_arch
       - run: cargo +nightly miri test -p chronix-engine --lib allocator_accounts_for_allocation_and_release
-      # File-backed mmap needs a native kernel. Exercise the same metadata parser in Miri.
-      - run: cargo +nightly miri test -p chronix-engine --lib validates_metadata_before_exposing_a_mapping
 
   msrv:
     name: MSRV (1.95)

@@ -29,7 +29,6 @@ chronix-core.workspace = true
 aes-gcm.workspace = true
 hmac.workspace = true
 sha2.workspace = true
-subtle.workspace = true
 zeroize.workspace = true
 
 # Authorization

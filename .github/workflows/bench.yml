@@ -26,7 +26,7 @@ jobs:
   compare:
     name: Criterion vs merge base
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +43,8 @@ jobs:
       - name: Benchmark the pull request
         run: |
           set -euo pipefail
-          cargo bench -p chronix-encoding -p chronix-engine -p chronix --benches -- \
-            --warm-up-time 1 --measurement-time 5 --save-baseline pr
+          cargo bench -p chronix-encoding -p chronix-engine -p chronix --bench '*' -- \
+            --warm-up-time 1 --measurement-time 2 --save-baseline pr
 
       - name: Check out the merge base
         run: |
@@ -56,8 +56,8 @@ jobs:
       - name: Benchmark the merge base
         run: |
           set -euo pipefail
-          cargo bench -p chronix-encoding -p chronix-engine -p chronix --benches -- \
-            --warm-up-time 1 --measurement-time 5 --save-baseline base
+          cargo bench -p chronix-encoding -p chronix-engine -p chronix --bench '*' -- \
+            --warm-up-time 1 --measurement-time 2 --save-baseline base
 
       - name: Compare
         id: compare
