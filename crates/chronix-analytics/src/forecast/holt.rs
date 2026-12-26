@@ -3,7 +3,7 @@
 use crate::forecast::error::ForecastError;
 use crate::forecast::result::{ForecastResult, ModelParams, ModelType};
 use crate::forecast::traits::ForecastModel;
-use crate::forecast::util::{median_interval, validate_input};
+use crate::forecast::util::{median_interval, steps_since, validate_input};
 
 /// Holt's Linear Trend model with optional damping.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -106,6 +106,16 @@ pub fn holt_variance_factor(alpha: f64, beta: f64, phi: f64, h: usize) -> f64 {
     acc
 }
 
+/// `phi + phi² + … + phi^h`: how far the level moves in `h` steps, in units of
+/// the trend.
+fn damped_sum(phi: f64, h: usize) -> f64 {
+    if (phi - 1.0).abs() < 1e-10 {
+        h as f64
+    } else {
+        phi * (1.0 - phi.powf(h as f64)) / (1.0 - phi)
+    }
+}
+
 impl ForecastModel for HoltLinearModel {
     #[tracing::instrument(skip_all, level = "debug")]
     fn fit(&mut self, timestamps: &[i64], values: &[f64]) -> Result<(), ForecastError> {
@@ -190,13 +200,7 @@ impl ForecastModel for HoltLinearModel {
             let ts = self
                 .last_ts
                 .saturating_add((h as i64).saturating_mul(self.interval_ns));
-            // Damped trend: sum of phi^1 + phi^2 + ... + phi^h
-            let damped_sum = if (*phi - 1.0).abs() < 1e-10 {
-                h as f64
-            } else {
-                phi * (1.0 - phi.powi(h as i32)) / (1.0 - phi)
-            };
-            let forecast = level + damped_sum * trend;
+            let forecast = level + damped_sum(*phi, h) * trend;
 
             // PI variance per Hyndman, Koehler, Ord & Snyder (2008), Table
             // 6.1, class 1 (linear innovations state space, additive error):
@@ -250,6 +254,12 @@ impl ForecastModel for HoltLinearModel {
             ));
         };
 
+        // A skipped step has no observation, so level and trend only follow
+        // the damped trend across it, as `predict` does.
+        let skipped = steps_since(self.last_ts, timestamp, self.interval_ns) - 1;
+        *level += damped_sum(phi, skipped) * *trend;
+        *trend *= phi.powf(skipped as f64);
+
         let new_level = alpha * value + (1.0 - alpha) * (*level + phi * *trend);
         *trend = beta * (new_level - *level) + (1.0 - beta) * phi * *trend;
         *level = new_level;
@@ -282,6 +292,33 @@ mod tests {
         // Linear trend should be captured
         let last = *vals.last().unwrap();
         assert!((result.values[0] - (last + 3.0)).abs() < 5.0);
+    }
+
+    /// An observation that is exactly what the model forecast changes no
+    /// later forecast, however many steps were skipped before it.
+    #[test]
+    fn holt_update_after_a_gap_follows_the_trend() {
+        let ts: Vec<i64> = (0..50).map(|i| i * 1_000_000_000).collect();
+        let vals: Vec<f64> = (0..50).map(|i| i as f64 * 2.0).collect();
+        for phi in [1.0, 0.9] {
+            for skipped in [0, 1, 6] {
+                let mut model = HoltLinearModel::new(Some(0.8), Some(0.2), phi);
+                model.fit(&ts, &vals).unwrap();
+                let before = model.predict(skipped + 11).unwrap();
+                // Four percent early: the jitter of a real sensor.
+                model
+                    .update(
+                        before.timestamps[skipped] - 40_000_000,
+                        before.values[skipped],
+                    )
+                    .unwrap();
+                let after = model.predict(10).unwrap();
+                for (h, v) in after.values.iter().enumerate() {
+                    let expected = before.values[skipped + 1 + h];
+                    assert!((v - expected).abs() < 1e-9, "phi={phi} {v} != {expected}");
+                }
+            }
+        }
     }
 
     #[test]

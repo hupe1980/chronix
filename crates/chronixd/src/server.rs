@@ -13,7 +13,6 @@ use tokio::signal;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
 use chronix::Chronix;
@@ -31,11 +30,10 @@ use crate::proto;
 /// Routes an extension returns are merged **inside** the authentication,
 /// authorization and namespace layers, so they are guarded exactly like the
 /// built-in ones; wrap a group with [`admin_group`] to require a capability.
-/// The cluster binary (`chronixd-cluster`) is the one implementor.
+/// `chronixd --demo` is one.
 #[async_trait::async_trait]
 pub trait Extension: Send + Sync + 'static {
-    /// Short name, used in logs and to claim a configuration section
-    /// (`"cluster"` claims `[cluster]`).
+    /// Short name, used in logs.
     fn name(&self) -> &'static str;
 
     /// Start the extension and return the routes it serves.
@@ -76,10 +74,6 @@ pub async fn run(config: ServerConfig) -> Result<(), ServerError> {
 /// [`run`], with [`Extension`]s started after the database opens and stopped
 /// before it closes.
 ///
-/// A `[cluster]` section is refused unless an extension named `"cluster"`
-/// is present: a section nothing reads is a setting that silently does
-/// nothing.
-///
 /// # Errors
 ///
 /// As [`run`], plus any extension's start failure.
@@ -93,21 +87,7 @@ pub async fn run_with(
     crate::tls::ensure_crypto_provider();
     let start_time = std::time::Instant::now();
 
-    // Refused before the database opens, so a rejected configuration never
-    // touches the data directory. `Config`: the section is the operator's input.
-    if config.cluster.is_some() && !extensions.iter().any(|e| e.name() == "cluster") {
-        return Err(ServerError::Config(
-            crate::config::ServerConfigError::Invalid(
-                "[cluster] is not supported by chronixd; cluster mode is the frozen \
-                 chronixd-cluster binary (build it from the repository: \
-                 cargo build -p chronixd-cluster)"
-                    .into(),
-            ),
-        ));
-    }
-
     // ── Open database ──────────────────────────────────────────────────
-    // Before the extensions start: a cluster DataNode serves regions from it.
     let chronix_config = config.to_chronix_config()?;
     let db = Arc::new(Chronix::open(chronix_config).map_err(ServerError::Db)?);
     info!(
@@ -602,13 +582,8 @@ pub async fn run_with(
     });
 
     // ── Startup banner ─────────────────────────────────────────────────
-    let mode_label = match &config.cluster {
-        Some(c) => format!("{:?}", c.mode),
-        None => "standalone".to_string(),
-    };
     info!(
         version = env!("CARGO_PKG_VERSION"),
-        mode = %mode_label,
         http = %config.server.http_addr,
         grpc = %config.server.grpc_addr(),
         flight_sql = %config.server.flight_addr(),
@@ -1095,14 +1070,14 @@ pub fn build_router_with(
         ));
     }
 
-    router
+    let router = router
         // Outermost, so it also covers a path no route matches and a method
         // no route accepts: every error this server returns is the same JSON
         // envelope, whoever produced it.
         .layer(axum::middleware::from_fn(
             crate::error::error_envelope_layer,
-        ))
-        .layer(TraceLayer::new_for_http())
+        ));
+    crate::otel::trace_http(router)
         // CORS middleware for browser-based clients.
         // Configured via `cors_allowed_origins`:
         //   Empty (default) → restrictive same-origin policy.
@@ -1314,7 +1289,7 @@ struct TonicListener {
 
 impl TonicListener {
     fn builder(&self) -> tonic::transport::Server {
-        let builder = tonic::transport::Server::builder();
+        let builder = tonic::transport::Server::builder().trace_fn(crate::otel::rpc_span);
         if self.keepalive.is_zero() {
             return builder;
         }

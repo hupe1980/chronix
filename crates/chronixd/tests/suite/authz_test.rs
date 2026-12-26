@@ -732,13 +732,11 @@ fn every_action_is_issued_by_some_surface() {
     const NAMESPACE: &str = include_str!("../../src/namespace.rs");
     const GRPC: &str = include_str!("../../src/grpc.rs");
     const FLIGHT: &str = include_str!("../../src/flight.rs");
-    // The cluster capabilities are issued by the cluster binary's routes.
-    const CLUSTER: &str = include_str!("../../../chronixd-cluster/src/lib.rs");
 
     let mut unissued = Vec::new();
     for action in ChronixAction::ALL {
         let needle = format!("ChronixAction::{}", action.name());
-        let issued = [SERVER, NAMESPACE, GRPC, FLIGHT, CLUSTER]
+        let issued = [SERVER, NAMESPACE, GRPC, FLIGHT]
             .iter()
             .any(|src| src.contains(&needle));
         if !issued {

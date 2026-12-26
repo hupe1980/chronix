@@ -76,17 +76,7 @@ The README's first example is a compiled example, byte for byte, and
 example links, configuration keys, and that published pages carry no history
 or backlog.
 
-## Simulation (frozen tier)
-
-The frozen cluster tier has a deterministic simulator, `chronix-dsim`: in-process
-Raft nodes on a simulated network with partitions, delays and packet loss, a
-virtual clock with per-node skew, a Wing & Gong linearizability checker, and
-invariants — one leader per term, read-your-writes, durability, quorum safety,
-monotonic reads — checked under thousands of seeds. Any failure replays exactly
-from its seed.
-
 ## Related
 
 - [Storage engine](@/explanation/storage.md)
-- [Cluster (frozen)](@/reference/cluster.md)
 - [Operate a server](@/guides/operate.md)

@@ -37,8 +37,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-protoc
-      # Default members = the product (engine, analytics, streaming,
-      # security, facade, server). The frozen cluster tier has its own job.
       - run: cargo clippy --all-targets -- -D warnings
       # `release.yml` publishes crates bottom-up, and whether its steps can
       # do that is a property of the manifests — knowable on every commit,
@@ -111,23 +109,6 @@ jobs:
       # dependency, so they are cross-checked rather than assumed.
       - run: cargo clippy -p chronixd --features all-connectors --target ${{ matrix.target }} -- -D warnings
 
-  frozen-tier:
-    # The distributed cluster tier is frozen (no active development) but
-    # must keep compiling.
-    name: Frozen cluster tier (compile check)
-    runs-on: ubuntu-latest
-    # Compile-checked, not lint-clean, so `-D warnings` does not apply.
-    env:
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/setup-protoc
-      - run: cargo check -p chronix-meta -p chronix-cluster -p chronix-dsim -p chronixd-cluster
-      # Not lint-clean, but a deny-level lint must not go unnoticed.
-      - run: cargo clippy -p chronix-meta -p chronix-cluster -p chronix-dsim -p chronixd-cluster --all-targets
-
   features:
     # The default build compiles none of these.
     name: Optional features
@@ -169,6 +150,8 @@ jobs:
       - run: cargo clippy -p chronixd --features object-store --all-targets -- -D warnings
       - run: cargo test -p chronixd --features object-store
       - run: cargo check -p chronix-streaming --features arrow --all-targets
+      - run: cargo test -p chronix-streaming
+      - run: cargo test -p chronix-streaming --features webhook
       # `rust_decimal` is off by default and was named by no workflow, so its
       # three conversion tests had never run — only `cargo doc --all-features`
       # ever touched the module, and that does not build test code.
@@ -179,7 +162,9 @@ jobs:
       # together, because `pipeline` implies both.
       - run: cargo clippy -p chronix --features streaming --all-targets -- -D warnings
       - run: cargo clippy -p chronix --features security --all-targets -- -D warnings
+      # Without and with the webhook channel: `DELIVER webhook(…)` is refused or built.
       - run: cargo test -p chronix --features pipeline
+      - run: cargo test -p chronix --features pipeline,webhook --test trigger_delivery
       - run: cargo check -p chronix-engine --no-default-features --all-targets
       # The embedded build, without DataFusion.
       - run: cargo clippy -p chronix --no-default-features --all-targets -- -D warnings

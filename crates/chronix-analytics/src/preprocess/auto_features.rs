@@ -133,7 +133,7 @@ pub fn auto_features(
             continue;
         }
         // rolling mean
-        let rmean = rolling_mean(vals, w);
+        let rmean = features::rolling_mean(vals, w);
         names.push(format!("rolling_mean_{w}"));
         columns.push(rmean);
 
@@ -247,29 +247,6 @@ fn prune_low_variance(matrix: &mut FeatureMatrix, threshold: f64) {
 
     matrix.names = new_names;
     matrix.data = new_data;
-}
-
-/// Rolling mean (trailing window).  NAN for first `window - 1` rows.
-fn rolling_mean(values: &[f64], window: usize) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![f64::NAN; n];
-    if window == 0 || window > n {
-        return out;
-    }
-    let mut sum: f64 = values[..window].iter().sum();
-    out[window - 1] = sum / window as f64;
-
-    // Periodic recomputation every 1024 steps to bound FP drift.
-    const RECOMPUTE_INTERVAL: usize = 1024;
-    for i in window..n {
-        if (i - window).is_multiple_of(RECOMPUTE_INTERVAL) {
-            sum = values[i + 1 - window..=i].iter().sum();
-        } else {
-            sum += values[i] - values[i - window];
-        }
-        out[i] = sum / window as f64;
-    }
-    out
 }
 
 /// Rolling min (trailing window) using monotonic deque — O(n) total.
@@ -456,17 +433,6 @@ mod tests {
         assert!(lag1[0].is_nan());
         assert_eq!(lag1[1], 0.0);
         assert_eq!(lag1[2], 1.0);
-    }
-
-    #[test]
-    fn test_rolling_mean() {
-        let v = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let rm = rolling_mean(&v, 3);
-        assert!(rm[0].is_nan());
-        assert!(rm[1].is_nan());
-        assert!((rm[2] - 2.0).abs() < 1e-9);
-        assert!((rm[3] - 3.0).abs() < 1e-9);
-        assert!((rm[4] - 4.0).abs() < 1e-9);
     }
 
     #[test]

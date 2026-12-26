@@ -158,9 +158,6 @@ server scraping `http://<host>:8086/metrics` — not the Chronix data source
 from section 1, which serves the series you wrote. Use both in one Grafana:
 section 1's data source for your data, a second one for these.
 
-**Cluster Overview needs the `chronixd-cluster` binary**; `chronixd` does not
-emit cluster metrics.
-
 A metric that has never been recorded is absent from a scrape, so Grafana
 draws "No data". Write-path counters read `0` from startup; feature-gated
 panels — object-store tiering, signal channels, analytics latencies — stay

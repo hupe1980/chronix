@@ -290,5 +290,5 @@
   "title": "Chronix — Query Performance",
   "uid": "chronix-query-performance",
   "version": 1,
-  "description": "Single-node query and write performance. The cluster tier is frozen and excluded from the default build, so its scatter-gather latencies live in Chronix — Cluster Overview rather than here."
+  "description": "Query and write performance."
 }

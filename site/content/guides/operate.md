@@ -99,9 +99,11 @@ The decision to sample is taken before a request can fail. To keep every
 failed one, sample in the collector (`tail_sampling`), or set
 `always_sample_errors = true`, which records **every** trace.
 
-Every HTTP request gets a span, and an incoming W3C `traceparent` header
-continues the caller's trace, so a query appears inside the trace of the
-dashboard or service that sent it.
+Every HTTP request, gRPC call and Flight SQL call gets a span, and an incoming
+W3C `traceparent` header continues the caller's trace, so a query appears inside
+the trace of the dashboard or service that sent it. `sampling` decides what is
+exported; the caller's sampled flag does not. The spans are at `info`, so a
+`log_filter` above it exports none.
 
 ## Inspecting a data directory
 
@@ -115,7 +117,7 @@ on a directory another chronix version wrote.
 $ chronixd inspect /var/lib/chronix
 /var/lib/chronix  not closed cleanly · format 1
 
-holder    pid 75279 on gw-0042 · chronix 0.14.0 · opened 3 h ago
+holder    pid 75279 on gw-0042 · chronix 0.15.0 · opened 3 h ago
 formats   catalog ✓  segment ✓  wal ✓  series ✓
 series    5 · budget 1 000 000 (default)
 wal       2 files · 1 912 records to replay (3.4 MiB) · seq 88 121–90 032

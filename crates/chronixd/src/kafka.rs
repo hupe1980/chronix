@@ -112,7 +112,7 @@ impl KafkaConfig {
 #[cfg(feature = "kafka")]
 mod consumer_impl {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use krafka::Kafka;
     use krafka::auth::{AuthConfig, TlsConfig};
@@ -127,6 +127,10 @@ mod consumer_impl {
 
     /// Consecutive empty polls after an error that count as a recovery.
     const EMPTY_POLLS_BEFORE_RECOVERED: u32 = 3;
+
+    /// How long a refusal, such as a missing ACL, is taken to stand. The client
+    /// asks again after 30 s at most and reports it again if it still does.
+    const REFUSAL_STANDS: Duration = Duration::from_secs(35);
 
     const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -291,6 +295,7 @@ mod consumer_impl {
             consumer.subscribe(&self.config.topics).await?;
             let mut joined = false;
             let mut empty_polls: u32 = 0;
+            let mut refused_at: Option<Instant> = None;
 
             loop {
                 let polled = tokio::select! {
@@ -299,6 +304,14 @@ mod consumer_impl {
                 };
                 let records = match polled {
                     Ok(records) => records,
+                    // The client keeps consuming what it may read and paces
+                    // its own retries of the rest, so no pause here.
+                    Err(e) if e.broker_code().is_some() && !e.is_retriable() && !e.is_fatal() => {
+                        empty_polls = 0;
+                        refused_at = Some(Instant::now());
+                        let _ = backoff.failed(&self.pump, &e.to_string());
+                        continue;
+                    }
                     // A broker that answers with an error answers at once, so
                     // asking again without a pause is a busy loop.
                     Err(e) if joined && !e.is_fatal() => {
@@ -311,6 +324,9 @@ mod consumer_impl {
                     }
                     Err(e) => return Err(e),
                 };
+                if refused_at.is_some_and(|at| at.elapsed() > REFUSAL_STANDS) {
+                    refused_at = None;
+                }
                 if !joined {
                     // subscribe() registers interest. Polling completes the group join.
                     if records.is_empty()
@@ -328,7 +344,9 @@ mod consumer_impl {
                         topics = ?self.config.topics,
                         "Kafka consumer joined group"
                     );
-                    self.pump.set_state(ConnectorStatus::Running);
+                    if refused_at.is_none() {
+                        self.pump.set_state(ConnectorStatus::Running);
+                    }
                 }
                 if records.is_empty() {
                     // The client keeps looking for a broker that has gone
@@ -341,10 +359,12 @@ mod consumer_impl {
                         }
                         continue;
                     }
+                    // Nothing arrives from a topic that is refused either.
+                    if refused_at.is_some() {
+                        continue;
+                    }
                     empty_polls = empty_polls.saturating_add(1);
-                    // The consumer reports a refused fetch once and then
-                    // answers empty until its own retry, so one quiet poll
-                    // proves nothing.
+                    // One quiet poll after an error proves nothing.
                     if backoff.is_failing() && empty_polls >= EMPTY_POLLS_BEFORE_RECOVERED {
                         backoff.succeeded();
                         self.pump.set_state(ConnectorStatus::Running);
@@ -390,10 +410,13 @@ mod consumer_impl {
                     }
                     continue;
                 }
-                if backoff.is_failing() || empty_polls >= EMPTY_POLLS_BEFORE_IDLE {
-                    self.pump.set_state(ConnectorStatus::Running);
+                // Records of one topic say nothing about another that is refused.
+                if refused_at.is_none() {
+                    if backoff.is_failing() || empty_polls >= EMPTY_POLLS_BEFORE_IDLE {
+                        self.pump.set_state(ConnectorStatus::Running);
+                    }
+                    backoff.succeeded();
                 }
-                backoff.succeeded();
                 empty_polls = 0;
 
                 if let Err(e) = consumer.commit().await {

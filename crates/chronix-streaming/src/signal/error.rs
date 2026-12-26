@@ -22,6 +22,7 @@ pub enum SignalError {
         source: serde_json::Error,
     },
     /// HTTP request to a webhook endpoint failed (network / TLS / timeout).
+    #[cfg(feature = "webhook")]
     #[error("Webhook request to {url} failed: {source}")]
     WebhookRequest {
         /// Target URL.
@@ -31,6 +32,7 @@ pub enum SignalError {
         source: reqwest::Error,
     },
     /// Webhook returned a non-success HTTP status code.
+    #[cfg(feature = "webhook")]
     #[error("Webhook {url} returned HTTP {status}: {body}")]
     WebhookStatus {
         /// Target URL.

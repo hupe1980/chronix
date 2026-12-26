@@ -37,7 +37,7 @@
 use crate::forecast::error::ForecastError;
 use crate::forecast::result::{ForecastResult, ModelParams, ModelType};
 use crate::forecast::traits::ForecastModel;
-use crate::forecast::util::{median_interval, validate_input};
+use crate::forecast::util::{median_interval, steps_since, validate_input};
 
 // ── Shared ARMA core ────────────────────────────────────────────────────
 //
@@ -530,6 +530,10 @@ fn prediction_intervals(
 
 /// Forecast timestamps at `last_ts + h·interval`, saturating rather than
 /// wrapping on overflow.
+/// The longest gap [`ArimaModel`] and [`SarimaModel`] bridge with their own
+/// forecast. Past it little of what they learned is left in the forecast.
+const MAX_SKIPPED: usize = 10_000;
+
 fn forecast_timestamps(last_ts: i64, interval_ns: i64, horizon: usize) -> Vec<i64> {
     (1..=horizon as i64)
         .map(|h| last_ts.saturating_add(h.saturating_mul(interval_ns)))
@@ -641,6 +645,63 @@ impl ArimaModel {
         }
         let (rss, n) = self.usable_rss()?;
         crate::forecast::diagnostics::aicc(rss, n, self.n_params())
+    }
+}
+
+impl ArimaModel {
+    /// Take in the observation of the next step.
+    fn push(&mut self, timestamp: i64, value: f64) -> Result<(), ForecastError> {
+        self.history.push(value);
+        self.last_ts = timestamp;
+        let ModelParams::Arima {
+            ar_coeffs,
+            ma_coeffs,
+            constant,
+            ..
+        } = &self.params
+        else {
+            return Err(ForecastError::InvalidInput(
+                "unexpected model params variant".into(),
+            ));
+        };
+        let diffed: Vec<f64> = difference(&self.history, self.d)
+            .into_iter()
+            .map(|v| v - constant)
+            .collect();
+        let Some(idx) = diffed.len().checked_sub(1) else {
+            return Ok(());
+        };
+        let mut pred = 0.0;
+        for (j, &c) in ar_coeffs.iter().enumerate() {
+            if idx > j {
+                pred += c * diffed[idx - j - 1];
+            }
+        }
+        for (j, &c) in ma_coeffs.iter().enumerate() {
+            if let Some(e) = idx.checked_sub(j + 1).and_then(|k| self.residuals.get(k)) {
+                pred += c * e;
+            }
+        }
+        self.residuals.push(diffed[idx] - pred);
+
+        // Bound the buffers so a long-running stream does not grow without
+        // limit, keeping enough context for the model orders.
+        //
+        // `residuals` is aligned one-for-one with `difference(history, d)`,
+        // which is the only reason `predict` may read them at the same index.
+        // Trimming the two to *independent* caps broke that alignment by `d`
+        // after the first trim, silently shifting every MA lag from then on.
+        // One cap, and the residual buffer follows the history buffer.
+        let max_history = (self.p + self.d + self.q + 1).max(64) * 4;
+        if self.history.len() > max_history {
+            self.history.drain(..self.history.len() - max_history);
+        }
+        let want_residuals = self.history.len().saturating_sub(self.d);
+        if self.residuals.len() > want_residuals {
+            self.residuals
+                .drain(..self.residuals.len() - want_residuals);
+        }
+        Ok(())
     }
 }
 
@@ -779,58 +840,21 @@ impl ForecastModel for ArimaModel {
         if !self.fitted {
             return Err(ForecastError::NotFitted);
         }
-        self.history.push(value);
-        self.last_ts = timestamp;
-
-        let ModelParams::Arima {
-            ar_coeffs,
-            ma_coeffs,
-            constant,
-            ..
-        } = &self.params
-        else {
-            return Err(ForecastError::InvalidInput(
-                "unexpected model params variant".into(),
-            ));
-        };
-        let diffed: Vec<f64> = difference(&self.history, self.d)
-            .into_iter()
-            .map(|v| v - constant)
-            .collect();
-        let Some(idx) = diffed.len().checked_sub(1) else {
-            return Ok(());
-        };
-        let mut pred = 0.0;
-        for (j, &c) in ar_coeffs.iter().enumerate() {
-            if idx > j {
-                pred += c * diffed[idx - j - 1];
+        // A skipped step has no observation. Its forecast stands in for it, so
+        // the lags and the season stay in step.
+        let skipped = steps_since(self.last_ts, timestamp, self.interval_ns) - 1;
+        if skipped > MAX_SKIPPED {
+            return Err(ForecastError::InvalidInput(format!(
+                "{skipped} steps without data since the last observation; fit the model again"
+            )));
+        }
+        if skipped > 0 {
+            let fill = self.predict(skipped)?;
+            for (ts, v) in fill.timestamps.into_iter().zip(fill.values) {
+                self.push(ts, v)?;
             }
         }
-        for (j, &c) in ma_coeffs.iter().enumerate() {
-            if let Some(e) = idx.checked_sub(j + 1).and_then(|k| self.residuals.get(k)) {
-                pred += c * e;
-            }
-        }
-        self.residuals.push(diffed[idx] - pred);
-
-        // Bound the buffers so a long-running stream does not grow without
-        // limit, keeping enough context for the model orders.
-        //
-        // `residuals` is aligned one-for-one with `difference(history, d)`,
-        // which is the only reason `predict` may read them at the same index.
-        // Trimming the two to *independent* caps broke that alignment by `d`
-        // after the first trim, silently shifting every MA lag from then on.
-        // One cap, and the residual buffer follows the history buffer.
-        let max_history = (self.p + self.d + self.q + 1).max(64) * 4;
-        if self.history.len() > max_history {
-            self.history.drain(..self.history.len() - max_history);
-        }
-        let want_residuals = self.history.len().saturating_sub(self.d);
-        if self.residuals.len() > want_residuals {
-            self.residuals
-                .drain(..self.residuals.len() - want_residuals);
-        }
-        Ok(())
+        self.push(timestamp, value)
     }
 
     fn model_type(&self) -> ModelType {
@@ -1006,6 +1030,46 @@ impl SarimaModel {
     }
 }
 
+impl SarimaModel {
+    /// Take in the observation of the next step.
+    fn push(&mut self, timestamp: i64, value: f64) -> Result<(), ForecastError> {
+        self.history.push(value);
+        self.last_ts = timestamp;
+        let w = self.centered(&self.history);
+        let Some(idx) = w.len().checked_sub(1) else {
+            return Ok(());
+        };
+        let mut pred = 0.0;
+        for (j, &c) in self.ar_expanded.iter().enumerate() {
+            if idx > j {
+                pred += c * w[idx - j - 1];
+            }
+        }
+        for (j, &c) in self.ma_expanded.iter().enumerate() {
+            if let Some(e) = idx.checked_sub(j + 1).and_then(|k| self.residuals.get(k)) {
+                pred += c * e;
+            }
+        }
+        self.residuals.push(w[idx] - pred);
+
+        // Keep enough original-scale history to re-derive the differenced
+        // series the recursion reads, plus a margin — and keep `residuals`
+        // aligned one-for-one with that differenced series, which is the
+        // invariant `predict` depends on. See `ArimaModel::update`.
+        let reach = self.ar_expanded.len().max(self.ma_expanded.len());
+        let max_history = (reach + self.cfg_d + self.sd * self.m + 1).max(64) * 4;
+        if self.history.len() > max_history {
+            self.history.drain(..self.history.len() - max_history);
+        }
+        let want_residuals = self.centered(&self.history).len();
+        if self.residuals.len() > want_residuals {
+            self.residuals
+                .drain(..self.residuals.len() - want_residuals);
+        }
+        Ok(())
+    }
+}
+
 impl ForecastModel for SarimaModel {
     #[tracing::instrument(skip_all, level = "debug")]
     fn fit(&mut self, timestamps: &[i64], values: &[f64]) -> Result<(), ForecastError> {
@@ -1177,41 +1241,21 @@ impl ForecastModel for SarimaModel {
         if !self.fitted {
             return Err(ForecastError::NotFitted);
         }
-        self.history.push(value);
-        self.last_ts = timestamp;
-
-        let w = self.centered(&self.history);
-        let Some(idx) = w.len().checked_sub(1) else {
-            return Ok(());
-        };
-        let mut pred = 0.0;
-        for (j, &c) in self.ar_expanded.iter().enumerate() {
-            if idx > j {
-                pred += c * w[idx - j - 1];
+        // A skipped step has no observation. Its forecast stands in for it, so
+        // the lags and the season stay in step.
+        let skipped = steps_since(self.last_ts, timestamp, self.interval_ns) - 1;
+        if skipped > MAX_SKIPPED {
+            return Err(ForecastError::InvalidInput(format!(
+                "{skipped} steps without data since the last observation; fit the model again"
+            )));
+        }
+        if skipped > 0 {
+            let fill = self.predict(skipped)?;
+            for (ts, v) in fill.timestamps.into_iter().zip(fill.values) {
+                self.push(ts, v)?;
             }
         }
-        for (j, &c) in self.ma_expanded.iter().enumerate() {
-            if let Some(e) = idx.checked_sub(j + 1).and_then(|k| self.residuals.get(k)) {
-                pred += c * e;
-            }
-        }
-        self.residuals.push(w[idx] - pred);
-
-        // Keep enough original-scale history to re-derive the differenced
-        // series the recursion reads, plus a margin — and keep `residuals`
-        // aligned one-for-one with that differenced series, which is the
-        // invariant `predict` depends on. See `ArimaModel::update`.
-        let reach = self.ar_expanded.len().max(self.ma_expanded.len());
-        let max_history = (reach + self.cfg_d + self.sd * self.m + 1).max(64) * 4;
-        if self.history.len() > max_history {
-            self.history.drain(..self.history.len() - max_history);
-        }
-        let want_residuals = self.centered(&self.history).len();
-        if self.residuals.len() > want_residuals {
-            self.residuals
-                .drain(..self.residuals.len() - want_residuals);
-        }
-        Ok(())
+        self.push(timestamp, value)
     }
 
     fn model_type(&self) -> ModelType {
@@ -1888,6 +1932,48 @@ mod tests {
     /// `predict` reads `residuals[i]` alongside `difference(history, d)[i]`,
     /// so after the streaming buffers are trimmed the two lengths must still
     /// differ by exactly `d`.
+    /// An observation that is exactly what the model forecast changes no
+    /// later forecast, however many steps were skipped before it.
+    #[test]
+    fn update_after_a_gap_keeps_the_season() {
+        let ts: Vec<i64> = (0..240).map(|i| i * 1_000_000_000).collect();
+        let vals: Vec<f64> = (0..240)
+            .map(|i| f64::from(i) * 0.2 + f64::from(i % 12) + f64::from(i * 7 % 5) * 0.1)
+            .collect();
+        let models: [fn() -> Box<dyn ForecastModel>; 2] = [
+            || Box::new(ArimaModel::new(2, 1, 1)),
+            || {
+                Box::new(SarimaModel::from_config(SarimaConfig {
+                    p: 1,
+                    d: 0,
+                    q: 0,
+                    sp: 0,
+                    sd: 1,
+                    sq: 1,
+                    m: 12,
+                }))
+            },
+        ];
+        for model in models {
+            for skipped in [0, 1, 7, 30] {
+                let mut model = model();
+                model.fit(&ts, &vals).unwrap();
+                let before = model.predict(skipped + 13).unwrap();
+                model
+                    .update(before.timestamps[skipped], before.values[skipped])
+                    .unwrap();
+                let after = model.predict(12).unwrap();
+                for (h, v) in after.values.iter().enumerate() {
+                    let expected = before.values[skipped + 1 + h];
+                    assert!((v - expected).abs() < 1e-6, "{skipped} {h}: {v} {expected}");
+                }
+            }
+            let mut model = model();
+            model.fit(&ts, &vals).unwrap();
+            assert!(model.update(i64::MAX, 0.0).is_err());
+        }
+    }
+
     #[test]
     fn update_keeps_history_and_residuals_aligned() {
         let vals: Vec<f64> = (0..100)

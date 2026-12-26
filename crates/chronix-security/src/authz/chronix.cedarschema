@@ -77,8 +77,7 @@ namespace Chronix {
     action Admin;
 
     action ManageKeys, ManageBackups, ManageConfig,
-           ManageNamespaces, ManageNodes, ManageRegions, ManageCluster,
-           ViewCluster in [Admin]
+           ManageNamespaces in [Admin]
         appliesTo {
             principal: [User],
             resource: [System],

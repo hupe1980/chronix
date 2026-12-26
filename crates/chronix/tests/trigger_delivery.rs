@@ -123,6 +123,7 @@ fn a_signal_with_no_targets_goes_to_every_channel() {
 
 /// `DELIVER webhook(…)` must build the channel, and must refuse when it
 /// cannot sign.
+#[cfg(feature = "webhook")]
 #[test]
 fn a_webhook_trigger_needs_a_configured_signing_secret() {
     let pipeline = Pipeline::with_config(PipelineConfig::default());
@@ -140,6 +141,7 @@ fn a_webhook_trigger_needs_a_configured_signing_secret() {
 
 /// With a secret configured, the channel exists after the statement — and it
 /// is named by its URL, so two endpoints are two channels.
+#[cfg(feature = "webhook")]
 #[test]
 fn a_webhook_trigger_registers_a_channel_named_by_its_url() {
     let pipeline = Pipeline::with_config(PipelineConfig {
@@ -409,6 +411,7 @@ fn a_tenant_cannot_drop_another_tenants_trigger() {
 /// `DELIVER` clause when the statement runs, and a restart does not run the
 /// statement — so a webhook trigger came back after a restart and fired into
 /// nothing, silently, at the worst possible moment.
+#[cfg(feature = "webhook")]
 #[test]
 fn a_restored_trigger_keeps_its_delivery_channel() {
     let dir = tempfile::tempdir().unwrap();

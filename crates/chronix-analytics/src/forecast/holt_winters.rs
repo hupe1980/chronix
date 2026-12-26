@@ -3,7 +3,7 @@
 use crate::forecast::error::ForecastError;
 use crate::forecast::result::{ForecastResult, ModelParams, ModelType};
 use crate::forecast::traits::ForecastModel;
-use crate::forecast::util::{median_interval, validate_input};
+use crate::forecast::util::{median_interval, steps_since, validate_input};
 
 /// Safe division that avoids division by near-zero while preserving sign.
 /// For multiplicative Holt-Winters, seasonal factors can be negative.
@@ -466,9 +466,11 @@ impl ForecastModel for HoltWintersModel {
         };
 
         // Determine which seasonal index to update
-        let elapsed = timestamp - self.last_ts;
-        let steps = (elapsed / self.interval_ns).max(1) as usize;
+        let steps = steps_since(self.last_ts, timestamp, self.interval_ns);
         let si = (self.seasonal_phase + steps - 1) % period;
+        // A skipped step has no observation, so the level only follows the
+        // trend across it, as `predict` does.
+        *level += (steps - 1) as f64 * *trend;
 
         let new_level = if multiplicative {
             alpha * safe_div(value, seasonal[si]) + (1.0 - alpha) * (*level + *trend)
@@ -669,6 +671,38 @@ mod tests {
             panic!()
         };
         assert!(*level > 50.0);
+    }
+
+    /// An observation that is exactly what the model forecast changes no
+    /// later forecast, however many steps were skipped before it.
+    #[test]
+    fn hw_update_after_a_gap_follows_the_trend() {
+        for multiplicative in [false, true] {
+            for (period, skipped) in [(1, 5), (12, 1), (12, 7), (12, 30)] {
+                let (ts, vals) = seasonal_data(120, 12);
+                let mut model = HoltWintersModel::new(
+                    Some(0.3),
+                    Some(0.1),
+                    Some(0.2),
+                    Some(period),
+                    multiplicative,
+                );
+                model.fit(&ts, &vals).unwrap();
+                let before = model.predict(skipped + 25).unwrap();
+                model
+                    .update(before.timestamps[skipped], before.values[skipped])
+                    .unwrap();
+                let after = model.predict(24).unwrap();
+                for (h, v) in after.values.iter().enumerate() {
+                    let expected = before.values[skipped + 1 + h];
+                    assert!(
+                        (v - expected).abs() < 1e-9 * expected.abs().max(1.0),
+                        "period={period} skipped={skipped} h={h}: {v} != {expected}"
+                    );
+                    assert_eq!(after.timestamps[h], before.timestamps[skipped + 1 + h]);
+                }
+            }
+        }
     }
 
     #[test]

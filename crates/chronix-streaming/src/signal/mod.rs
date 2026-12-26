@@ -47,11 +47,14 @@ pub mod error;
 mod manager;
 mod model;
 pub mod sql;
+#[cfg(feature = "webhook")]
 pub mod ssrf;
+#[cfg(feature = "webhook")]
+mod webhook;
 
 pub use delivery::{
-    DeadLetter, DeadLetterQueue, DeferredWebhookChannel, DeliveryChannel, DeliveryRouter,
-    LogChannel, MetricChannel, RetryPolicy, SignalStore, WebhookChannel, WebhookConfig,
+    DeadLetter, DeadLetterQueue, DeliveryChannel, DeliveryRouter, LogChannel, MetricChannel,
+    RetryPolicy, SignalStore,
 };
 pub use engine::{
     TriggerEngine, anomaly_threshold_trigger, forecast_deviation_trigger, ma_crossover_trigger,
@@ -66,3 +69,5 @@ pub use sql::{
     AlterTrigger, CatalogEntry, CreateTrigger, DeliveryTarget, ParsedCondition, SqlResult,
     TriggerCatalog, TriggerInfo, TriggerStatement, execute_trigger_sql, parse_trigger_sql,
 };
+#[cfg(feature = "webhook")]
+pub use webhook::{DeferredWebhookChannel, WebhookChannel, WebhookConfig};

@@ -3,6 +3,54 @@
 Notable changes to Chronix, in [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 format. Before 1.0 a breaking change bumps the minor version and a fix the patch.
 
+## [0.15.0] - 2026-12-26
+
+Corrects forecasts after an outage, rolling statistics after a spike and the streaming CUSUM
+threshold, shows a missing Kafka permission in the connector status, and joins every request
+to the caller's trace. The distributed cluster tier is removed. The on-disk format is
+unchanged: a 0.14 directory opens as it is.
+
+### Breaking changes
+
+- The cluster crates and the `chronixd-cluster` binary are removed from the repository; tag
+  `v0.14.0` keeps them. They were never published. `[cluster]` is an unknown configuration section.
+- Cedar actions removed: `ManageNodes`, `ManageRegions`, `ManageCluster`, `ViewCluster`. A policy
+  that names one stops the server from starting.
+- `chronixd` library: `ClusterConfig`, `ClusterMode`, `ClusterTlsConfig`, `load_cluster_client_tls`,
+  `load_cluster_server_tls` and, in `otel`, `extract_trace_context`, `inject_trace_context`,
+  `make_trace_interceptor`, `with_trace_context`, `is_otel_active` and `replace_tracer_provider`
+  are removed.
+- `chronix-analytics`: `anomaly::batch` and the composite signal types (`CompositeSignalEngine`,
+  `CompositeSignalRule`, `AnalyticsResults`, `signal_channel`) are removed. Use triggers for
+  conditions over several series.
+- Crate feature `webhook`: `streaming` and `pipeline` no longer include webhook delivery, so the
+  change feed builds without an HTTP client. Enable `webhook` for `DELIVER webhook(…)`; `chronixd`
+  always has it.
+- ⚠️ Silent: in streaming detection, CUSUM uses the configured `threshold` as its decision limit in
+  σ. It always used 4 σ before.
+- ⚠️ Silent: log lines written while a request is served carry the span `request{otel.name=…}`.
+
+### Added
+
+- Every HTTP request, gRPC call and Flight SQL call is a span, and a W3C `traceparent` header
+  continues the caller's trace (feature `otlp`). `sampling` alone decides what is exported.
+- `CusumDetector::with_sigma_threshold`.
+
+### Fixed
+
+- A Kafka topic the connector may not read is reported as `reconnecting`, then `failed` with the
+  broker's reason, instead of `idle`. Topics it may read are not held up.
+- Holt, Holt-Winters, linear regression, ARIMA and SARIMA count the steps skipped before an update.
+  Forecasts lagged by the length of an outage, and SARIMA lost its season. Continuous forecasting
+  fits the model again after a gap of more than 10,000 steps for ARIMA and SARIMA.
+- `rolling_mean`, `rolling_std` and `rolling_corr` keep no rounding error of a spike that has left
+  the window.
+- `zscore`, `rolling_corr` and Pearson correlation no longer return NULL for series in very small units.
+
+### Changed
+
+- The Kafka connector uses Krafka 0.43.0.
+
 ## [0.14.0] - 2026-12-26
 
 **Hard cut.** The on-disk format is version 1, and the segment, WAL, catalog and series

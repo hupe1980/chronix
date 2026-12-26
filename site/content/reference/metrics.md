@@ -188,5 +188,3 @@ These come only from an embedded program that uses the model lifecycle:
 | `chronix_model_drift_detected_total`, `chronix_model_drift_score` | Counter, Gauge | Drift, by `method` |
 | `chronix_model_accuracy_mape`, `chronix_model_accuracy_rmse`, `chronix_model_age_seconds` | Gauge | How a model is doing, and how old it is |
 | `chronix_model_refit_total` | Counter | Refits |
-
-The separate cluster binary's metrics are on the [cluster page](@/reference/cluster.md).

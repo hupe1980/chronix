@@ -2,7 +2,7 @@
 title = "Architecture"
 description = "How the Chronix workspace is laid out: the published crates, the one seam between engine and server, and what each crate owns."
 weight = 10
-aliases = ["/reference/crate-layout/"]
+aliases = ["/reference/cluster/", "/docs/cluster/", "/internals/raft/", "/internals/consistent-hashing/", "/internals/distributed/", "/reference/crate-layout/"]
 +++
 
 Chronix is a Cargo workspace: a library crate, `chronix`, built from engine crates, and a server crate, `chronixd`, built on the library. This page shows which crate owns what, and the boundaries between them.
@@ -39,15 +39,11 @@ chronix/
 │   ├── chronix-streaming/   # Reactive layer
 │   │   ├── cdc/             #   CDC event bus and subscriptions
 │   │   └── signal/          #   Programmable triggers, delivery, SQL extensions
-│   ├── chronix-security/    # Security layer (feature-gated at the deployment level)
-│   │   ├── auth/            #   API key, JWT/OIDC, column encryption
-│   │   ├── authz/           #   Cedar authorization (RBAC + ABAC)
-│   │   ├── audit/           #   Tamper-evident audit trail
-│   │   └── tenant/          #   Namespaces & quotas
-│   ├── chronix-meta/        # FROZEN: Raft cluster metadata (OpenRaft)
-│   ├── chronix-cluster/     # FROZEN: DataNode lifecycle, regions, coordination
-│   ├── chronix-dsim/        # FROZEN: deterministic cluster simulation
-│   └── chronixd-cluster/    # FROZEN: the cluster server binary
+│   └── chronix-security/    # Security layer (feature-gated at the deployment level)
+│       ├── auth/            #   API key, JWT/OIDC, column encryption
+│       ├── authz/           #   Cedar authorization (RBAC + ABAC)
+│       ├── audit/           #   Tamper-evident audit trail
+│       └── tenant/          #   Namespaces & quotas
 ├── site/                    # This documentation (Zola)
 ├── sdks/python/             # Python client
 ├── dashboards/              # Bundled Grafana dashboards

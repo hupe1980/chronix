@@ -3,7 +3,7 @@
 # Everything CI gates on, in one command, cheapest first.
 #
 # Usage: ./scripts/preflight.sh [--quick]
-#   --quick  skip the examples and the frozen cluster tier (~3 min instead
+#   --quick  skip the examples, Miri and the all-features tests (~3 min instead
 #            of ~15); run the full thing before opening a pull request.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -74,6 +74,7 @@ step "feature matrix" bash -c '
 -p chronix --features streaming
 -p chronix --features security
 -p chronix --features pipeline
+-p chronix --features pipeline,webhook
 -p chronix --features object-store
 -p chronix --features rust_decimal
 -p chronix-core --features rust_decimal
@@ -81,7 +82,9 @@ step "feature matrix" bash -c '
 -p chronix-engine --features field-encryption
 -p chronix-engine --features object-store
 -p chronix-security --no-default-features
+-p chronix-streaming
 -p chronix-streaming --features arrow
+-p chronix-streaming --features webhook
 -p chronixd --features all-connectors
 -p chronixd --features otlp
 -p chronixd --features object-store

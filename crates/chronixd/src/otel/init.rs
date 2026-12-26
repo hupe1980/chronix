@@ -6,16 +6,9 @@
 //! - OpenTelemetry trace export (when `otlp` feature is enabled)
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing_subscriber::layer::SubscriberExt;
 
-/// Whether OpenTelemetry was successfully initialized.
-///
-/// Set to `true` in `init_with_otlp()` after the provider is configured.
-/// Queried by [`is_otel_active()`] so callers can distinguish "OTLP not
-/// configured" from "OTLP feature enabled but no provider set up".
-static OTEL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -75,17 +68,6 @@ pub fn update_log_filter(new_filter: &str) -> Result<(), Box<dyn std::error::Err
         EnvFilter::try_new(new_filter).map_err(|e| format!("invalid filter directive: {e}"))?;
     handle.reload(env_filter)?;
     Ok(())
-}
-
-/// Returns `true` if OpenTelemetry trace export was successfully initialized.
-///
-/// Use this to distinguish between "OTLP feature enabled but not configured"
-/// and "OTLP is actively exporting spans". When this returns `false` and the
-/// `otlp` feature is compiled in, spans will be created but silently dropped
-/// by the no-op global tracer provider.
-#[must_use]
-pub fn is_otel_active() -> bool {
-    OTEL_INITIALIZED.load(Ordering::Relaxed)
 }
 
 /// Initialize the tracing subsystem.
@@ -155,6 +137,43 @@ fn init_logging_only(config: &TracingConfig, filter: EnvFilter) -> Result<(), St
     Ok(())
 }
 
+/// The sampler the configuration asks for.
+///
+/// Never parent-based: a caller's *sampled* flag must not raise what this
+/// server exports. The ratio is taken of the trace id, so services that use
+/// the same ratio keep the same traces.
+///
+/// The decision is made before a request can fail, so `always_sample_errors`
+/// raises the rate: to `error_boosted_ratio` if set, else to every trace.
+#[cfg(feature = "otlp")]
+pub(super) fn sampler(
+    config: &crate::otel::config::OtlpConfig,
+) -> opentelemetry_sdk::trace::Sampler {
+    use crate::otel::config::SamplingStrategy;
+    use opentelemetry_sdk::trace::Sampler;
+
+    if config.always_sample_errors {
+        if let Some(boosted) = config.error_boosted_ratio {
+            let ratio = boosted.clamp(0.0, 1.0);
+            tracing::info!(
+                ratio,
+                "always_sample_errors=true, using error_boosted_ratio"
+            );
+            return Sampler::TraceIdRatioBased(ratio);
+        }
+        tracing::warn!(
+            "always_sample_errors=true without error_boosted_ratio exports every trace; \
+             set the ratio, or sample in the collector"
+        );
+        return Sampler::AlwaysOn;
+    }
+    match config.sampling {
+        SamplingStrategy::AlwaysOn => Sampler::AlwaysOn,
+        SamplingStrategy::AlwaysOff => Sampler::AlwaysOff,
+        SamplingStrategy::Ratio(ratio) => Sampler::TraceIdRatioBased(ratio),
+    }
+}
+
 /// Initialize with both logging and OpenTelemetry export.
 #[cfg(feature = "otlp")]
 fn init_with_otlp(
@@ -166,7 +185,7 @@ fn init_with_otlp(
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_otlp::WithExportConfig;
     use opentelemetry_sdk::Resource;
-    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+    use opentelemetry_sdk::trace::SdkTracerProvider;
     use tracing_opentelemetry::OpenTelemetryLayer;
 
     // Validate TLS requirement.
@@ -181,39 +200,7 @@ fn init_with_otlp(
         ));
     }
 
-    // Configure sampler.
-    //
-    // When `always_sample_errors` is enabled, prefer
-    // `error_boosted_ratio` (if set) to avoid forcing AlwaysOn.
-    // Head-based sampling decides before errors occur, so the only
-    // way to guarantee every error-bearing trace is captured is to
-    // raise the sampling rate. Using a boosted ratio is safer than
-    // AlwaysOn in production.
-    let sampler = if otlp_config.always_sample_errors {
-        if let Some(boosted) = otlp_config.error_boosted_ratio {
-            let clamped = boosted.clamp(0.0, 1.0);
-            tracing::info!(
-                ratio = clamped,
-                "always_sample_errors=true — using boosted ratio instead of AlwaysOn"
-            );
-            Sampler::TraceIdRatioBased(clamped)
-        } else {
-            tracing::warn!(
-                "always_sample_errors=true with no error_boosted_ratio — \
-                 overriding sampler to AlwaysOn. This may cause 10x+ trace volume. \
-                 Consider setting error_boosted_ratio or using a tail-sampling collector."
-            );
-            Sampler::AlwaysOn
-        }
-    } else {
-        match &otlp_config.sampling {
-            crate::otel::config::SamplingStrategy::AlwaysOn => Sampler::AlwaysOn,
-            crate::otel::config::SamplingStrategy::AlwaysOff => Sampler::AlwaysOff,
-            crate::otel::config::SamplingStrategy::Ratio(ratio) => {
-                Sampler::TraceIdRatioBased(*ratio)
-            }
-        }
-    };
+    let sampler = sampler(otlp_config);
 
     // Build OTLP exporter
     let exporter = opentelemetry_otlp::SpanExporter::builder()
@@ -234,9 +221,6 @@ fn init_with_otlp(
         .build();
 
     let tracer = provider.tracer(config.service_name.clone());
-
-    // Set global provider (for propagation support)
-    opentelemetry::global::set_tracer_provider(provider.clone());
 
     // Build subscriber layers
     let otel_layer = OpenTelemetryLayer::new(tracer);
@@ -277,71 +261,9 @@ fn init_with_otlp(
         "OpenTelemetry OTLP tracing initialized"
     );
 
-    OTEL_INITIALIZED.store(true, Ordering::Release);
-
     Ok(TracingGuard {
         provider: Some(provider),
     })
-}
-
-/// Replace the active OTLP tracer provider at runtime.
-///
-/// This allows reconfiguring the OTLP endpoint, sampling strategy,
-/// or service name without restarting the process.  The subscriber
-/// layers remain unchanged — only the global tracer provider is
-/// swapped.
-///
-/// The old provider is shut down gracefully (pending batches flushed).
-///
-/// # Errors
-///
-/// Returns an error if OTLP was never initialized or the new exporter
-/// cannot be built.
-#[cfg(feature = "otlp")]
-pub fn replace_tracer_provider(
-    config: &TracingConfig,
-    otlp_config: &crate::otel::config::OtlpConfig,
-) -> Result<(), String> {
-    use opentelemetry::KeyValue;
-    use opentelemetry_otlp::WithExportConfig;
-    use opentelemetry_sdk::Resource;
-    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
-
-    if !is_otel_active() {
-        return Err("OTLP tracing was never initialized".into());
-    }
-
-    let sampler = match &otlp_config.sampling {
-        crate::otel::config::SamplingStrategy::AlwaysOn => Sampler::AlwaysOn,
-        crate::otel::config::SamplingStrategy::AlwaysOff => Sampler::AlwaysOff,
-        crate::otel::config::SamplingStrategy::Ratio(ratio) => Sampler::TraceIdRatioBased(*ratio),
-    };
-
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(&otlp_config.endpoint)
-        .build()
-        .map_err(|e| format!("failed to build OTLP exporter: {e}"))?;
-
-    let resource = Resource::builder()
-        .with_attributes([KeyValue::new("service.name", config.service_name.clone())])
-        .build();
-
-    let new_provider = SdkTracerProvider::builder()
-        .with_sampler(sampler)
-        .with_resource(resource)
-        .with_batch_exporter(exporter)
-        .build();
-
-    // Replace the global provider; this is re-callable.
-    opentelemetry::global::set_tracer_provider(new_provider);
-
-    tracing::info!(
-        endpoint = %otlp_config.endpoint,
-        "OTLP tracer provider replaced at runtime"
-    );
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
-//! The [`Extension`] seam: what the cluster binary plugs into.
+//! The [`Extension`] seam: a component that runs inside the server.
 //!
 //! Two properties make it safe to hand a router to code outside this crate:
 //! its routes are guarded exactly like the built-in ones, and a start that
@@ -46,7 +46,7 @@ fn state(db: Arc<Chronix>, auth: chronixd::auth::AuthState, engine: AuthzEngine)
 }
 
 /// A server with one extension route, `GET /api/v1/admin/test-ext`, behind
-/// the `ManageNodes` capability, under `policies`.
+/// the `ManageConfig` capability, under `policies`.
 async fn serve_with_extension(policies: &str) -> (String, TempDir) {
     let tmp = TempDir::new().unwrap();
     let config = ChronixConfigBuilder::default()
@@ -73,7 +73,7 @@ async fn serve_with_extension(policies: &str) -> (String, TempDir) {
     let st = state(db, auth.clone(), engine);
     let ext = admin_group(
         &st,
-        ChronixAction::ManageNodes,
+        ChronixAction::ManageConfig,
         Router::new().route("/api/v1/admin/test-ext", get(|| async { "extension" })),
     );
     let handle = chronixd::server::prometheus_builder()
@@ -164,33 +164,5 @@ async fn extension_start_failure_stops_started_ones() {
         *log.lock().unwrap(),
         ["start a", "start b", "start c", "stop b", "stop a"],
         "the extensions that started are stopped, in reverse"
-    );
-}
-
-#[tokio::test]
-async fn cluster_section_is_refused_by_name() {
-    let tmp = TempDir::new().unwrap();
-    let mut config = server_config(&tmp);
-    config.cluster = Some(chronixd::config::ClusterConfig {
-        mode: chronixd::config::ClusterMode::Meta,
-        node_id: 1,
-        raft_bind_addr: "127.0.0.1:0".into(),
-        cluster_peers: Vec::new(),
-        meta_addrs: Vec::new(),
-        tls: None,
-    });
-    config.database.data_dir = tmp.path().join("data");
-    let err = chronixd::server::run(config)
-        .await
-        .expect_err("[cluster] must be refused");
-    assert!(
-        !tmp.path().join("data").exists(),
-        "a refused configuration must not create the data directory"
-    );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("[cluster] is not supported by chronixd")
-            && msg.contains("cargo build -p chronixd-cluster"),
-        "{msg}"
     );
 }

@@ -61,6 +61,14 @@ keeps state. When to retrain and which version serves is the application's decis
 drive yourself: the database persists and advances them. See
 [Forecast and detect](@/guides/forecast-and-detect.md).
 
+### Updating after a gap
+
+`update` takes one new observation without a refit. When steps were skipped, the
+model first moves along its own forecast to that observation: Holt, Holt-Winters
+and linear regression along their trend, ARIMA and SARIMA for up to 10,000 steps,
+beyond which `update` returns an error and the model has to be fitted again.
+Continuous forecasting does that by itself.
+
 ## The compute engine
 
 The numeric kernels — sum, mean and variance, min and max, dot products,

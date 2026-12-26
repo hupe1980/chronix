@@ -42,8 +42,12 @@ sql = ["dep:datafusion", "analytics", "dep:tokio", "dep:futures", "dep:async-str
 field-encryption = ["chronix-engine/field-encryption"]
 
 ## Change data capture: `Chronix::subscribe`, the event bus and the trigger engine.
-## Off by default; it adds an HTTP client and a TLS stack for webhooks.
+## Off by default.
 streaming = ["dep:chronix-streaming"]
+
+## `DELIVER webhook(…)` for triggers. Off by default; it adds an HTTP client and a
+## TLS stack. Implies `streaming`.
+webhook = ["streaming", "chronix-streaming/webhook"]
 
 ## Authentication, Cedar authorization, the audit trail and namespaces. Off by
 ## default; `chronixd` always enables it.

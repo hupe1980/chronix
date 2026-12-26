@@ -56,7 +56,6 @@ const OUR_TABLES: &[&str] = &[
     "cold_archive",
     "kafka",
     "mqtt",
-    "cluster",
     "tracing",
 ];
 
@@ -95,22 +94,6 @@ const FOREIGN_TABLES: &[&str] = &[
     "env",
 ];
 
-/// Pages whose TOML is a design sketch rather than a file this binary loads,
-/// each with the reason.
-///
-/// The list is short and every entry is argued, because an exemption is how a
-/// check of this kind stops being a check.
-fn exempt(page: &Path) -> Option<&'static str> {
-    let name = page.file_name()?.to_str()?;
-    match name {
-        // The cluster tier is frozen and out of the default build; its
-        // `[meta]` / `[data]` node files describe a topology `chronixd`
-        // cannot be started into today. The page says so.
-        "cluster.md" => Some("frozen cluster tier — the node config is a design sketch"),
-        _ => None,
-    }
-}
-
 struct Block {
     page: PathBuf,
     line: usize,
@@ -143,9 +126,6 @@ fn toml_blocks() -> Vec<Block> {
 
     let mut blocks = Vec::new();
     for page in pages {
-        if exempt(&page).is_some() {
-            continue;
-        }
         let Ok(text) = std::fs::read_to_string(&page) else {
             continue;
         };
@@ -295,6 +275,15 @@ fn an_unknown_section_is_refused() {
         err.to_string().contains("srever"),
         "the error must name the table: {err}"
     );
+}
+
+/// Chronix runs on one node: a cluster section must stop the start rather than
+/// be dropped.
+#[test]
+fn a_cluster_section_is_refused_as_unknown() {
+    let err = toml::from_str::<ServerConfig>("[cluster]\nmode = \"meta\"\n")
+        .expect_err("a [cluster] section must not be accepted");
+    assert!(err.to_string().contains("unknown field `cluster`"), "{err}");
 }
 
 /// A misspelt key inside a known section is refused too.
@@ -498,9 +487,6 @@ fn a_setting_named_in_prose_is_a_setting_that_loads() {
     let mut failures: Vec<String> = Vec::new();
 
     for page in markdown_pages(&root.join("site").join("content")) {
-        if exempt(&page).is_some() {
-            continue;
-        }
         let text = std::fs::read_to_string(&page).unwrap_or_default();
         for (lineno, line) in text.lines().enumerate() {
             // Skip the inside of fenced blocks — the other tests own those.

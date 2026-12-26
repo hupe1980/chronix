@@ -16,12 +16,6 @@
 //! All detectors implement [`AnomalyDetector`] and produce [`AnomalyScore`]
 //! values in `[0, 1]` for uniform downstream consumption.
 //!
-//! ## Batch Operations
-//!
-//! The [`batch`] module provides parallel batch detection:
-//!
-//! - [`batch::batch_detect_iqr`] — parallel IQR detection
-//!
 //! ## Persistence
 //!
 //! [`DetectorStore`] serialises fitted detector state for checkpointing
@@ -30,7 +24,6 @@
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
 
-pub mod batch;
 mod cusum;
 mod dynamic_threshold;
 mod error;
@@ -43,7 +36,6 @@ mod storage;
 mod traits;
 mod zscore;
 
-pub use batch::{batch_detect, batch_detect_iqr, batch_fit};
 pub use cusum::CusumDetector;
 pub use dynamic_threshold::DynamicThresholdDetector;
 pub use error::AnomalyError;
