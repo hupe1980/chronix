@@ -516,10 +516,11 @@ async fn kafka_connector_lifecycle_live() {
     assert!(!consumer.is_healthy().await);
 }
 
-/// A later poll must retry a refused batch before committing past it.
+/// A batch over the ingest limit waits until the limit admits it. None is
+/// dropped, refused or counted twice.
 #[tokio::test]
 #[ignore]
-async fn kafka_retries_a_refused_batch() {
+async fn kafka_waits_for_the_ingest_limit() {
     let kafka_node = Kafka::default().start().await.expect("start Kafka");
     let port = kafka_node
         .get_host_port_ipv4(apache::KAFKA_PORT)
@@ -529,11 +530,15 @@ async fn kafka_retries_a_refused_batch() {
     let topic = "test-write-retry";
     create_topics(&bootstrap, &[topic]).await;
     let producer = make_producer(&bootstrap).await;
-    let sent = producer
-        .send(Record::new(topic, "cpu watts=1i 1000\ncpu watts=2i 2000"))
-        .await
-        .expect("produce batch");
-    assert_eq!(sent.offset, 0);
+    for body in [
+        "cpu watts=1i 1000\ncpu watts=2i 2000",
+        "cpu watts=3i 3000\ncpu watts=4i 4000",
+    ] {
+        let _sent = producer
+            .send(Record::new(topic, body))
+            .await
+            .expect("produce");
+    }
 
     let (db, _tmp) = open_test_db();
     let config = make_kafka_config(
@@ -543,25 +548,17 @@ async fn kafka_retries_a_refused_batch() {
     );
     let limiter = chronixd::rate_limit::NamespaceIngestLimiter::new();
     limiter.set_limit("default", 1);
-    let consumer = KafkaConsumer::new("retry", config, db, true, limiter.clone());
+    let consumer = KafkaConsumer::new("retry", config, db, true, limiter);
     consumer.start().await.expect("start consumer");
 
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while consumer.metrics().await.messages_total < 2 {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while consumer.metrics().await.points_total < 4 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("refused record was not polled again");
-    assert_eq!(consumer.metrics().await.points_total, 0);
-
-    limiter.remove("default");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while consumer.metrics().await.points_total < 2 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("batch was not written after lifting the quota");
+    .expect("the limit was never waited for");
+    let metrics = consumer.metrics().await;
+    assert_eq!((metrics.messages_total, metrics.points_refused), (2, 0));
     consumer.stop().await.expect("stop consumer");
 }
