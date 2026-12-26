@@ -252,62 +252,69 @@ jobs:
     needs: [ci-passed]
     runs-on: ubuntu-latest
     environment: crates-io
+    permissions:
+      contents: read
+      # crates.io trusts this workflow and environment, so no token is stored.
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-protoc
+      # The token lasts 30 minutes and is revoked when the job ends.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       - name: Publish chronix-core
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-core
 
       - name: Publish chronix-analytics
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-analytics
 
       - name: Publish chronix-encoding
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-encoding
 
       - name: Publish chronix-engine
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-engine
 
       - name: Publish chronix-query
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-query
 
       - name: Publish chronix-security
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-security
 
       - name: Publish chronix-streaming
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix-streaming
 
       - name: Publish chronix
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronix
 
       - name: Publish chronixd
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: ./scripts/publish-crate.sh chronixd
 
