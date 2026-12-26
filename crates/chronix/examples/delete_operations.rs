@@ -5,9 +5,8 @@
 //! predicate-based deletes, re-creating a deleted series, and measurement
 //! drops.
 //!
-//! The row counts are asserted rather than printed. An example that only
-//! prints cannot fail, and this one used to print a plausible number while a
-//! ranged delete removed the whole series.
+//! The row counts are asserted, so the example fails if a delete removes too
+//! much or too little.
 //!
 //! ```sh
 //! cargo run -p chronix --example delete_operations

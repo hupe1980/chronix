@@ -3,11 +3,14 @@
 //! Three techniques:
 //!
 //! - **PSI** (Population Stability Index): compares binned distributions
-//!   of current vs training data.  Threshold ≥ 0.25 → significant drift.
+//!   of current vs training data. Drift is a score at or above the threshold
+//!   (0.25) that the sample sizes cannot explain.
 //! - **Kolmogorov–Smirnov**: two-sample KS test on CDFs.
 //! - **ADWIN** (Adaptive Windowing): online algorithm that detects concept
 //!   drift in a data stream by maintaining adaptive windows.
 
+use crate::forecast::diagnostics::chi_squared_quantile;
+use crate::lifecycle::adwin::{WindowSummary, adwin_cut};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +31,7 @@ pub enum DriftAction {
 pub struct ModelDriftReport {
     /// Detector that produced this report.
     pub detector_name: String,
-    /// Drift score (PSI value, KS statistic, or ADWIN `epsilon`).
+    /// Drift score (PSI value, KS statistic, or ADWIN mean difference).
     pub score: f64,
     /// Whether drift was detected.
     pub drift_detected: bool,
@@ -41,7 +44,9 @@ pub struct ModelDriftReport {
 pub enum DriftDetector {
     /// Population Stability Index with a configurable threshold (default 0.25).
     Psi {
-        /// PSI threshold for drift detection.
+        /// PSI threshold for drift detection. A score that sampling noise
+        /// explains at the given sample sizes is not drift, whatever the
+        /// threshold.
         threshold: f64,
     },
     /// Kolmogorov–Smirnov two-sample test with a configurable p-value
@@ -86,12 +91,13 @@ impl DriftDetector {
 // ── PSI ─────────────────────────────────────────────────────────────────
 
 fn psi_detect(training: &[f64], current: &[f64], threshold: f64) -> ModelDriftReport {
-    let n_bins = 10;
-    let psi = compute_psi(training, current, n_bins);
-    let drift_detected = psi >= threshold;
-    let action = if psi >= threshold {
+    let (psi, noise) = compute_psi(training, current, PSI_BINS);
+    // Below the noise level the score says nothing about the distributions.
+    let significant = psi > noise;
+    let drift_detected = significant && psi >= threshold;
+    let action = if drift_detected {
         DriftAction::RetriggerFit
-    } else if psi >= threshold * 0.4 {
+    } else if significant && psi >= threshold * 0.4 {
         DriftAction::AlertOnly
     } else {
         DriftAction::NoAction
@@ -105,105 +111,67 @@ fn psi_detect(training: &[f64], current: &[f64], threshold: f64) -> ModelDriftRe
     }
 }
 
-/// Compute PSI between two distributions using quantile-based
-/// (equal-frequency) bins derived from the *training* data.
+const PSI_BINS: usize = 10;
+
+/// Share of unchanged distributions whose PSI exceeds the noise level.
+const PSI_SIGNIFICANCE: f64 = 0.01;
+
+/// PSI between two samples over equal-frequency bins of the *training* data,
+/// and the value that sampling noise alone stays under.
 ///
-/// Quantile-based bins adapt to the shape of the training distribution,
-/// producing more meaningful PSI values when data is skewed.
-fn compute_psi(training: &[f64], current: &[f64], n_bins: usize) -> f64 {
-    if training.is_empty() || current.is_empty() || n_bins == 0 {
-        return 0.0;
+/// For two samples of one distribution the index is asymptotically
+/// `(1/n + 1/m)·χ²(bins - 1)`, so at 50 points each the customary 0.25 is an
+/// ordinary outcome and at 5,000 it is far outside. The noise level is that
+/// distribution's upper [`PSI_SIGNIFICANCE`] quantile.
+///
+/// Half an observation is added to every bin, which keeps the logarithm
+/// finite where one sample has none. Bins that hold nothing in either sample,
+/// as repeated edges produce, carry no information and are left out.
+fn compute_psi(training: &[f64], current: &[f64], n_bins: usize) -> (f64, f64) {
+    let edges = quantile_bin_edges(training, n_bins);
+    let bins: Vec<(f64, f64)> = bin_counts(training, &edges)
+        .into_iter()
+        .zip(bin_counts(current, &edges))
+        .filter(|&(t, c)| t + c > 0.0)
+        .collect();
+    let t_total: f64 = bins.iter().map(|b| b.0).sum();
+    let c_total: f64 = bins.iter().map(|b| b.1).sum();
+    if t_total == 0.0 || c_total == 0.0 || bins.len() < 2 {
+        return (0.0, 0.0);
     }
 
-    let mut sorted_train: Vec<f64> = training.to_vec();
-    sorted_train.sort_by(f64::total_cmp);
-
-    let edges = quantile_bin_edges(&sorted_train, n_bins);
-
-    let t_counts = bin_counts_by_edges(training, &edges);
-    let c_counts = bin_counts_by_edges(current, &edges);
-
-    let t_total: f64 = t_counts.iter().sum();
-    let c_total: f64 = c_counts.iter().sum();
-    let eps = 1e-4; // smoothing constant – avoids log(0)
-
-    if t_total == 0.0 || c_total == 0.0 {
-        return 0.0;
-    }
-
-    let mut psi = 0.0;
-    for i in 0..t_counts.len() {
-        let p = (t_counts[i] / t_total).max(eps);
-        let q = (c_counts[i] / c_total).max(eps);
-        psi += (q - p) * (q / p).ln();
-    }
-
-    psi.max(0.0)
+    let added = 0.5 * bins.len() as f64;
+    let psi = bins
+        .iter()
+        .map(|&(t, c)| {
+            let p = (t + 0.5) / (t_total + added);
+            let q = (c + 0.5) / (c_total + added);
+            (q - p) * (q / p).ln()
+        })
+        .sum();
+    let noise = (1.0 / t_total + 1.0 / c_total)
+        * chi_squared_quantile(1.0 - PSI_SIGNIFICANCE, bins.len() - 1);
+    (psi, noise)
 }
 
-/// Compute bin edges from percentiles of *sorted* training data.
-///
-/// Returns `n_bins + 1` edges such that each bin captures approximately
-/// the same number of training observations (equal-frequency binning).
-fn quantile_bin_edges(sorted_data: &[f64], n_bins: usize) -> Vec<f64> {
-    let n = sorted_data.len();
-    let mut edges = Vec::with_capacity(n_bins + 1);
-    for i in 0..=n_bins {
-        let idx = (i * n / n_bins).min(n.saturating_sub(1));
-        edges.push(sorted_data[idx]);
+/// The `n_bins - 1` interior edges that split `data` into bins of about the
+/// same number of observations.
+fn quantile_bin_edges(data: &[f64], n_bins: usize) -> Vec<f64> {
+    let mut sorted: Vec<f64> = data.iter().copied().filter(|v| !v.is_nan()).collect();
+    sorted.sort_by(f64::total_cmp);
+    if sorted.is_empty() {
+        return Vec::new();
     }
-    // Ensure the last edge is slightly above the max so that the
-    // maximum value falls inside the last bin.
-    if let Some(last) = edges.last_mut() {
-        *last += f64::EPSILON;
-    }
-    // Repeated edges are left in place, and that is deliberate.
-    //
-    // Equal-frequency edges repeat wherever the training data is quantised —
-    // a gauge resting at zero, a state of charge pinned at 100 %. The obvious
-    // worry is that a repeated edge is a bin nothing can fall into, so its
-    // reference share floors at `eps` while its current share does not, and
-    // `(q−p)·ln(q/p)` invents drift. It does not happen: a zero-width bin is
-    // unreachable for *both* samples, so `p == q == eps` and the term is
-    // zero. Collapsing them would change every PSI value against the
-    // conventional 0.1 / 0.2 thresholds in exchange for nothing, so the
-    // hypothesis is recorded here rather than acted on.
-    edges
+    (1..n_bins)
+        .map(|i| sorted[i * sorted.len() / n_bins])
+        .collect()
 }
 
-/// Count how many values fall into each bin defined by `edges`.
-///
-/// `edges` has length `n_bins + 1`.  Bin *i* spans `[edges[i], edges[i+1])`.
-/// Values below the first edge go into bin 0; values at or above the last
-/// edge go into the final bin.  Returns `n_bins` counts as `f64`.
-fn bin_counts_by_edges(data: &[f64], edges: &[f64]) -> Vec<f64> {
-    let n_bins = edges.len() - 1;
-    let mut counts = vec![0.0_f64; n_bins];
-    for &v in data {
-        if v.is_nan() {
-            continue;
-        }
-        // Binary-search for the right bin
-        let mut idx = match edges.binary_search_by(|e| e.total_cmp(&v)) {
-            Ok(i) => i,  // exactly on an edge
-            Err(i) => i, // insertion point
-        };
-        // Value before first edge → bin 0
-        if idx == 0 {
-            counts[0] += 1.0;
-            continue;
-        }
-        // Value at or beyond last edge → last bin
-        if idx >= n_bins {
-            counts[n_bins - 1] += 1.0;
-            continue;
-        }
-        // Normal case: value falls in bin (idx - 1)
-        // edges layout: [e0, e1, …, en] → bin i covers [ei, ei+1)
-        // binary_search returns the idx where v would be inserted,
-        // so the bin index is idx - 1.
-        idx -= 1;
-        counts[idx] += 1.0;
+/// Observations per bin. A value on an edge belongs to the bin above it.
+fn bin_counts(data: &[f64], edges: &[f64]) -> Vec<f64> {
+    let mut counts = vec![0.0; edges.len() + 1];
+    for &v in data.iter().filter(|v| !v.is_nan()) {
+        counts[edges.partition_point(|&e| e <= v)] += 1.0;
     }
     counts
 }
@@ -275,101 +243,33 @@ fn ks_p_value(d: f64, n1: usize, n2: usize) -> f64 {
 
 /// Two-sample KS statistic: max |F_1(x) - F_2(x)|.
 fn ks_statistic(a: &[f64], b: &[f64]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-
-    let mut sa: Vec<f64> = a.to_vec();
-    sa.sort_by(f64::total_cmp);
-    let mut sb: Vec<f64> = b.to_vec();
-    sb.sort_by(f64::total_cmp);
-
-    let na = sa.len() as f64;
-    let nb = sb.len() as f64;
-
-    let mut ia = 0usize;
-    let mut ib = 0usize;
+    let sorted = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let (a, b) = (sorted(a), sorted(b));
+    let (mut ia, mut ib) = (0, 0);
     let mut max_diff = 0.0_f64;
 
-    while ia < sa.len() && ib < sb.len() {
-        if sa[ia] <= sb[ib] {
-            ia += 1;
+    // Both functions step at every value, so they are compared only once all
+    // observations equal to it are counted on both sides. When one sample is
+    // used up its function is 1 and the distance can only shrink.
+    while ia < a.len() && ib < b.len() {
+        let x = if a[ia].total_cmp(&b[ib]).is_le() {
+            a[ia]
         } else {
-            ib += 1;
-        }
-        let fa = ia as f64 / na;
-        let fb = ib as f64 / nb;
+            b[ib]
+        };
+        ia += a[ia..].partition_point(|v| v.total_cmp(&x).is_le());
+        ib += b[ib..].partition_point(|v| v.total_cmp(&x).is_le());
+        let (fa, fb) = (ia as f64 / a.len() as f64, ib as f64 / b.len() as f64);
         max_diff = max_diff.max((fa - fb).abs());
     }
-
-    // Handle remaining elements
-    while ia < sa.len() {
-        let fa = (ia + 1) as f64 / na;
-        let fb = ib as f64 / nb;
-        max_diff = max_diff.max((fa - fb).abs());
-        ia += 1;
-    }
-    while ib < sb.len() {
-        let fa = ia as f64 / na;
-        let fb = (ib + 1) as f64 / nb;
-        max_diff = max_diff.max((fa - fb).abs());
-        ib += 1;
-    }
-
     max_diff
 }
 
 // ── ADWIN ───────────────────────────────────────────────────────────────
-
-/// ADWIN's cut threshold, from Bifet & Gavaldà, *Learning from Time-Changing
-/// Data with Adaptive Windowing*, SDM 2007 (the ADWIN2 bound, §3.2):
-///
-/// ```text
-/// m  = 1 / (1/n0 + 1/n1)          harmonic mean of the two window sizes
-/// δ' = δ / n                       Bonferroni correction over the n cut points
-/// ε  = sqrt( (2/m)·σ²_W·ln(2/δ') ) + (2/(3m))·ln(2/δ')
-/// ```
-///
-/// # Why the variance term is not optional
-///
-/// The implementation this replaces used `sqrt((2/m)·ln(4/δ))` — a Hoeffding
-/// bound with no `σ²` and no `δ/n`, which is two separate problems.
-///
-/// The missing `σ²` is the serious one: without it the threshold is a pure
-/// function of the window sizes, so it is *identical* for a series in `[0, 1]`
-/// and a power meter reading 200–250 W. On the meter it fires on essentially
-/// any window pair, and on a near-constant series it never fires at all. A
-/// drift detector whose sensitivity depends on the unit the data happens to be
-/// recorded in is not measuring drift.
-///
-/// The missing `δ/n` is the reason the bound holds at all: ADWIN tests every
-/// split point of the window, so the confidence has to be shared across them
-/// or the nominal false-positive rate is not the actual one.
-///
-/// `σ²_W` is the variance of the two windows combined, which is what the paper
-/// specifies — the statistic under test is a difference of means drawn from
-/// one window under the null hypothesis.
-fn adwin_epsilon_cut(training: &[f64], current: &[f64], delta: f64) -> f64 {
-    let n0 = training.len() as f64;
-    let n1 = current.len() as f64;
-    let n = n0 + n1;
-
-    // Pooled variance of the combined window, under the null that both halves
-    // came from one distribution.
-    let mean: f64 = (training.iter().sum::<f64>() + current.iter().sum::<f64>()) / n;
-    let variance: f64 = training
-        .iter()
-        .chain(current.iter())
-        .map(|v| (v - mean).powi(2))
-        .sum::<f64>()
-        / n;
-
-    let m = 1.0 / (1.0 / n0 + 1.0 / n1);
-    let delta_prime = (delta / n).clamp(f64::MIN_POSITIVE, 1.0);
-    let ln_term = (2.0 / delta_prime).ln();
-
-    ((2.0 / m) * variance * ln_term).sqrt() + (2.0 / (3.0 * m)) * ln_term
-}
 
 fn adwin_detect(training: &[f64], current: &[f64], delta: f64) -> ModelDriftReport {
     // `training` is the reference window, `current` the test window; drift is
@@ -383,12 +283,10 @@ fn adwin_detect(training: &[f64], current: &[f64], delta: f64) -> ModelDriftRepo
         };
     }
 
-    let mean1 = training.iter().sum::<f64>() / training.len() as f64;
-    let mean2 = current.iter().sum::<f64>() / current.len() as f64;
-    let epsilon_cut = adwin_epsilon_cut(training, current, delta);
-
-    let diff = (mean1 - mean2).abs();
-    let drift_detected = diff > epsilon_cut;
+    let older = WindowSummary::from_values(training);
+    let newer = WindowSummary::from_values(current);
+    let diff = older.mean_distance(&newer);
+    let drift_detected = diff > adwin_cut(&older, &newer, delta);
 
     let action = if drift_detected {
         DriftAction::RetriggerFit
@@ -620,6 +518,18 @@ mod tests {
         assert!(stat < 0.02);
     }
 
+    /// Tied values belong to one step of both distribution functions.
+    #[test]
+    fn ks_statistic_is_exact_with_ties() {
+        let binary: Vec<f64> = (0..100).map(|i| f64::from(i % 2)).collect();
+        assert_eq!(ks_statistic(&binary, &binary), 0.0);
+        // F_a(0) = 1/2 and F_b(0) = 1/4, and both reach 1 at 1.
+        let quarter: Vec<f64> = (0..100).map(|i| f64::from(u8::from(i % 4 > 0))).collect();
+        assert!((ks_statistic(&binary, &quarter) - 0.25).abs() < 1e-12);
+        // One sample ends first: F_a(2) = 1 against F_b(2) = 1/3.
+        assert!((ks_statistic(&[1.0, 2.0], &[2.0, 3.0, 4.0]) - 2.0 / 3.0).abs() < 1e-12);
+    }
+
     #[test]
     fn test_ks_statistic_disjoint() {
         let a: Vec<f64> = (0..100).map(|i| i as f64).collect();
@@ -643,11 +553,6 @@ mod tests {
     }
 
     /// ADWIN must decide the same way on the same data in different units.
-    ///
-    /// The bound it replaced had no `σ²` term, so its threshold depended only
-    /// on the window sizes: identical for a series in `[0, 1]` and for the
-    /// same series expressed in watts. Scaling the data by 100 turned "no
-    /// drift" into "drift" without changing anything about the data.
     #[test]
     fn adwin_is_scale_invariant() {
         let mut seed = 7u64;
@@ -680,6 +585,33 @@ mod tests {
         }
     }
 
+    /// Two samples of one distribution are a false alarm at most as often as
+    /// the 1 % significance level says, however few points they hold.
+    #[test]
+    fn psi_false_alarms_do_not_depend_on_the_sample_size() {
+        let mut seed = 11u64;
+        let mut uniform = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        for n in [20, 50, 200, 2000] {
+            let trials = 400;
+            let alarms = (0..trials)
+                .filter(|_| {
+                    let a: Vec<f64> = (0..n).map(|_| uniform()).collect();
+                    let b: Vec<f64> = (0..n).map(|_| uniform()).collect();
+                    DriftDetector::Psi { threshold: 0.25 }.detect(&a, &b).action
+                        != DriftAction::NoAction
+                })
+                .count();
+            assert!(alarms <= trials / 40, "n={n}: {alarms} of {trials} alarmed");
+        }
+        // A shift by one standard deviation is still found in 50 points.
+        let a: Vec<f64> = (0..50).map(|_| uniform()).collect();
+        let b: Vec<f64> = (0..50).map(|_| uniform() + 0.6).collect();
+        assert!(DriftDetector::default().detect(&a, &b).drift_detected);
+    }
+
     /// The KS decision is a p-value, so any `p_threshold` is meaningful.
     #[test]
     fn ks_p_value_matches_the_textbook_critical_values() {
@@ -702,11 +634,8 @@ mod tests {
 
     /// A distribution compared against itself has not drifted, ties or not.
     ///
-    /// This is the guard behind the note on `quantile_bin_edges`: a heavily
-    /// tied reference produces repeated bin edges, and the reason that is
-    /// harmless is that the resulting zero-width bins are empty on both
-    /// sides. The test is what makes that an assertion rather than an
-    /// argument.
+    /// A heavily tied reference produces repeated bin edges, and the bins
+    /// between them are empty on both sides.
     #[test]
     fn psi_does_not_fire_on_a_tied_reference_distribution() {
         // 80 % of the reference sits at exactly 0.0.
@@ -758,23 +687,13 @@ mod tests {
     }
 
     #[test]
-    fn test_quantile_bin_edges_uniform() {
-        let data: Vec<f64> = (0..100).map(|i| i as f64).collect();
+    fn a_value_on_an_edge_belongs_to_the_bin_above() {
+        let data: Vec<f64> = (0..100).map(f64::from).collect();
         let edges = quantile_bin_edges(&data, 10);
-        assert_eq!(edges.len(), 11);
-        // First edge is 0.0, roughly 10-unit spacing
-        assert!((edges[0] - 0.0).abs() < 1.0);
-        assert!((edges[5] - 50.0).abs() < 2.0);
-    }
-
-    #[test]
-    fn test_bin_counts_by_edges_basic() {
-        let edges = vec![0.0, 5.0, 10.0 + f64::EPSILON];
-        let data = vec![1.0, 2.0, 3.0, 6.0, 7.0, 8.0];
-        let counts = bin_counts_by_edges(&data, &edges);
-        assert_eq!(counts.len(), 2);
-        assert!((counts[0] - 3.0).abs() < f64::EPSILON); // 1,2,3
-        assert!((counts[1] - 3.0).abs() < f64::EPSILON); // 6,7,8
+        let expected: Vec<f64> = (1..10).map(|i| f64::from(i * 10)).collect();
+        assert_eq!(edges, expected);
+        assert_eq!(bin_counts(&data, &edges), vec![10.0; 10]);
+        assert_eq!(bin_counts(&[-5.0, f64::NAN, 500.0], &edges)[0], 1.0);
     }
 
     #[test]

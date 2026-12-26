@@ -1,30 +1,19 @@
 +++
 title = "Operate a server"
-description = "Deploy chronixd, monitor it, inspect a data directory, upgrade across format generations, handle a full disk and troubleshoot."
+description = "Deploy chronixd, monitor it, inspect a data directory, upgrade safely, handle a full disk and troubleshoot."
 weight = 110
 aliases = ["/docs/operations/"]
 +++
 
-Deploying, configuring and monitoring Chronix.
+Deploy `chronixd`, watch it, and know what to do when something is wrong. If you embed Chronix, the sections on inspecting, upgrading and full disks apply to you too.
 
-## Deployment
-
-### Single-Node (Embedded)
-
-```rust
-use chronix::prelude::*;
-
-// The gateway preset; `Chronix::open(ChronixConfig::builder()…)` is the general form.
-let db = Chronix::open_small("/var/lib/chronix")?;
-```
-
-### Single-Node Server
+## Install and start
 
 ```bash
 # Install: Homebrew (macOS, Linux), from source, or a binary from
 # https://github.com/hupe1980/chronix/releases
 brew install hupe1980/tap/chronixd
-cargo install chronixd
+cargo install chronixd --locked
 
 # Try it with a generated week of data, on loopback, deleted on exit
 chronixd --demo
@@ -45,14 +34,6 @@ node:
 
 ```bash
 chronixd --config /etc/chronix/chronixd.toml --check-config
-```
-
-In a container, with the file mounted:
-
-```bash
-docker run --rm -v /etc/chronix:/etc/chronix:ro \
-  ghcr.io/hupe1980/chronixd:latest \
-  --config /etc/chronix/chronixd.toml --check-config
 ```
 
 It exits non-zero on a bad file, so it works as a deploy gate. See
@@ -87,18 +68,12 @@ curl -s localhost:8086/api/v1/status/tsdb?limit=5 | jq '.data | {
 A label whose value count climbs with the series count — a request ID, a
 timestamp, a session — is the usual cause: move it into a field.
 
-### Grafana Dashboards
+### Metrics and dashboards
 
-Pre-built Grafana dashboards are in the `dashboards/` directory:
-
-| Dashboard | File |
-|-----------|------|
-| Cluster Overview | `dashboards/cluster-overview.json` |
-| Query Performance | `dashboards/query-performance.json` |
-| Analytics | `dashboards/analytics.json` |
-| Storage & Tiering | `dashboards/storage.json` |
-
-Import via Grafana UI: Dashboards → Import → Upload JSON.
+`/metrics` serves Prometheus metrics. Start with the
+[ones to alert on](@/reference/metrics.md#alert-on-these). The server carries
+matching Grafana dashboards: `chronixd --export-dashboards ./grafana/`, then
+[import them](@/guides/grafana.md#3-pre-built-dashboards).
 
 ### Distributed Tracing
 
@@ -114,19 +89,15 @@ service_name = "chronixd"
 [tracing.otlp]
 endpoint = "https://otel-collector:4317"
 sampling = { ratio = 0.01 }
-always_sample_errors = true
 ```
 
 Requires a build with the `otlp` feature (`cargo install chronixd --features otlp`);
 without it the section is a startup error rather than a collector that never
 receives anything.
 
-**`always_sample_errors`** (default: `true`): When enabled, the sampler is
-overridden to `AlwaysOn`, ensuring all traces — including error-bearing ones —
-are captured. This is necessary because OpenTelemetry sampling decisions are
-made at span creation time, before errors occur. Set to `false` and use
-`sampling.ratio` for controlled sampling in high-throughput environments where
-capturing every error trace is not required.
+The decision to sample is taken before a request can fail. To keep every
+failed one, sample in the collector (`tail_sampling`), or set
+`always_sample_errors = true`, which records **every** trace.
 
 Every HTTP request gets a span, and an incoming W3C `traceparent` header
 continues the caller's trace, so a query appears inside the trace of the
@@ -135,16 +106,16 @@ dashboard or service that sent it.
 ## Inspecting a data directory
 
 `chronixd inspect` answers the first questions about a data directory — is it
-in use, was it closed cleanly, which format generation, what does it hold —
+in use, was it closed cleanly, which format version, what does it hold —
 without opening it. It writes, locks and replays nothing, so it is safe on a
 directory a running server holds, on a read-only copy taken off a gateway, and
 on a directory another chronix version wrote.
 
 ```console
 $ chronixd inspect /var/lib/chronix
-/var/lib/chronix  not closed cleanly · generation 2
+/var/lib/chronix  not closed cleanly · format 1
 
-holder    pid 75279 on gw-0042 · chronix 0.13.0 · opened 3 h ago
+holder    pid 75279 on gw-0042 · chronix 0.14.0 · opened 3 h ago
 formats   catalog ✓  segment ✓  wal ✓  series ✓
 series    5 · budget 1 000 000 (default)
 wal       2 files · 1 912 records to replay (3.4 MiB) · seq 88 121–90 032
@@ -171,7 +142,7 @@ The first line is the state:
 
 Read-only sessions take shared locks without writing holder records.
 
-A damaged file or one from another format generation is listed under
+A damaged file or one of another format version is listed under
 `problems` by name, and the report continues. `next` says what to do.
 
 | Flag | |
@@ -201,26 +172,19 @@ exports and archived objects in the device owner's retention decision.
 
 ## Upgrading and the on-disk format
 
-A data directory belongs to **one format generation**: segments, WAL,
-catalog and `.series` sidecars all carry the same number, and a build reads
-exactly the generation it writes.
+The on-disk format is **version 1**. Until Chronix 1.0 a release may change it in
+place, and its [changelog](https://github.com/hupe1980/chronix/blob/main/CHANGELOG.md)
+entry says so first; from 1.0 it is frozen. If the changelog names no format
+change, upgrading is replacing the binary.
 
-| Generation | Written by |
-|---|---|
-| 1 | chronix 0.7 and earlier |
-| 2 | chronix 0.8 and later — **frozen** |
+Nothing is converted. When the format changed:
 
-**0.8 was the hard cut, and the last one.** Opening a generation-1 directory
-with 0.8 fails at `open()` with a message that names both generations and
-what to do; it is never reported as a checksum or corruption error. There is
-no migration: run the chronix that wrote the directory, or create a new one
-and re-ingest. Before upgrading, export anything a rollup tier is the only
-copy of — the raw data a tier summarised may already have been retired.
+1. With the **old** version, export what you need. Include rollup tiers whose raw
+   data has expired: they are the only copy of that history.
+2. Start the new version on a **new, empty** directory and import.
 
-**From 0.8 the format is frozen.** A minor or patch release does nothing to
-a data directory: upgrading is replacing the binary. A change that needs a
-new layout waits for the next major version, and that release will say so at
-the top of its changelog, in bold.
+A directory in an earlier format is refused by name when it is opened, and nothing in it is
+changed.
 
 ## When the disk fills
 
@@ -242,36 +206,16 @@ leaves the memtable frozen for the next attempt. Reads keep working and
 `/ready` stays `200`: this is back-pressure, not a reason to leave the load
 balancer.
 
----
-
 ## Troubleshooting
-
-### Common Issues
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | `400 NAMESPACE_QUOTA_EXCEEDED` | Tenant at its series or measurement quota | Read `/api/v1/namespaces/{ns}/usage`; raise the quota or delete unused series |
 | `429 NAMESPACE_RATE_LIMITED` | Tenant over its ingestion rate | Clients retry after `Retry-After`; raise `max_ingestion_rate` if the rate is expected |
-| Slow cold storage reads | Cache cold | Pre-warm cache or increase `cache.max_size_bytes` |
-| TLS `failed to configure` | Invalid certs/keys | Check file paths and cert/key pairing; server starts without TLS on failure |
+| `503 QUERY_SLOTS_BUSY` | Every query slot was taken until the deadline | Find the slow queries, or raise `server.max_concurrent_queries` |
+| The server refuses to start | A setting is wrong; the message names it | Run `chronixd --config … --check-config` until it passes |
 | `BACKPRESSURE` (503) | The memtable is at capacity and a flush is running | Slow the ingestion rate, raise `database.max_memtable_memory`, or move to faster storage. Watch `chronix_write_admission_rejected_total{reason="memtable_full"}` |
 | `OVERLOADED` (503) | The WAL is poisoned by a failed `fsync` | Close and reopen the database; the file's contents are unknown after the kernel dropped its dirty pages |
-| `QUERY_TIMEOUT` (504) | A read exceeded its deadline | Narrow the time range, or raise `server.sql_query_timeout_secs` / `database.query_timeout_secs` |
+| `QUERY_TIMEOUT` (504) | A query exceeded its deadline | Narrow the time range, or raise the setting the message names |
 | `WRITE_TIMEOUT` (504) | The server stopped waiting for a write | The write may still have landed — retry it; a point is identified by its series and timestamp |
-| Circuit breaker open | Unhealthy DataNode | Check target node health; after the breaker's `cooldown` it admits one probe write and closes if that succeeds |
 | `retention: rollups not yet materialised` | A rollup fed by this data has not caught up, or has a repair pending | Expected and self-healing: the next maintenance pass materialises and the pass after it drops the data. Persisting means a rollup is failing — check for `rollup materialisation failed` |
-
-### API Key Rate Limiting
-
-API key validation failures are rate-limited to prevent brute-force attacks.
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `auth.api_key_rate_limit_max_failures` | `20` | Maximum failed validation attempts per window |
-| `auth.api_key_rate_limit_window_secs` | `60` | Sliding window duration in seconds |
-
-When the failure count for a source exceeds the threshold within the sliding
-window, subsequent API key validation attempts are rejected with
-`429 Too Many Requests` until the window expires.
-
----

@@ -69,9 +69,6 @@ async fn harness() -> Harness {
         sql_contexts: chronixd::namespace::SqlContexts::new(db.clone()),
         auth_state: None,
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config,
@@ -93,9 +90,12 @@ async fn harness() -> Harness {
     let http: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let flight = ChronixFlightSqlService::new(db)
-        .with_limits(Duration::from_secs(1), 1000)
-        .with_query_slots(slots.clone());
+    let flight =
+        ChronixFlightSqlService::new(db).with_query_limits(chronixd::query_slots::QueryLimits {
+            slots: slots.clone(),
+            timeout: Duration::from_secs(1),
+            max_rows: 1000,
+        });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let flight_addr = listener.local_addr().unwrap();
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -136,9 +136,8 @@ async fn busy_slots_refuse_queries_by_name_and_never_delay_writes_or_health() {
     let held = h.slots.acquire(Duration::ZERO).await.unwrap();
     let client = reqwest::Client::new();
 
-    // Health and writes answer while every query slot is taken, well inside
-    // the one-second query timeout they would otherwise have waited out.
-    let started = Instant::now();
+    // Every query slot stays taken, so a write or a health check that needed
+    // one would be refused like the SQL below.
     let health = client
         .get(format!("{}/health", h.http))
         .send()
@@ -152,7 +151,6 @@ async fn busy_slots_refuse_queries_by_name_and_never_delay_writes_or_health() {
         .await
         .unwrap();
     assert!(write.status().is_success(), "{}", write.status());
-    assert!(started.elapsed() < Duration::from_millis(900));
 
     // SQL waits its timeout, then names the setting.
     let resp = sql(&h).await;

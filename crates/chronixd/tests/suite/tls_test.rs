@@ -49,9 +49,6 @@ async fn start_tls_server() -> (String, Vec<u8>, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: std::sync::Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),
@@ -176,4 +173,53 @@ async fn tls_untrusted_cert_fails() {
 
     let result = client.get(format!("{base}/health")).send().await;
     assert!(result.is_err(), "should fail without trusted CA");
+}
+
+/// One client that connected and said nothing used to hold up every other,
+/// and one failed handshake or `accept` ended the listener.
+#[tokio::test]
+async fn a_silent_or_broken_client_does_not_stop_the_grpc_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_stream::StreamExt;
+
+    let (cert_pem, key_pem) = generate_self_signed_cert();
+    let tmp = TempDir::new().unwrap();
+    let (cert, key) = (tmp.path().join("server.crt"), tmp.path().join("server.key"));
+    std::fs::write(&cert, &cert_pem).unwrap();
+    std::fs::write(&key, &key_pem).unwrap();
+    let (acceptor, _resolver) =
+        chronixd::tls::build_reloadable_grpc_tls(&chronixd::config::TlsConfig {
+            cert,
+            key,
+            client_ca: None,
+            reload_interval_secs: 0,
+        })
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut incoming = Box::pin(chronixd::tls::accept_tls("test", listener, acceptor));
+
+    let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut broken = tokio::net::TcpStream::connect(addr).await.unwrap();
+    broken.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let _ = broken.read_to_end(&mut Vec::new()).await;
+
+    let client = tokio::spawn(async move {
+        reqwest::Client::builder()
+            .add_root_certificate(Certificate::from_pem(&cert_pem).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("https://{addr}/"))
+            .send()
+            .await
+    });
+    let accepted = tokio::time::timeout(Duration::from_secs(5), incoming.next()).await;
+    assert!(
+        accepted
+            .expect("the third client is served")
+            .unwrap()
+            .is_ok()
+    );
+    client.abort();
 }

@@ -744,3 +744,14 @@ async def test_an_internal_error_is_not_retryable(mock_api):
             await c.health()
     assert exc.value.code == "DATABASE_ERROR"
     assert not exc.value.retryable
+
+
+@pytest.mark.asyncio
+async def test_a_name_is_one_path_segment(mock_api):
+    # `rack/1?x` is a legal measurement; unescaped it addressed another route.
+    route = mock_api.get("/api/v1/measurements/rack%2F1%3Fx/schema").respond(
+        json={"name": "rack/1?x", "columns": []}
+    )
+    async with ChronixClient(BASE) as c:
+        assert await c.get_schema("rack/1?x") == []
+    assert route.called

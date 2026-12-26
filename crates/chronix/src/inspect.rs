@@ -1,7 +1,7 @@
 //! Read a data directory without opening it.
 //!
 //! [`inspect`] answers the first questions about a data directory — is a
-//! process using it, was it closed cleanly, which format generation is it,
+//! process using it, was it closed cleanly, which format version is it,
 //! what does it hold, how much would the next open replay — from metadata
 //! alone. It never writes, creates, locks, truncates or replays anything, so
 //! it is safe on a directory a live process holds, on a read-only copy and on
@@ -107,7 +107,7 @@ pub enum DirState {
     },
 }
 
-/// One on-disk format and the generation found for it.
+/// One on-disk format and the version found for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct FormatVersion {
@@ -186,8 +186,8 @@ pub enum ProblemKind {
     Corrupt,
     /// A segment has no `.series` sidecar.
     MissingSidecar,
-    /// The file was written by another format generation.
-    ForeignGeneration,
+    /// The file was written in another format version.
+    ForeignFormat,
     /// The file could not be read.
     Unreadable,
 }
@@ -215,7 +215,7 @@ pub struct Inspection {
     pub path: String,
     /// Whether a process is using it.
     pub state: DirState,
-    /// The format generation of each on-disk format.
+    /// The version of each on-disk format.
     pub formats: Vec<FormatVersion>,
     /// Distinct series across all segments; `None` with
     /// [`InspectOptions::fast`] or when a sidecar could not be read.
@@ -244,8 +244,8 @@ pub struct Inspection {
 /// # Errors
 ///
 /// [`DbError::InvalidRequest`] if `path` holds neither `catalog/` nor
-/// `segments/` and has no pending erase. Everything else — a damaged file, a foreign format
-/// generation — is reported in [`Inspection::problems`].
+/// `segments/` and has no pending erase. Everything else — a damaged file, another format
+/// version — is reported in [`Inspection::problems`].
 pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspection> {
     let dir = path.as_ref();
     let catalog_dir = catalog_dir_of(dir);
@@ -270,7 +270,7 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
         Err(e) => {
             let kind = match e {
                 chronix_engine::index::IndexError::UnsupportedVersion { .. } => {
-                    ProblemKind::ForeignGeneration
+                    ProblemKind::ForeignFormat
                 }
                 chronix_engine::index::IndexError::Io(_) => ProblemKind::Unreadable,
                 _ => ProblemKind::Corrupt,
@@ -343,8 +343,8 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
                     segment_readable = false;
                     let kind = match &e {
                         SegmentError::UnsupportedVersion { version, .. } => {
-                            segment_found = Some(u64::from(*version));
-                            ProblemKind::ForeignGeneration
+                            segment_found = version.map(u64::from);
+                            ProblemKind::ForeignFormat
                         }
                         SegmentError::Io(_) => ProblemKind::Unreadable,
                         _ => ProblemKind::Corrupt,
@@ -386,7 +386,7 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
                             let kind = match e {
                                 chronix_engine::index::IndexError::UnsupportedVersion {
                                     ..
-                                } => ProblemKind::ForeignGeneration,
+                                } => ProblemKind::ForeignFormat,
                                 chronix_engine::index::IndexError::Io(_) => ProblemKind::Unreadable,
                                 _ => ProblemKind::Corrupt,
                             };
@@ -482,20 +482,7 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
             for (_, file) in files {
                 match chronix_engine::wal::scan_headers(&file, wal.floor) {
                     Ok(scan) => {
-                        wal_found = Some(u64::from(scan.version));
-                        if u64::from(scan.version) != wal_supported {
-                            wal_readable = false;
-                            problems.push(Problem {
-                                file: rel(&file),
-                                kind: ProblemKind::ForeignGeneration,
-                                message: chronix_engine::format::version_mismatch(
-                                    "this write-ahead log",
-                                    u64::from(scan.version),
-                                    wal_supported,
-                                ),
-                            });
-                            continue;
-                        }
+                        wal_found = Some(wal_supported);
                         wal.records_above_floor += scan.records_above_floor;
                         wal.bytes_above_floor += scan.bytes_above_floor;
                         if wal.seq_first.is_none() {
@@ -518,7 +505,12 @@ pub fn inspect(path: impl AsRef<Path>, opts: InspectOptions) -> Result<Inspectio
                         wal_readable = false;
                         problems.push(Problem {
                             file: rel(&file),
-                            kind: ProblemKind::Corrupt,
+                            kind: match e {
+                                chronix_core::WalError::UnsupportedVersion { .. } => {
+                                    ProblemKind::ForeignFormat
+                                }
+                                _ => ProblemKind::Corrupt,
+                            },
                             message: e.to_string(),
                         });
                     }
@@ -570,7 +562,7 @@ fn sidecar_version(path: &Path) -> Option<u64> {
     use std::io::Read;
     let mut buf = [0u8; 5];
     std::fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
-    Some(u64::from(buf[4]))
+    (&buf[..4] == series_index::MAGIC).then(|| u64::from(buf[4]))
 }
 
 fn rfc3339(ns: i64) -> String {

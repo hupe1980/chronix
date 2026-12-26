@@ -78,10 +78,7 @@ const SURFACE: &[&str] = &[
 const FEATURE_SURFACE: &[(&str, &[&str])] = &[
     // On by default. `default-features = false` drops the largest sub-crate
     // in the workspace — forecasting, anomaly detection, preprocessing and
-    // the model registry — for a consumer that only stores and queries. The
-    // design partner is exactly that consumer and carried all of it until
-    // somebody asked why the largest sub-crate was the only engine crate a
-    // consumer could not opt out of.
+    // the model registry — for a consumer that only stores and queries.
     (
         "analytics",
         &[
@@ -270,7 +267,6 @@ fn the_prelude_is_the_one_that_was_reviewed() {
         // prevent.
         "Decimal",
         "FieldValue",
-        "FloatEncoding",
         "FsyncPolicy",
         "InsertResult",
         "MeasurementSchema",

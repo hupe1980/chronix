@@ -72,8 +72,13 @@ thiserror.workspace = true
 arrow = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
+
+[[bench]]
+name = "trigger_bench"
+harness = false
 
 [lints]
 workspace = true

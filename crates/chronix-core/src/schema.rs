@@ -596,20 +596,6 @@ impl MeasurementSchema {
     }
 }
 
-/// A schema action that can be applied to the registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SchemaAction {
-    /// Create a new measurement with the given schema.
-    CreateMeasurement(MeasurementSchema),
-    /// Add a column to an existing measurement.
-    AddColumn {
-        /// Measurement name.
-        measurement: String,
-        /// Column definition to add.
-        column: ColumnDef,
-    },
-}
-
 /// Thread-safe, in-memory schema registry.
 ///
 /// Tracks the schema for every measurement. Schemas are created automatically
@@ -661,24 +647,24 @@ impl SchemaRegistry {
     /// Validates the whole batch against the current schemas *and* against
     /// the columns earlier points of the same batch introduce, and only then
     /// applies the additions. A type conflict anywhere in the batch rejects
-    /// it with the registry untouched — which is the property that lets the
-    /// caller persist every returned action unconditionally. Registering
-    /// point by point left the columns of the first points behind when a
-    /// later point was refused, and nothing ever persisted them.
+    /// it with the registry untouched.
     ///
-    /// Returns the actions the batch caused, in application order. Empty
-    /// when the batch fits the existing schemas, which is the common case
-    /// and takes no lock.
+    /// `persist` is given every schema the batch changes, and runs before any
+    /// of them becomes visible. So a column another writer finds here is
+    /// always on disk already, and one that could not be stored was never
+    /// here. A batch that fits the existing schemas, the common case, takes no
+    /// lock and does not call it.
     ///
     /// # Errors
     ///
     /// Returns [`SchemaError::TypeConflict`] if any field's type conflicts
     /// with the schema, or with the type another point of the batch gives
-    /// the same field.
-    pub fn register_batch(
+    /// the same field, and whatever `persist` returns.
+    pub fn register_batch<E: From<SchemaError>>(
         &self,
         points: &[&crate::types::Point],
-    ) -> Result<Vec<SchemaAction>, SchemaError> {
+        persist: impl FnOnce(&[MeasurementSchema]) -> Result<(), E>,
+    ) -> Result<(), E> {
         // Fast path: every point fits an existing schema. Read-only.
         let mut all_known = true;
         for point in points {
@@ -692,7 +678,7 @@ impl SchemaRegistry {
             }
         }
         if all_known {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         // Slow path: build the new schemas on private copies, validating as
@@ -703,8 +689,6 @@ impl SchemaRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut pending: std::collections::BTreeMap<String, MeasurementSchema> =
             std::collections::BTreeMap::new();
-        let mut actions = Vec::new();
-
         // A decimal column's scale is fixed when the column is created, so
         // *which* point of the batch creates it must not decide it. One
         // pre-pass takes the widest scale the batch carries for each new
@@ -719,26 +703,13 @@ impl SchemaRegistry {
                 None => {
                     let fresh = match self.schemas.get(name) {
                         Some(existing) => (**existing).clone(),
-                        None => {
-                            let s = MeasurementSchema::new(name);
-                            actions.push(SchemaAction::CreateMeasurement(s.clone()));
-                            s
-                        }
+                        None => MeasurementSchema::new(name),
                     };
                     pending.entry(name.to_string()).or_insert(fresh)
                 }
             };
             for tag_key in point.series_key().tag_keys() {
-                if schema.add_tag(tag_key) {
-                    actions.push(SchemaAction::AddColumn {
-                        measurement: name.to_string(),
-                        column: ColumnDef {
-                            name: tag_key.to_string(),
-                            column_type: ColumnType::String,
-                            role: ColumnRole::Tag,
-                        },
-                    });
-                }
+                let _ = schema.add_tag(tag_key);
             }
             for (field_name, field_value) in point.fields() {
                 let column_type = match ColumnType::from_field_value(field_value) {
@@ -758,29 +729,33 @@ impl SchemaRegistry {
                                 field_name.as_ref(),
                                 existing.column_type,
                                 field_value,
-                            ));
+                            )
+                            .into());
                         }
                     }
                     None => {
-                        if schema.declare_field(field_name.as_ref(), column_type)? {
-                            actions.push(SchemaAction::AddColumn {
-                                measurement: name.to_string(),
-                                column: ColumnDef {
-                                    name: field_name.to_string(),
-                                    column_type,
-                                    role: ColumnRole::for_field_name(field_name.as_ref()),
-                                },
-                            });
-                        }
+                        schema.declare_field(field_name.as_ref(), column_type)?;
                     }
                 }
             }
         }
 
-        for (name, schema) in pending {
-            self.schemas.insert(name, Arc::new(schema));
+        // Another writer may have registered the same columns while this one
+        // waited for the lock.
+        pending.retain(|name, schema| {
+            self.schemas
+                .get(name)
+                .is_none_or(|current| current.columns().len() != schema.columns().len())
+        });
+        let changed: Vec<MeasurementSchema> = pending.into_values().collect();
+        if !changed.is_empty() {
+            persist(&changed)?;
         }
-        Ok(actions)
+        for schema in changed {
+            self.schemas
+                .insert(schema.measurement().to_string(), Arc::new(schema));
+        }
+        Ok(())
     }
 
     /// The widest decimal scale each `(measurement, field)` in the batch
@@ -882,49 +857,37 @@ impl SchemaRegistry {
     /// coin toss. Declaring `Decimal { scale: 4 }` up front makes it a
     /// decision.
     ///
-    /// Returns the actions to persist — empty when the column already
-    /// existed with exactly this type.
+    /// `persist` is given the changed schema before it becomes visible, as in
+    /// [`register_batch`](Self::register_batch). A column that already exists
+    /// with exactly this type changes nothing.
     ///
     /// # Errors
     ///
     /// [`SchemaError::TypeConflict`] if the column exists with a different
-    /// type, a different decimal scale, or as a tag.
-    pub fn declare_field(
+    /// type, a different decimal scale, or as a tag, and whatever `persist`
+    /// returns.
+    pub fn declare_field<E: From<SchemaError>>(
         &self,
         measurement: &str,
         field: &str,
         column_type: ColumnType,
-    ) -> Result<Vec<SchemaAction>, SchemaError> {
+        persist: impl FnOnce(&[MeasurementSchema]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let _guard = self
             .changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut actions = Vec::new();
         let mut schema = match self.schemas.get(measurement) {
             Some(existing) => (**existing).clone(),
-            None => {
-                let fresh = MeasurementSchema::new(measurement);
-                actions.push(SchemaAction::CreateMeasurement(fresh.clone()));
-                fresh
-            }
+            None => MeasurementSchema::new(measurement),
         };
         if schema.declare_field(field, column_type)? {
-            actions.push(SchemaAction::AddColumn {
-                measurement: measurement.to_string(),
-                column: ColumnDef {
-                    name: field.to_string(),
-                    column_type,
-                    role: ColumnRole::for_field_name(field),
-                },
-            });
-        } else if actions.is_empty() {
-            // Nothing changed and nothing was created: no action to persist.
-            return Ok(Vec::new());
+            persist(std::slice::from_ref(&schema))?;
+            self.schemas
+                .insert(measurement.to_string(), Arc::new(schema));
         }
-        self.schemas
-            .insert(measurement.to_string(), Arc::new(schema));
-        Ok(actions)
+        Ok(())
     }
 
     /// Does `point` fit `schema` without any change? A type conflict is an
@@ -956,20 +919,6 @@ impl SchemaRegistry {
         Ok(true)
     }
 
-    /// Register a single point — [`register_batch`](Self::register_batch)
-    /// for one point.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SchemaError::TypeConflict`] if a field's type doesn't match
-    /// the existing schema.
-    pub fn register_point(
-        &self,
-        point: &crate::types::Point,
-    ) -> Result<Vec<SchemaAction>, SchemaError> {
-        self.register_batch(&[point])
-    }
-
     /// Look up the schema for a measurement.
     ///
     /// Returns `Arc<MeasurementSchema>` for an O(1) clone.
@@ -978,16 +927,7 @@ impl SchemaRegistry {
         self.schemas.get(measurement).map(|r| r.value().clone())
     }
 
-    /// Register a pre-built schema directly (e.g. during catalog replay on
-    /// startup).  If the measurement already has a schema, the existing one
-    /// is kept unchanged.
-    pub fn register_schema(&self, name: &str, schema: MeasurementSchema) {
-        self.schemas
-            .entry(name.to_string())
-            .or_insert(Arc::new(schema));
-    }
-
-    /// Register a measurement from a [`MeasurementSchema`] (WAL replay).
+    /// Take over a stored schema, unless the measurement already has one.
     ///
     /// Idempotent: if the measurement already exists the call is a no-op.
     pub fn register_measurement(&self, ms: MeasurementSchema) {
@@ -1066,6 +1006,47 @@ impl Default for SchemaRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Register `points` and return the schemas handed to `persist`.
+    fn register(
+        registry: &SchemaRegistry,
+        points: &[&crate::types::Point],
+    ) -> Result<Vec<MeasurementSchema>, SchemaError> {
+        let mut stored = Vec::new();
+        registry.register_batch::<SchemaError>(points, |changed| {
+            stored.extend_from_slice(changed);
+            Ok(())
+        })?;
+        Ok(stored)
+    }
+
+    #[test]
+    fn a_schema_that_cannot_be_stored_is_not_registered() {
+        #[derive(Debug)]
+        struct DiskFull;
+        impl From<SchemaError> for DiskFull {
+            fn from(_: SchemaError) -> Self {
+                DiskFull
+            }
+        }
+        let registry = SchemaRegistry::new();
+        let field = ColumnType::F64;
+        assert!(
+            registry
+                .declare_field("m", "v", field, |_| Err(DiskFull))
+                .is_err()
+        );
+        assert!(registry.lookup("m").is_none());
+        // The retry stores it: nothing pretended the first attempt worked.
+        let mut stored = 0;
+        registry
+            .declare_field("m", "v", field, |s| {
+                stored += s.len();
+                Ok::<_, DiskFull>(())
+            })
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
     use crate::types::{FieldValue, Point, SeriesKey};
     use std::collections::BTreeMap;
 
@@ -1133,10 +1114,9 @@ mod tests {
             &[("value", FieldValue::F64(72.5))],
             1_000_000_000,
         );
-        let actions = registry.register_point(&point).unwrap();
-        // Should create measurement + add host tag + add value field
-        assert_eq!(actions.len(), 3);
-        assert!(matches!(&actions[0], SchemaAction::CreateMeasurement(_)));
+        let changed = register(&registry, &[&point]).unwrap();
+        assert_eq!(changed, [(*registry.lookup("cpu").unwrap()).clone()]);
+        assert!(register(&registry, &[&point]).unwrap().is_empty());
 
         let schema = registry.lookup("cpu").unwrap();
         assert_eq!(schema.measurement(), "cpu");
@@ -1155,7 +1135,7 @@ mod tests {
             &[("value", FieldValue::F64(72.5))],
             1,
         );
-        registry.register_point(&p1).unwrap();
+        register(&registry, &[&p1]).unwrap();
 
         // Second write: adds new "cores" field and new "dc" tag
         let p2 = make_point(
@@ -1167,9 +1147,8 @@ mod tests {
             ],
             2,
         );
-        let actions = registry.register_point(&p2).unwrap();
-        // Should only add new tag "dc" and new field "cores" (no create, "host" + "value" already exist)
-        assert_eq!(actions.len(), 2);
+        let changed = register(&registry, &[&p2]).unwrap();
+        assert_eq!(changed.len(), 1);
 
         let schema = registry.lookup("cpu").unwrap();
         assert_eq!(schema.tag_count(), 2);
@@ -1181,10 +1160,10 @@ mod tests {
         let registry = SchemaRegistry::new();
 
         let p1 = make_point("cpu", &[], &[("value", FieldValue::F64(72.5))], 1);
-        registry.register_point(&p1).unwrap();
+        register(&registry, &[&p1]).unwrap();
 
         let p2 = make_point("cpu", &[], &[("value", FieldValue::I64(72))], 2);
-        let err = registry.register_point(&p2).unwrap_err();
+        let err = register(&registry, &[&p2]).unwrap_err();
         assert!(matches!(err, SchemaError::TypeConflict { .. }));
     }
 
@@ -1195,8 +1174,8 @@ mod tests {
         let p1 = make_point("cpu", &[], &[("value", FieldValue::F64(72.5))], 1);
         let p2 = make_point("mem", &[], &[("used", FieldValue::U64(1024))], 1);
 
-        registry.register_point(&p1).unwrap();
-        registry.register_point(&p2).unwrap();
+        register(&registry, &[&p1]).unwrap();
+        register(&registry, &[&p2]).unwrap();
 
         assert_eq!(registry.measurement_count(), 2);
         assert!(registry.lookup("cpu").is_some());
@@ -1208,7 +1187,7 @@ mod tests {
     fn schema_registry_remove() {
         let registry = SchemaRegistry::new();
         let p = make_point("cpu", &[], &[("value", FieldValue::F64(1.0))], 1);
-        registry.register_point(&p).unwrap();
+        register(&registry, &[&p]).unwrap();
         assert!(registry.lookup("cpu").is_some());
 
         let removed = registry.remove("cpu");
@@ -1222,8 +1201,8 @@ mod tests {
         let registry = SchemaRegistry::new();
         let p1 = make_point("cpu", &[], &[("v", FieldValue::F64(1.0))], 1);
         let p2 = make_point("mem", &[], &[("v", FieldValue::U64(1))], 1);
-        registry.register_point(&p1).unwrap();
-        registry.register_point(&p2).unwrap();
+        register(&registry, &[&p1]).unwrap();
+        register(&registry, &[&p2]).unwrap();
 
         let mut names = registry.measurement_names();
         names.sort();
@@ -1326,7 +1305,7 @@ mod tests {
                 })
                 .collect();
             let refs: Vec<&Point> = points.iter().collect();
-            registry.register_batch(&refs).unwrap();
+            register(&registry, &refs).unwrap();
             assert_eq!(
                 registry
                     .lookup("meter")
@@ -1349,7 +1328,7 @@ mod tests {
             &[("v", FieldValue::Decimal("1.5000".parse().unwrap()))],
             1,
         );
-        registry.register_batch(&[&point]).unwrap();
+        register(&registry, &[&point]).unwrap();
 
         // A batch with no decimal fields never allocates.
         let plain = make_point("cpu", &[], &[("v", FieldValue::F64(1.0))], 1);
@@ -1424,26 +1403,6 @@ mod tests {
         let registry = SchemaRegistry::new();
         let removed = registry.remove("nope");
         assert!(removed.is_none());
-    }
-
-    #[test]
-    fn schema_action_serde_roundtrip() {
-        let action = SchemaAction::CreateMeasurement(MeasurementSchema::new("cpu"));
-        let json = serde_json::to_string(&action).unwrap();
-        let back: SchemaAction = serde_json::from_str(&json).unwrap();
-        assert_eq!(action, back);
-
-        let action = SchemaAction::AddColumn {
-            measurement: "cpu".into(),
-            column: ColumnDef {
-                name: "value".into(),
-                column_type: ColumnType::F64,
-                role: ColumnRole::Field,
-            },
-        };
-        let json = serde_json::to_string(&action).unwrap();
-        let back: SchemaAction = serde_json::from_str(&json).unwrap();
-        assert_eq!(action, back);
     }
 
     #[test]

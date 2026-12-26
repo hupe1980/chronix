@@ -2,16 +2,6 @@
 #
 # Everything CI gates on, in one command, cheapest first.
 #
-# This exists because the checks CONTRIBUTING listed were a strict *subset*
-# of the ones CI runs, and four failures in a row landed in the gap: a
-# broken rustdoc link (nothing ran `cargo doc`), an example whose
-# `required-features` had grown (nothing ran the examples), a `#[cfg(test)]`
-# assertion true only with a feature on (nothing ran the default build), and
-# and a guard asserting a dependency count that is not portable.
-#
-# Each of those is "I verified this in the one configuration I was in".
-# The fix is not a guard — it is having one command that covers the matrix.
-#
 # Usage: ./scripts/preflight.sh [--quick]
 #   --quick  skip the examples and the frozen cluster tier (~3 min instead
 #            of ~15); run the full thing before opening a pull request.
@@ -37,23 +27,16 @@ step() {
 step "documentation vs the tree"   ./scripts/check-docs.sh
 step "feature dependencies"        ./scripts/check-features.sh
 step "D/R references"              ./scripts/check-references.sh
-# A release-day check that only runs on release day finds its problem on
-# release day. This one costs a `cargo metadata`.
+# The same order and packaging checks a release makes, without uploading.
 step "publish order"               ./scripts/publish-order.sh --check
-# And that they package. A release once stopped on its first crate; this makes
-# the same checks a publish does, without compiling or uploading.
 step "crates package"              ./scripts/check-package.sh
 step "unused dependencies"         cargo machete
 
 step "formatting"                  cargo fmt --all --check
 step "clippy"                      cargo clippy --all-targets -- -D warnings
 
-# The *other* architecture. `compute/simd.rs` has an AVX2/AVX-512 tier behind
-# `#[cfg(target_arch = "x86_64")]` and a NEON tier behind `aarch64`, so a
-# developer only ever compiles one of them — and 103 edition-2024
-# `unsafe_op_in_unsafe_fn` errors sat in the x86_64 tier, invisible on an
-# aarch64 machine, until CI rejected the push. `clippy` needs no linker for a
-# cross target, so this costs a compile and nothing else.
+# The SIMD tiers are per architecture, so lint the one this machine does not
+# compile. Clippy needs no linker for a cross target.
 step "clippy (other architecture)" bash -c '
     host=$(rustc -vV | sed -n "s/^host: //p")
     case "$host" in
@@ -69,22 +52,12 @@ step "clippy (other architecture)" bash -c '
     fi
     cargo clippy --all-targets --target "$other" -- -D warnings'
 
-# The embedded build, without DataFusion. `sql` is on by default everywhere
-# else, so a `#[cfg(feature = "sql")]` that stops compiling — or a test that
-# reaches `chronix::sql` without declaring `required-features` — is invisible
-# to every step above. That is not hypothetical: it is how
-# `analytics_null_semantics` reached CI, where this is the line that caught
-# it. `--all-targets`, because the test targets are the half that broke.
+# The embedded build has no `sql`, which is on everywhere else.
 step "embedded build (no sql)"     cargo clippy -p chronix --no-default-features \
                                        --all-targets -- -D warnings
 
-# The feature matrix. A `#[cfg(feature = …)]` block is compiled by exactly the
-# configurations that turn it on, so a lint inside one is invisible to every
-# other step here — which is how four `collapsible_if` errors sat in
-# `objstore` and one `needless_borrow` in a `field-encryption` `cfg` arm until
-# CI rejected the push. The list mirrors CI's "Optional features" job, plus
-# the two specs that job runs under `check`/`test` rather than `clippy` and so
-# never lints at all.
+# A lint inside `#[cfg(feature = …)]` is only seen with that feature on.
+# Keep the list in step with CI's "Optional features" job.
 step "feature matrix" bash -c '
     set -uo pipefail
     rc=0
@@ -97,6 +70,7 @@ step "feature matrix" bash -c '
         fi
     done <<SPECS
 -p chronix --no-default-features
+-p chronix --no-default-features --features pipeline
 -p chronix --features streaming
 -p chronix --features security
 -p chronix --features pipeline
@@ -114,19 +88,12 @@ step "feature matrix" bash -c '
 SPECS
     exit $rc'
 
-# `cargo doc` is its own gate: an intra-doc link resolves against the item
-# tree, which neither `check` nor `clippy` walks.
+# Neither `check` nor `clippy` resolves intra-doc links.
 step "rustdoc links"               env RUSTDOCFLAGS="-D warnings" \
                                        cargo doc --no-deps --workspace --all-features
 
-# Both sides of the connector features. A `#[cfg(test)]` assertion can be
-# true in one and false in the other, which is how `connector_lifecycle`
-# passed locally and failed in CI.
+# With and without the connectors: a `#[cfg]` assertion can hold in only one.
 step "tests (default build)"       cargo test
-# **Not `--lib`.** CI runs `cargo test -p chronixd --features kafka`, which
-# builds every target — including `--test suite`, where the races that
-# reached CI three times actually live. Restricting this to the library was
-# a hole in exactly the shape of the failures it was meant to catch.
 step "tests (connector features)"  cargo test -p chronixd --features kafka,mqtt
 
 if [ "$QUICK" -eq 0 ]; then
@@ -140,17 +107,7 @@ if [ "$QUICK" -eq 0 ]; then
             cargo run -q -p chronix --all-features --example "$(basename "$f" .rs)" >/dev/null
         done'
 
-    # `fuzz/` is its own workspace on nightly, so nothing else in this script
-    # or in the pull-request CI ever compiles it — and `fuzz.yml` runs on a
-    # schedule, where a failure blocks no one and is seen by no one. It had
-    # been failing every night before it compiled a line: the package
-    # declared no `[workspace]` and was in neither `members` nor `exclude`,
-    # which cargo refuses outright. Building is enough to catch that class;
-    # actually fuzzing stays on the schedule where it belongs.
-    # Miri is the only step that questions floating point: it perturbs
-    # `powf`/`log2` by a ULP on purpose, because their last bit is
-    # unspecified, and that is how the histogram's bucket bounds were found to
-    # depend on the machine. It is also the only UB check in this script.
+    # Undefined behaviour, and floating point whose last bit is unspecified.
     step "miri (chronix-core)" bash -c '
         if ! rustup toolchain list 2>/dev/null | grep -q nightly; then
             echo "   skipped: no nightly toolchain"; exit 0
@@ -160,6 +117,7 @@ if [ "$QUICK" -eq 0 ]; then
         fi
         cargo +nightly miri test -p chronix-core >/dev/null'
 
+    # `fuzz/` is a separate nightly workspace; this only checks that it builds.
     step "fuzz targets build" bash -c '
         if ! rustup toolchain list 2>/dev/null | grep -q nightly; then
             echo "   skipped: no nightly toolchain"; exit 0

@@ -76,8 +76,9 @@ and give every page a one-sentence `description`. Pages describe current behavio
 | `chronix-meta`, `chronix-cluster`, `chronix-dsim`, `chronixd-cluster` | not published (frozen cluster tier) |
 
 All crates share one version. Before 1.0 a breaking change bumps the minor and a fix the patch.
-The catalog, WAL and segment formats are frozen from 0.8. Document changes to
-public or persisted measurement schemas in the changelog.
+Before 1.0 the catalog, WAL and segment formats change in place at version 1, and the changelog
+leads with it; from 1.0 they are frozen. Also document changes to public or
+persisted measurement schemas.
 
 ```bash
 # [workspace.package] version, and the version of every chronix* entry in

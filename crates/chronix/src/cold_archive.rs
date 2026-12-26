@@ -212,7 +212,7 @@ impl Chronix {
         // See `db::leases`.
         let (groups, read_lease) = {
             let _active = self.write_operation("archiving cold segments")?;
-            self.cold_groups(cutoff, config.max_objects_per_run)
+            self.cold_groups(cutoff, config.max_objects_per_run)?
         };
         let more_pending = groups.len() >= config.max_objects_per_run;
         if groups.is_empty() {
@@ -347,7 +347,7 @@ impl Chronix {
         &self,
         cutoff: i64,
         max_groups: usize,
-    ) -> (Vec<Group>, crate::db::leases::SegmentLease<'_>) {
+    ) -> Result<(Vec<Group>, crate::db::leases::SegmentLease<'_>)> {
         let (all, lease) = {
             let catalog = self.catalog.read();
             let all: Vec<SegmentCatalogEntry> = catalog
@@ -413,7 +413,7 @@ impl Chronix {
             // which is the duplication this redesign exists to remove.
             if !self
                 .shards
-                .scan_measurement(&measurement, min_timestamp, max_timestamp)
+                .scan_measurement(&measurement, &|_| true, min_timestamp, max_timestamp)?
                 .is_empty()
             {
                 warn!(
@@ -451,7 +451,7 @@ impl Chronix {
             });
         }
 
-        (groups, lease)
+        Ok((groups, lease))
     }
 
     /// Read one group through the read path and encode it as a Parquet object.
@@ -514,7 +514,7 @@ impl Chronix {
 
     /// Drop every archived group's segments from the hot database.
     ///
-    /// Through `retire_segments`, the one path every pass that removes a
+    /// Through `expire_segments`, the one path every pass that removes a
     /// segment takes. Doing it per group inside the upload loop would
     /// interleave lock acquisition with network I/O for no benefit.
     fn drop_archived(&self, archived: &[Group], outcome: &mut ArchiveOutcome) {
@@ -522,7 +522,7 @@ impl Chronix {
         // and compaction take: the rows leave the local database now, the
         // bytes leave once no running scan still holds them.
         for group in archived {
-            let retired = self.retire_segments(&group.segments);
+            let retired = self.expire_segments(&group.segments);
             outcome.failed += group.segments.len() - retired.total();
             outcome.segments += retired.total();
             outcome.bytes += retired.bytes_freed;

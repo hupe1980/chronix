@@ -12,7 +12,6 @@ use chronix::prelude::*;
 
 use crate::error::ServerError;
 use crate::influx;
-use crate::namespace::NamespaceContext;
 
 use super::types::AppState;
 
@@ -86,32 +85,17 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for WriteBody {
 pub async fn write_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    ns_ctx: Option<axum::extract::Extension<NamespaceContext>>,
+    caller: crate::namespace::Caller,
     axum::extract::Query(backfill): axum::extract::Query<crate::util::BackfillParam>,
     body: WriteBody,
 ) -> Result<impl IntoResponse, ServerError> {
-    // Idempotency-Key deduplication. The claim is released automatically
-    // unless the write succeeds, so a failed write does not turn the
-    // client's retry into a 409.
-    let claim = match (&state.write_dedup_cache, headers.get("idempotency-key")) {
-        (Some(dedup), Some(key)) => {
-            let key = key.to_str().map_err(|_| {
-                ServerError::BadRequest("Idempotency-Key is not valid UTF-8".into())
-            })?;
-            match dedup.claim(key) {
-                Some(c) => Some(c),
-                None => {
-                    metrics::counter!("chronix_write_dedup_rejected_total").increment(1);
-                    return Err(ServerError::Conflict(
-                        "duplicate write: Idempotency-Key already seen".into(),
-                    ));
-                }
-            }
-        }
-        _ => None,
-    };
-
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
+    // Released unless the write succeeds, so that a failed one can be retried.
+    let claim = crate::http::WriteDedupCache::claim_header(
+        state.write_dedup_cache.as_ref(),
+        scope.as_deref(),
+        &headers,
+    )?;
     let points_raw = match body {
         WriteBody::Single(p) => vec![p],
         WriteBody::Batch(ps) => ps,
@@ -162,7 +146,7 @@ pub async fn write_handler(
 pub async fn write_influx_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    ns_ctx: Option<axum::extract::Extension<NamespaceContext>>,
+    caller: crate::namespace::Caller,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     body: String,
 ) -> Result<axum::response::Response, ServerError> {
@@ -179,34 +163,29 @@ pub async fn write_influx_handler(
         for (k, v) in form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
             match k.as_ref() {
                 "precision" => p = influx::Precision::parse(&v)?,
-                "backfill" => backfill = v == "true" || v == "1",
+                "backfill" => {
+                    backfill = match v.as_ref() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        other => {
+                            return Err(ServerError::BadRequest(format!(
+                                "backfill is true or false, not {other:?}"
+                            )));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         (p, crate::util::WriteMode::from_flag(backfill))
     };
-    // Idempotency-Key deduplication. The claim is released automatically
-    // unless the write succeeds, so a failed write does not turn the
-    // client's retry into a 409.
-    let claim = match (&state.write_dedup_cache, headers.get("idempotency-key")) {
-        (Some(dedup), Some(key)) => {
-            let key = key.to_str().map_err(|_| {
-                ServerError::BadRequest("Idempotency-Key is not valid UTF-8".into())
-            })?;
-            match dedup.claim(key) {
-                Some(c) => Some(c),
-                None => {
-                    metrics::counter!("chronix_write_dedup_rejected_total").increment(1);
-                    return Err(ServerError::Conflict(
-                        "duplicate write: Idempotency-Key already seen".into(),
-                    ));
-                }
-            }
-        }
-        _ => None,
-    };
-
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
+    // Released unless the write succeeds, so that a failed one can be retried.
+    let claim = crate::http::WriteDedupCache::claim_header(
+        state.write_dedup_cache.as_ref(),
+        scope.as_deref(),
+        &headers,
+    )?;
     let parsed = influx::parse_line_protocol_partial(&body, precision);
 
     if parsed.points.is_empty() {

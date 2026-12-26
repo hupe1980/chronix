@@ -5,24 +5,18 @@ weight = 50
 aliases = ["/docs/analytics/"]
 +++
 
-Chronix provides built-in time-series analytics: forecasting (6 models),
-anomaly detection (6 detectors), and multivariate analysis — all accelerated
-on a SIMD/rayon CPU compute engine.
-
-To register your own model, select it explicitly and compare it with SES on the same held-out readings. [Compare a forecast provider](@/guides/forecast-provider.md).
+Forecast a series, find its anomalies and compare several series where the data is: in SQL, from Rust, or with a [detector the database keeps](@/learn/gateway.md). If you do not know which model you need, start with [`auto_forecast`](#automatic-model-selection). To use a model of your own, [register a forecast provider](@/guides/forecast-provider.md).
 
 ## Forecast Models
 
-### Available Models
-
-| Model | Crate | Complexity | Best For |
-|-------|-------|------------|----------|
-| **SES** (Simple Exponential Smoothing) | `chronix-analytics::forecast` | Low | Stationary series, no trend |
-| **Holt** (Double Exponential) | `chronix-analytics::forecast` | Low | Linear trend, no seasonality |
-| **Holt-Winters** (Triple Exponential) | `chronix-analytics::forecast` | Medium | Trend + seasonality |
-| **ARIMA** | `chronix-analytics::forecast` | High | Complex dependencies, differencing |
-| **SARIMA** | `chronix-analytics::forecast` | High | Seasonal ARIMA with periodic patterns |
-| **Linear Regression** | `chronix-analytics::forecast` | Low | Simple trend estimation |
+| Model | Best for |
+|-------|----------|
+| **SES**, simple exponential smoothing | No trend, no season |
+| **Holt** | A linear trend |
+| **Holt-Winters** | Trend and season |
+| **ARIMA** | Dependence on recent values |
+| **SARIMA** | ARIMA with a season |
+| **Linear regression** | A plain trend line |
 
 ### SQL Interface
 
@@ -46,8 +40,7 @@ series.
 
 The SQL model is simple exponential smoothing — the right default for a metric
 with no declared seasonality. Choosing a model needs orders, a period and a
-seasonal flag, which belong in typed arguments rather than a JSON string, so it
-is a Rust-API job (below).
+seasonal flag, so it is done from Rust.
 
 `multivariate_forecast(target, predictor, _time, horizon)` has the same shape
 and returns a regression forecast of `target`.
@@ -62,7 +55,7 @@ model.fit(&timestamps, &values)?;
 let forecast = model.predict(24)?;
 ```
 
-#### Letting Chronix choose the model
+#### Automatic model selection
 
 `auto_forecast` detects the seasonal period, picks a differencing order with a
 KPSS unit-root test and a *seasonal* differencing order from STL seasonal
@@ -212,59 +205,64 @@ are Rust-API types, because each carries its own configuration.
 
 ## Multivariate Analysis
 
-### Correlation
+`MultiSeriesContext` puts several series on one time grid: the finest interval
+among them, over the time they all cover.
 
 ```rust
-use chronix_analytics::multivariate::MultivariateAnalyzer;
+use chronix_analytics::multivariate::{
+    MultiSeriesContext, MultivariateForecastModel, PearsonCorrelation, VarModel,
+};
 
-let mut analyzer = MultivariateAnalyzer::new();
-analyzer.add_series("cpu", &cpu_values);
-analyzer.add_series("memory", &mem_values);
+let r = PearsonCorrelation::compute(&cpu, &memory)?; // −1 to 1
 
-let matrix = analyzer.correlation_matrix()?;
-let granger = analyzer.granger_causality("cpu", "memory", 5)?;
+let ctx = MultiSeriesContext::build(
+    vec![("cpu".into(), t.clone(), cpu), ("memory".into(), t, memory)],
+    None,
+)?;
 ```
 
-### VAR (Vector Autoregression)
+Spearman, Kendall, rolling and lagged correlation work the same way. To find
+moments where the combination is unusual although each value alone is not, use
+`MahalanobisDetector`, `IsolationForestDetector` or `PcaAnomalyDetector`.
+
+### Forecast several series together
+
+A vector autoregression (VAR) predicts each series from the recent values of
+all of them:
 
 ```rust
-let var_model = analyzer.fit_var(lag_order)?;
-let forecast = var_model.predict(horizon)?;
+let mut var = VarModel::new(Some(2)); // two lags
+var.fit(&ctx, 0)?;                    // series 0 is the target
+let forecast = var.predict(24)?;
+let cpu_next = forecast.target_forecast();
+
+// Which series help to predict which?
+let causes = var.granger_causality(&ctx)?;
 ```
 
-## Drift Detection & Statistical Testing
+[Multivariate analysis](@/explanation/multivariate.md) explains the methods, and
+[`multivariate_analysis.rs`](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/multivariate_analysis.rs)
+runs them all.
 
-### PSI Quantile-Based Drift Detection
+## Drift: when to refit a model
 
-Population Stability Index (PSI) drift detection uses **quantile-based bins**
-rather than fixed-width bins, providing more robust detection across
-non-uniform distributions:
+A model is as good as the data it was fitted on. Compare that data with recent
+data:
 
 ```rust
-use chronix_analytics::drift::PsiDetector;
+use chronix_analytics::lifecycle::{DriftAction, DriftDetector};
 
-let detector = PsiDetector::new(10); // 10 quantile bins
-let psi = detector.compute(&baseline_values, &current_values)?;
-// PSI < 0.1: no drift, 0.1–0.25: moderate, > 0.25: significant
+let report = DriftDetector::Psi { threshold: 0.25 }.detect(&training, &recent);
+if report.action == DriftAction::RetriggerFit {
+    // fit again
+}
 ```
 
-Quantile bins ensure each bin receives approximately equal representation
-from the baseline distribution, preventing empty or dominant bins from
-skewing the PSI score.
+| Detector | Compares |
+|---|---|
+| `Psi { threshold }` | The two distributions, in ten bins of equal share. 0.25 is the customary limit; a difference that small samples explain is not drift |
+| `KolmogorovSmirnov { p_value }` | The largest gap between the two distributions |
+| `Adwin { delta }` | The means, over a window that adapts |
 
-### AB Test Tie Handling
-
-The AB test comparator handles ties (equal metric values) by preserving the
-current winning streak rather than resetting it. This prevents spurious
-streak breaks when metric values are identical between variants:
-
-```rust
-use chronix_analytics::ab_test::AbTestComparator;
-
-let mut comparator = AbTestComparator::new();
-comparator.record("A", 0.85);
-comparator.record("B", 0.85); // Tie — streak preserved
-comparator.record("A", 0.90); // Streak continues
-```
-
----
+`AccuracyTracker` watches the forecast error instead, which answers the question
+directly once the actual values are known.

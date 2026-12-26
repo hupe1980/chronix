@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // examples favour brevity
 //! # A year unattended
 //!
-//! Runs the design partner's deployment shape — raw data on a short
+//! Runs the shape of a gateway deployment — raw data on a short
 //! retention, a rollup tier kept for years, maintenance on every pass — through
 //! **400 simulated days** and prints what the database looks like as it goes.
 //!
@@ -17,13 +17,10 @@
 //!   every series ever written — it is the cardinality budget, and a budget
 //!   that only grows eventually refuses writes. `raw` must plateau at the
 //!   retention window; `rollup` is *expected* to grow, because that tier is
-//!   kept for years, and mistaking the second for the first is how the first
-//!   reading of this table went wrong.
+//!   kept for years.
 //! - **A number that never changes.** `deleted` and `kept` are what retention
 //!   did and what it held back. A retention figure that repeats on every pass
-//!   while the disk climbs is a pass reporting inspection as work — which is
-//!   what `shards_dropped` used to do, counting expired shards rather than
-//!   removed ones.
+//!   while the disk climbs counts expired shards rather than removed ones.
 //!
 //! ```sh
 //! cargo run -p chronix --example unattended_year

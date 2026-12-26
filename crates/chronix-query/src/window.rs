@@ -304,7 +304,7 @@ fn build_partitions(batch: &RecordBatch, partition_by: &[String]) -> Result<Vec<
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // Group rows by partition key (uses hashing like aggregate_grouped)
+    // Group rows by partition key
     let mut groups: Vec<(Vec<Option<&str>>, Vec<usize>)> = Vec::new();
     let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
 

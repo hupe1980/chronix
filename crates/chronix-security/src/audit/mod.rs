@@ -11,31 +11,18 @@
 //! Admin Operation         ──┤──→ AuditLogger ──→ AuditSink(s)
 //! Signal / Trigger Event  ──┘       │               ├── MemorySink (queryable)
 //!                                   │               ├── WriterSink (JSON lines)
-//!                                   │               ├── TracingSink (structured logs)
-//!                                   │               └── WebhookSink (HTTP POST, JSON/CEF)
+//!                                   │               └── TracingSink (structured logs)
 //!                                   │
 //!                                   └── Sequence numbers + metrics
 //! ```
 //!
 //! ## SIEM Integration
 //!
-//! Built-in [`WebhookSink`] forwards events via HTTP POST (JSON or CEF
-//! format) with configurable auth, retries, and backpressure. Additional
-//! integration options:
-//!
-//! 1. **Webhook**: use [`WebhookSink`] (feature `webhook`) to POST
-//!    events directly to Splunk HEC, Elastic, Sentinel, or any HTTP
-//!    endpoint. Supports JSON and CEF formats.
-//! 2. **File → agent**: use [`WriterSink`] with JSON-lines output and
-//!    configure a log shipper (Filebeat, Fluentd, Vector) to ingest
-//!    the file into your SIEM pipeline.
-//! 3. **Custom sink**: implement [`AuditSink`] and push events
-//!    directly via the SIEM's HTTP/gRPC ingest API.
-//! 4. **Tracing → OTLP**: use [`TracingSink`] combined with the
-//!    `chronixd`'s OTLP exporter; many SIEMs accept OTLP.
-//!
-//! Option 1 is recommended for most deployments. Option 2 is preferred
-//! when you need to decouple audit durability from network availability.
+//! - **File and agent**: a [`FileSink`] writes JSON lines that a log shipper
+//!   (Vector, Fluent Bit, Filebeat) forwards. The trail is durable whether or
+//!   not the network is up.
+//! - **Tracing**: a [`TracingSink`] puts events in the structured log.
+//! - **Your own**: implement [`AuditSink`].
 //!
 //! ## Example
 //!
@@ -60,10 +47,6 @@
 pub mod error;
 mod logger;
 mod model;
-#[cfg(test)]
-mod perf;
-#[cfg(feature = "webhook")]
-mod webhook;
 
 pub use error::AuditError;
 pub use logger::{
@@ -73,5 +56,3 @@ pub use model::{
     AuditAction, AuditDecision, AuditEvent, verify_chain_from, verify_hash_chain,
     verify_hash_chain_with_key,
 };
-#[cfg(feature = "webhook")]
-pub use webhook::{WebhookConfig, WebhookFormat, WebhookSink};

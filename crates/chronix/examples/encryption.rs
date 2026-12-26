@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let payloads: Vec<&[u8]> = vec![
         b"segment_header_v2",
         b"wal_entry_000001",
-        b"bloom_filter_data_block",
+        b"another_block_of_data",
     ];
 
     for (i, payload) in payloads.iter().enumerate() {

@@ -117,6 +117,7 @@ message NumberDataPoint {
     double as_double = 4;
     sfixed64 as_int = 6;
   }
+  uint32 flags = 8;
 }
 
 message HistogramDataPoint {
@@ -127,6 +128,7 @@ message HistogramDataPoint {
   optional double sum = 5;
   repeated fixed64 bucket_counts    = 6;
   repeated double  explicit_bounds  = 7;
+  uint32 flags = 10;
 }
 
 message ExponentialHistogramDataPoint {
@@ -169,6 +171,7 @@ message SummaryDataPoint {
   fixed64 count = 4;
   optional double sum = 5;
   repeated ValueAtQuantile quantile_values = 6;
+  uint32 flags = 8;
 
   message ValueAtQuantile {
     double quantile = 1;
@@ -183,5 +186,10 @@ message ExportMetricsServiceRequest {
 }
 
 message ExportMetricsServiceResponse {
-  // Deliberately empty.
+  ExportMetricsPartialSuccess partial_success = 1;
+}
+
+message ExportMetricsPartialSuccess {
+  int64  rejected_data_points = 1;
+  string error_message = 2;
 }

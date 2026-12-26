@@ -384,14 +384,15 @@ pub fn detect_period_with_threshold(
     }
 
     let max_lag = max_period.min(n / 2);
-    if max_lag < 3 {
+    if max_lag < 2 {
         return None;
     }
 
     // Biased ACF estimator (divide by the total variance rather than by
     // `n - lag`): it tapers naturally at long lags, which is what stops a
     // harmonic multiple 2P from outscoring the fundamental P.
-    let acf: Vec<f64> = (0..=max_lag)
+    // One lag past the longest candidate, which needs both its neighbours.
+    let acf: Vec<f64> = (0..=max_lag + 1)
         .map(|lag| {
             let s: f64 = (0..(n - lag))
                 .map(|i| (residual[i] - mean) * (residual[i + lag] - mean))
@@ -402,9 +403,12 @@ pub fn detect_period_with_threshold(
 
     // A period is a **local maximum** of the autocorrelation, not its largest
     // value: a smooth series is most correlated with its immediate neighbour,
-    // which is a statement about smoothness rather than seasonality.
+    // which is a statement about smoothness rather than seasonality. Maxima
+    // before the autocorrelation first turns negative are ripples on that
+    // first flank: a cycle has to swing to the other side and back.
+    let first_swing = acf.iter().position(|&r| r < 0.0)?;
     let mut best: Option<(usize, f64)> = None;
-    for lag in 2..max_lag {
+    for lag in first_swing.max(2)..=max_lag {
         let (prev, here, next) = (acf[lag - 1], acf[lag], acf[lag + 1]);
         if here > prev && here >= next && here > min_acf_threshold {
             // Ties go to the shorter lag: the fundamental, not its harmonic.
@@ -1079,6 +1083,37 @@ mod tests {
             })
             .collect();
         assert_eq!(detect_period(&values, 60), Some(12));
+    }
+
+    /// The longest period asked for is one of the candidates, and two full
+    /// cycles are enough to see it.
+    #[test]
+    fn detect_period_includes_the_longest_lag() {
+        let wave = |n: usize| -> Vec<f64> {
+            (0..n)
+                .map(|i| (2.0 * std::f64::consts::PI * i as f64 / 24.0).sin())
+                .collect()
+        };
+        assert_eq!(detect_period(&wave(240), 24), Some(24));
+        assert_eq!(detect_period(&wave(240), 23), None);
+    }
+
+    /// A ripple on the flank of a slow wave is a local maximum too, but the
+    /// series has not completed a swing until its autocorrelation has been
+    /// negative.
+    #[test]
+    fn detect_period_ignores_ripple_on_the_first_flank() {
+        let values: Vec<f64> = (0..150)
+            .map(|i| {
+                let t = i as f64 * 2.0 * std::f64::consts::PI;
+                (t / 48.0).sin() + 0.5 * (t / 5.0).sin()
+            })
+            .collect();
+        let detected = detect_period(&values, 75);
+        assert!(
+            detected.is_some_and(|p| (45..=51).contains(&p)),
+            "{detected:?}"
+        );
     }
 
     #[test]

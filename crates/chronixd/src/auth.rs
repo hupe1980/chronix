@@ -1,532 +1,425 @@
-//! Authentication middleware for HTTP, gRPC, and Flight SQL.
+//! Authentication for HTTP, gRPC and Flight SQL.
 //!
-//! Integrates [`chronix_security::auth`] into the chronixd server as middleware
-//! layers that validate Bearer tokens (JWT or API key) on every
-//! request, skipping exempt paths like `/health`.
+//! One [`AuthState`] serves all three: [`auth_layer`] puts it in front of the
+//! HTTP routes and [`GrpcAuth`] in front of a gRPC service, and a key minted
+//! or revoked at run time is minted or revoked on every protocol at once.
 //!
-//! ## Protocol parity
-//!
-//! The same [`AuthState`] is shared across HTTP (axum), gRPC (tonic),
-//! and Flight SQL (tonic) so that all three surfaces enforce identical
-//! authentication rules. gRPC/Flight use a tonic `Interceptor`
-//! (`grpc_auth_interceptor`) while HTTP uses an axum middleware
-//! ([`auth_layer`]).
-//!
-//! Also provides API key management endpoints for creating and revoking
-//! keys at runtime via `POST /api/v1/auth/keys` and
-//! `DELETE /api/v1/auth/keys/{name}`.
+//! Keys are managed through `/api/v1/admin/auth/keys`.
 
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::{Json, Path, State};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use parking_lot::RwLock;
+use chronix_security::audit::{AuditAction, AuditDecision, AuditEvent, AuditLogger};
+use chronix_security::auth::api_key::ApiKeyEntry;
+use chronix_security::auth::{
+    ApiKeyStore, AuthContext, AuthError, Authenticator, JwtConfig, JwtValidator, KeyGrant, KeyHash,
+    bearer_token,
+};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tonic::service::Interceptor;
 use tracing::{debug, info, warn};
-
-use chronix_security::auth::ApiKeyStore;
-use chronix_security::auth::middleware::{AuthConfig as MiddlewareAuthConfig, AuthMiddleware};
 
 use crate::config::AuthConfig;
 use crate::http::AppState;
 
 /// Shared authentication state.
-///
-/// Wraps both the [`AuthMiddleware`] for request validation and a mutable
-/// [`ApiKeyStore`] behind an `Arc<RwLock>` so keys can be created or
-/// revoked at runtime.
 #[derive(Debug, Clone)]
 pub struct AuthState {
-    middleware: Arc<AuthMiddleware>,
-    /// Mutable key store for runtime key management.
-    key_store: Arc<RwLock<ApiKeyStore>>,
-    /// Where the durable overlay lives, when the server has a data
-    /// directory. `None` in tests that do not care.
-    overlay_path: Option<std::path::PathBuf>,
+    authenticator: Arc<Authenticator>,
+    /// The directory of the durable record of key changes, locked for the
+    /// length of a change. `None` keeps changes in memory.
+    record: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// The key changes that outlive the process, beside the configured ones.
 ///
-/// `[[auth.api_keys]]` is a declaration, re-read on every start; this is the
-/// record of runtime changes, so a key minted through the admin API keeps
-/// working and a revoked key stays revoked across restarts. Revocations are
-/// names, so a configured key can be revoked without editing the config;
-/// creations carry the Argon2 PHC hash, the same form `[[auth.api_keys]]`
-/// accepts. The raw key is never stored.
+/// `[[auth.api_keys]]` is a declaration, re-read on every start; this is what
+/// happened since. A revocation names the secret as well as the key, so that
+/// giving the key a new secret in the configuration brings it back and
+/// restarting with the leaked one does not. Raw keys are never stored.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct KeyOverlay {
+#[serde(deny_unknown_fields)]
+struct KeyRecord {
     /// Keys minted through the admin API.
-    #[serde(default)]
-    created: Vec<chronix_security::auth::api_key::ApiKeyEntry>,
-    /// Names revoked through the admin API, configured or minted.
-    #[serde(default)]
-    revoked: Vec<String>,
+    created: Vec<ApiKeyEntry>,
+    /// Configured keys revoked through it.
+    revoked: Vec<RevokedKey>,
 }
 
-impl KeyOverlay {
-    /// The overlay file inside `dir`.
-    fn path(dir: &std::path::Path) -> std::path::PathBuf {
+#[derive(Debug, Serialize, Deserialize)]
+struct RevokedKey {
+    name: String,
+    hash: KeyHash,
+}
+
+impl KeyRecord {
+    fn path(dir: &FsPath) -> PathBuf {
         dir.join("api_keys.json")
     }
 
-    /// Read the overlay, or an empty one when there is none.
-    fn load(dir: &std::path::Path) -> Result<Self, chronix_security::auth::error::AuthError> {
+    /// Read the record, or an empty one when there is none.
+    fn load(dir: &FsPath) -> Result<Self, AuthError> {
         let path = Self::path(dir);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Ok(Self::default());
-        };
-        serde_json::from_slice(&bytes).map_err(|e| {
-            chronix_security::auth::error::AuthError::Config(format!(
-                "cannot read the API key overlay at {}: {e}",
+        // Only a missing file means "no changes". Reading any other failure
+        // that way would bring every revoked key back.
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+        .map_err(|e| {
+            AuthError::Config(format!(
+                "cannot read the API key record at {}: {e}",
                 path.display()
             ))
         })
     }
 
-    /// Write the overlay durably: temp file, fsync, rename.
-    ///
-    /// Synchronous and fallible on purpose. A revocation the caller is told
-    /// succeeded and the disk did not take is the failure this whole file
-    /// exists to remove.
-    fn store(&self, dir: &std::path::Path) -> Result<(), chronix_security::auth::error::AuthError> {
-        let fail = |e: String| chronix_security::auth::error::AuthError::Config(e);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| fail(format!("cannot create the auth directory: {e}")))?;
-        let json = serde_json::to_vec_pretty(self)
-            .map_err(|e| fail(format!("cannot serialise the API key overlay: {e}")))?;
-        let tmp = dir.join("api_keys.json.tmp");
-        let written = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            std::io::Write::write_all(&mut f, &json)?;
-            f.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(fail(format!("cannot write the API key overlay: {e}")));
+    /// Write the record durably, readable by its owner only.
+    fn store(&self, dir: &FsPath) -> Result<(), AuthError> {
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(dir)?;
+            let tmp = dir.join("api_keys.json.tmp");
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&tmp)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(self)?)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, Self::path(dir))?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        };
+        write().map_err(|e| {
+            AuthError::Config(format!(
+                "cannot write the API key record in {}: {e}",
+                dir.display()
+            ))
+        })
+    }
+
+    /// Apply the changes to the configured keys.
+    fn apply(self, keys: &mut ApiKeyStore) -> Result<(), AuthError> {
+        for RevokedKey { name, hash } in self.revoked {
+            if keys.get(&name).is_some_and(|key| key.hash == hash) {
+                keys.remove(&name);
+                info!(
+                    name,
+                    "configured API key stays revoked; remove it from the configuration"
+                );
+            }
         }
-        if let Err(e) = std::fs::rename(&tmp, Self::path(dir)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(fail(format!("cannot rename the API key overlay: {e}")));
+        for entry in self.created {
+            keys.insert(entry)?;
         }
         Ok(())
     }
 }
 
+/// The configured keys.
+fn configured_keys(config: &AuthConfig) -> Result<ApiKeyStore, AuthError> {
+    let mut keys = ApiKeyStore::new();
+    for entry in &config.api_keys {
+        let name = &entry.name;
+        let grant = KeyGrant {
+            namespaces: entry.namespaces.clone(),
+            admin: entry.admin,
+            roles: entry.roles.clone(),
+        };
+        let key = crate::config::resolve_env_reference(&entry.key).map_err(|var| {
+            AuthError::Config(format!(
+                "API key {name:?} is ${var}, which is not set in the environment"
+            ))
+        })?;
+        if keys.get(name).is_some() {
+            return Err(AuthError::KeyExists(name.clone()));
+        }
+        keys.insert(if KeyHash::is_hash(&key) {
+            ApiKeyEntry::from_hash(name, KeyHash::try_from(key)?, grant)
+        } else {
+            ApiKeyEntry::from_raw(name, &key, grant)?
+        })?;
+    }
+    Ok(keys)
+}
+
 impl AuthState {
-    /// Attach the issuer's published keys, when a JWKS URL is configured.
-    /// Fetching once at startup turns an unreachable issuer into a startup
-    /// failure instead of a wall of 401s.
+    /// Build the state from configuration, with key changes kept in memory.
     ///
     /// # Errors
     ///
-    /// Returns an error if the endpoint cannot be fetched or holds no keys.
-    pub async fn attach_jwks(
-        &mut self,
-        jwks_url: &str,
-        ttl: std::time::Duration,
-    ) -> Result<(), chronix_security::auth::error::AuthError> {
-        let cache = std::sync::Arc::new(chronix_security::auth::oidc::JwksCache::new(
-            jwks_url.to_string(),
-            ttl,
-        ));
-        cache.refresh().await?;
-        if cache.is_empty() {
-            return Err(chronix_security::auth::error::AuthError::Config(format!(
-                "the JWKS endpoint {jwks_url} published no keys"
-            )));
-        }
-        info!(jwks_url, keys = cache.len(), "JWKS keys loaded");
-        match std::sync::Arc::get_mut(&mut self.middleware) {
-            Some(mw) => mw.set_jwks_cache(cache),
-            None => {
-                return Err(chronix_security::auth::error::AuthError::Config(
-                    "JWKS must be attached before the auth state is shared".into(),
-                ));
-            }
-        }
-        Ok(())
+    /// Returns an error for a configuration that could not authenticate what
+    /// it says it does.
+    pub fn from_config(config: &AuthConfig) -> Result<Self, AuthError> {
+        Self::open(config, false, None)
     }
 
-    /// Build an [`AuthState`] from server auth configuration.
+    /// Build the state from configuration and the durable record in `dir`.
     ///
-    /// This pre-configures the API key store and JWT validator so that
-    /// every request check is a fast hash comparison / signature verify.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the JWT configuration contains an
-    /// unrecognized algorithm string.
-    pub fn from_config(
-        config: &AuthConfig,
-    ) -> Result<Self, chronix_security::auth::error::AuthError> {
-        Self::from_config_at(config, None)
-    }
-
-    /// [`from_config`](Self::from_config), with the directory that holds the
-    /// durable record of runtime key changes. `None` means configured keys only,
-    /// nothing persisted.
+    /// `multi_tenant` refuses credentials that name no namespaces.
     ///
     /// # Errors
     ///
-    /// As [`from_config`](Self::from_config), plus an unreadable overlay.
-    pub fn from_config_at(
+    /// As [`from_config`](Self::from_config), or if the record is unreadable.
+    pub fn open(
         config: &AuthConfig,
-        dir: Option<&std::path::Path>,
-    ) -> Result<Self, chronix_security::auth::error::AuthError> {
-        let mut api_key_store = ApiKeyStore::new();
-
-        // Pre-register API keys.
-        // Supports three formats:
-        //   1. Env-var reference: key = "$API_KEY" or key = "${API_KEY}"
-        //      → resolves the environment variable at startup.
-        //   2. Pre-hashed Argon2 PHC string: key = "$argon2id$v=19$..."
-        //      → loaded directly, no re-hashing.
-        //   3. Plain text (default): key = "my-secret"
-        //      → hashed with Argon2 on load (backward compatible).
-        for entry in &config.api_keys {
-            let resolved_key = match crate::config::resolve_env_reference(&entry.key) {
-                Ok(val) => val,
-                Err(var_name) => {
-                    warn!(name = %entry.name, var = %var_name,
-                          "env var not set for API key — skipping");
-                    continue;
-                }
-            };
-
-            if resolved_key.starts_with("$argon2") {
-                // Pre-hashed key — load directly without re-hashing.
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                api_key_store.add_entry(chronix_security::auth::api_key::ApiKeyEntry {
-                    name: entry.name.clone(),
-                    hash: resolved_key,
-                    expires_at: None,
-                    created_at: now,
-                    namespaces: entry.namespaces.clone(),
-                    admin: entry.admin,
-                    roles: entry.roles.clone(),
-                });
-            } else if let Err(e) =
-                api_key_store.register_plaintext(&entry.name, &resolved_key, None)
-            {
-                warn!(name = %entry.name, %e, "failed to register API key");
-            } else {
-                api_key_store.bind_namespaces(&entry.name, entry.namespaces.clone());
-                api_key_store.set_admin(&entry.name, entry.admin);
-                api_key_store.set_roles(&entry.name, entry.roles.clone());
-            }
-        }
-
-        // Configure JWT. The key material follows the algorithm family: a public
-        // key for RS*/PS*/ES*, the secret for HS*.
-        let jwt_config = match config.jwt.as_ref() {
-            None => None,
-            Some(jwt_cfg) => {
-                let public_key_pem = match jwt_cfg.public_key_pem_file.as_ref() {
-                    None => None,
-                    Some(path) => {
-                        let pem = std::fs::read_to_string(path).map_err(|e| {
-                            chronix_security::auth::error::AuthError::Config(format!(
-                                "cannot read the JWT public key at {}: {e}",
-                                path.display()
-                            ))
-                        })?;
-                        Some(zeroize::Zeroizing::new(pem))
-                    }
-                };
-                let secret = if jwt_cfg.secret.is_empty() {
-                    None
-                } else {
-                    Some(zeroize::Zeroizing::new(jwt_cfg.secret.clone()))
-                };
-                Some(chronix_security::auth::jwt::JwtConfig {
-                    secret,
-                    algorithm: Some(jwt_cfg.algorithm.clone()),
-                    issuer: jwt_cfg.issuer.clone(),
-                    audience: jwt_cfg.audience.clone(),
-                    require_audience: jwt_cfg.audience.is_some(),
-                    public_key_pem,
-                    jwks_url: jwt_cfg.jwks_url.clone(),
-                    subject_claim: None,
-                    role_claim: jwt_cfg.role_claim.clone(),
-                })
-            }
-        };
-
-        // The overlay is applied **after** the configured keys, so a
-        // revocation wins over a declaration: the config says which keys
-        // exist, the overlay says which of them were taken away and which
-        // were added since.
-        let overlay_path = dir.map(std::path::Path::to_path_buf);
+        multi_tenant: bool,
+        dir: Option<&FsPath>,
+    ) -> Result<Self, AuthError> {
+        let mut keys = configured_keys(config)?;
         if let Some(dir) = dir {
-            let overlay = KeyOverlay::load(dir)?;
-            for entry in overlay.created {
-                api_key_store.add_entry(entry);
-            }
-            for name in &overlay.revoked {
-                if api_key_store.revoke(name) {
-                    info!(name = %name, "API key revoked (from the durable record)");
-                }
-            }
+            KeyRecord::load(dir)?.apply(&mut keys)?;
         }
 
-        let key_store = Arc::new(RwLock::new(api_key_store.clone()));
-
-        let mw_config = MiddlewareAuthConfig {
-            api_key_store: if config.api_keys.is_empty() {
-                None
-            } else {
-                Some(api_key_store)
-            },
-            jwt_config,
-            mtls_config: None, // mTLS is handled at the TLS layer
-            exempt_paths: config.exempt_paths.clone(),
-            allow_anonymous: false,
-        };
-
-        let middleware = AuthMiddleware::new(mw_config)?;
+        let jwt = config
+            .jwt
+            .as_ref()
+            .map(|jwt| {
+                let secret = jwt
+                    .secret
+                    .as_deref()
+                    .map(crate::config::resolve_env_reference);
+                let secret = secret.transpose().map_err(|var| {
+                    AuthError::Config(format!(
+                        "the JWT secret is ${var}, which is not set in the environment"
+                    ))
+                })?;
+                let public_key_pem = match &jwt.public_key_pem_file {
+                    None => None,
+                    Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                        AuthError::Config(format!(
+                            "cannot read the JWT public key at {}: {e}",
+                            path.display()
+                        ))
+                    })?),
+                };
+                if jwt.audience.is_none() {
+                    warn!(
+                        "[auth.jwt] sets no `audience`, so tokens issued for other services \
+                         are accepted too"
+                    );
+                }
+                JwtValidator::new(JwtConfig {
+                    secret: secret.map(zeroize::Zeroizing::new),
+                    public_key_pem,
+                    jwks_url: jwt.jwks_url.clone(),
+                    algorithm: jwt.algorithm.clone(),
+                    issuer: jwt.issuer.clone(),
+                    audience: jwt.audience.clone(),
+                    role_claim: jwt.role_claim.clone(),
+                })
+            })
+            .transpose()?;
 
         Ok(Self {
-            middleware: Arc::new(middleware),
-            key_store,
-            overlay_path,
+            authenticator: Arc::new(Authenticator::new(
+                keys,
+                jwt,
+                config.exempt_paths.clone(),
+                multi_tenant,
+            )),
+            record: Arc::new(Mutex::new(dir.map(FsPath::to_path_buf))),
         })
+    }
+
+    /// Fetch the keys the token issuer publishes, if tokens are judged by
+    /// those. Done before serving, so that a wrong URL is a failed start
+    /// rather than a wall of refusals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are none to be had.
+    pub async fn load_issuer_keys(&self) -> Result<(), AuthError> {
+        self.authenticator.load_issuer_keys().await
     }
 
     /// Mint a key and record it, returning the raw value **once**.
     ///
-    /// Durable before it returns: the response is the only place the raw key
-    /// ever appears, so an operator writes it into a deployment immediately
-    /// and a key that does not survive a restart cannot be recovered.
-    ///
     /// # Errors
     ///
-    /// The store's error, or the overlay's if it cannot be written — in
-    /// which case the key is rolled back rather than left working until the
-    /// next restart.
+    /// Returns [`AuthError::KeyExists`] if the name is taken, or an error if
+    /// the key cannot be recorded, in which case it does not exist.
     pub fn create_key(
         &self,
         name: &str,
         expires_at: Option<u64>,
-        namespaces: Vec<String>,
-        roles: Vec<String>,
-    ) -> Result<String, chronix_security::auth::error::AuthError> {
-        let (raw, entry) = {
-            let mut store = self.key_store.write();
-            let raw = store.create_key(name, expires_at)?;
-            store.bind_namespaces(name, namespaces);
-            store.set_roles(name, roles);
-            let entry = store.entry(name).cloned();
-            (raw, entry)
-        };
-
-        if let (Some(dir), Some(entry)) = (self.overlay_path.as_deref(), entry) {
-            let mut overlay = KeyOverlay::load(dir)?;
-            overlay.revoked.retain(|n| n != name);
-            overlay.created.retain(|e| e.name != name);
-            overlay.created.push(entry);
-            if let Err(e) = overlay.store(dir) {
-                self.key_store.write().revoke(name);
-                return Err(e);
-            }
+        grant: KeyGrant,
+    ) -> Result<String, AuthError> {
+        let record = self.record.lock();
+        let (raw, entry) = self
+            .authenticator
+            .keys
+            .write()
+            .mint(name, expires_at, grant)?;
+        if let Some(dir) = record.as_deref()
+            && let Err(e) = KeyRecord::load(dir).and_then(|mut changes| {
+                changes.created.push(entry);
+                changes.store(dir)
+            })
+        {
+            self.authenticator.keys.write().remove(name);
+            return Err(e);
         }
         Ok(raw)
     }
 
-    /// Revoke a key and record it, so it stays revoked across a restart.
-    ///
-    /// Returns whether the key was there. A **configured** key can be
-    /// revoked too: the overlay holds the name, and startup applies it after
-    /// reading the config — otherwise revoking a leaked credential would
-    /// require a config change and a deploy, during an incident.
+    /// Revoke a key, configured or minted, and record it. Returns whether
+    /// there was one.
     ///
     /// # Errors
     ///
-    /// The overlay's, if it cannot be written. The in-memory revocation is
-    /// undone in that case, so the caller is not told a lie.
-    pub fn revoke(&self, name: &str) -> Result<bool, chronix_security::auth::error::AuthError> {
-        let removed = {
-            let mut store = self.key_store.write();
-            // The whole entry, kept so the revocation can be undone if the
-            // record cannot be written.
-            let entry = store.entry(name).cloned();
-            if entry.is_some() {
-                store.revoke(name);
-            }
-            entry
-        };
-        let Some(entry) = removed else {
+    /// Returns an error if the revocation cannot be recorded, in which case
+    /// the key still works: refusing it until the next restart would look
+    /// like it had worked.
+    pub fn revoke(&self, name: &str) -> Result<bool, AuthError> {
+        let record = self.record.lock();
+        let Some(ApiKeyEntry { hash, .. }) = self.authenticator.keys.read().get(name).cloned()
+        else {
             return Ok(false);
         };
-
-        if let Some(dir) = self.overlay_path.as_deref() {
-            let mut overlay = KeyOverlay::load(dir)?;
-            overlay.created.retain(|e| e.name != name);
-            if !overlay.revoked.iter().any(|n| n == name) {
-                overlay.revoked.push(name.to_string());
+        if let Some(dir) = record.as_deref() {
+            let mut changes = KeyRecord::load(dir)?;
+            let recorded = changes.created.len();
+            changes.created.retain(|key| key.name != name);
+            // A minted key is gone with its entry; a configured one will be
+            // declared again at the next start.
+            if changes.created.len() == recorded {
+                changes.revoked.retain(|key| key.name != name);
+                changes.revoked.push(RevokedKey {
+                    name: name.to_owned(),
+                    hash,
+                });
             }
-            if let Err(e) = overlay.store(dir) {
-                self.key_store.write().add_entry(entry);
-                return Err(e);
-            }
+            changes.store(dir)?;
         }
+        self.authenticator.keys.write().remove(name);
         Ok(true)
     }
 
-    /// Create a tonic [`Interceptor`] that enforces authentication on
-    /// gRPC and Flight SQL requests.
+    /// Who a request comes from.
     ///
-    /// Extracts the `authorization` metadata header, runs the same
-    /// [`AuthMiddleware`] chain used by HTTP, checks for runtime key
-    /// revocation, and inserts an `AuthContext` into request
-    /// extensions on success.
-    #[must_use]
-    pub fn grpc_interceptor(&self) -> GrpcAuthInterceptor {
-        GrpcAuthInterceptor {
-            middleware: Arc::clone(&self.middleware),
-            key_store: Arc::clone(&self.key_store),
-            audit_logger: None,
-        }
-    }
-
-    /// Create a tonic [`Interceptor`] with audit logging for auth failures.
-    #[must_use]
-    pub fn grpc_interceptor_with_audit(
+    /// The one place a credential is refused, so every protocol counts and
+    /// records it alike.
+    async fn authenticate(
         &self,
-        audit_logger: Arc<chronix_security::audit::AuditLogger>,
-    ) -> GrpcAuthInterceptor {
-        GrpcAuthInterceptor {
-            middleware: Arc::clone(&self.middleware),
-            key_store: Arc::clone(&self.key_store),
-            audit_logger: Some(audit_logger),
-        }
-    }
-}
-
-/// Tonic [`Interceptor`] enabling authentication parity between
-/// HTTP and gRPC/Flight SQL surfaces.
-///
-/// Validates Bearer tokens from the `authorization` gRPC metadata
-/// header using the same auth chain as HTTP (JWT → API Key).
-/// Rejects unauthenticated requests with `UNAUTHENTICATED`.
-///
-/// Optionally logs failed authentication attempts to the audit log
-/// (closes ).
-#[derive(Clone)]
-pub struct GrpcAuthInterceptor {
-    middleware: Arc<AuthMiddleware>,
-    key_store: Arc<RwLock<ApiKeyStore>>,
-    audit_logger: Option<Arc<chronix_security::audit::AuditLogger>>,
-}
-
-impl std::fmt::Debug for GrpcAuthInterceptor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GrpcAuthInterceptor")
-            .field("middleware", &self.middleware)
-            .field("key_store", &"...")
-            .field("audit_logger", &self.audit_logger.is_some())
-            .finish()
-    }
-}
-
-impl GrpcAuthInterceptor {
-    /// Record a failed authentication attempt.
-    ///
-    /// The counter is unconditional; the audit event is not, because an audit
-    /// logger is optional. Without the counter a deployment that has not
-    /// configured one had no signal at all that credentials were being
-    /// refused — which is the signal the security checklist asks for.
-    fn log_auth_failure(&self, reason: &str) {
-        metrics::counter!("chronix_auth_failures_total", "protocol" => "grpc").increment(1);
-        if let Some(ref logger) = self.audit_logger {
-            let event = chronix_security::audit::AuditEvent::new(
-                "anonymous",
-                chronix_security::audit::AuditAction::LoginFailure,
-                "grpc",
-                chronix_security::audit::AuditDecision::Deny,
-            )
-            .with_metadata("reason", reason)
-            .with_metadata("protocol", "grpc");
-            logger.log(event);
-        }
-    }
-}
-
-impl Interceptor for GrpcAuthInterceptor {
-    fn call(
-        &mut self,
-        mut req: tonic::Request<()>,
-    ) -> std::result::Result<tonic::Request<()>, tonic::Status> {
-        // Extract bearer token from gRPC metadata (RFC 6750)
-        let bearer_token = req
-            .metadata()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                let lower = v.to_ascii_lowercase();
-                if lower.starts_with("bearer ") {
-                    Some(v[7..].to_string())
-                } else {
-                    None
-                }
-            });
-
-        // Try middleware auth chain
-        match self.middleware.authenticate(bearer_token.as_deref(), None) {
+        headers: &HeaderMap,
+        protocol: &'static str,
+        resource: &str,
+        audit: Option<&AuditLogger>,
+    ) -> Result<AuthContext, AuthError> {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(bearer_token);
+        let error = match self.authenticator.authenticate(token).await {
             Ok(ctx) => {
-                // Check runtime key revocation for API key auth.
-                // Use key_exists() instead of validate() to
-                // avoid a redundant Argon2 hash — the key was already
-                // cryptographically verified by middleware.authenticate().
-                if ctx.method == chronix_security::auth::AuthMethod::ApiKey {
-                    let still_valid = {
-                        let store = self.key_store.read();
-                        store.key_exists(&ctx.principal)
-                    };
-                    if !still_valid {
-                        warn!(
-                            principal = %ctx.principal,
-                            "gRPC: API key was revoked — rejecting"
-                        );
-                        self.log_auth_failure("api_key_revoked");
-                        return Err(tonic::Status::unauthenticated("authentication required"));
-                    }
-                }
-
-                debug!(
-                    principal = %ctx.principal,
-                    method = ?ctx.method,
-                    "gRPC request authenticated"
-                );
-                req.extensions_mut().insert(ctx);
-                Ok(req)
+                debug!(principal = %ctx.principal, method = ?ctx.method, protocol, "authenticated");
+                return Ok(ctx);
             }
-            Err(_) => {
-                // Fall back to runtime key store
-                if let Some(ref token) = bearer_token {
-                    let validated = {
-                        let store = self.key_store.read();
-                        store.authenticate(token).ok()
-                    };
-                    if let Some(ctx) = validated {
-                        debug!(
-                            principal = %ctx.principal,
-                            "gRPC request authenticated via runtime key"
-                        );
-                        req.extensions_mut().insert(ctx);
-                        return Ok(req);
-                    }
-                }
-                self.log_auth_failure("no_valid_credentials");
-                Err(tonic::Status::unauthenticated("authentication required"))
+            Err(e) => e,
+        };
+        warn!(protocol, resource, %error, "authentication failed");
+        if error.is_auth_failure() {
+            // Not labelled by principal: a refused credential has no
+            // trustworthy one, and an attacker could mint label values.
+            metrics::counter!("chronix_auth_failures_total", "protocol" => protocol).increment(1);
+            if let Some(audit) = audit {
+                audit.log(
+                    AuditEvent::new(
+                        "anonymous",
+                        AuditAction::LoginFailure,
+                        resource,
+                        AuditDecision::Deny,
+                    )
+                    .with_metadata("reason", error.to_string())
+                    .with_metadata("protocol", protocol),
+                );
             }
         }
+        Err(error)
+    }
+
+    /// Put this in front of a gRPC service.
+    #[must_use]
+    pub fn grpc<S>(
+        this: Option<Self>,
+        service: S,
+        protocol: &'static str,
+        audit: Option<Arc<AuditLogger>>,
+    ) -> GrpcAuth<S> {
+        GrpcAuth {
+            service,
+            auth: this,
+            protocol,
+            audit,
+        }
+    }
+}
+
+/// A gRPC service behind authentication, or in the open when there is none.
+#[derive(Debug, Clone)]
+pub struct GrpcAuth<S> {
+    service: S,
+    auth: Option<AuthState>,
+    protocol: &'static str,
+    audit: Option<Arc<AuditLogger>>,
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for GrpcAuth<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> tower::Service<Request<B>> for GrpcAuth<S>
+where
+    S: tower::Service<Request<B>, Response = Response<tonic::body::Body>> + Clone + Send + 'static,
+    S::Future: Send,
+    B: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = futures::future::BoxFuture<'static, Result<S::Response, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.service.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: Request<B>) -> Self::Future {
+        // The instance that was polled ready serves this call.
+        let next = self.service.clone();
+        let mut service = std::mem::replace(&mut self.service, next);
+        let Self {
+            auth,
+            protocol,
+            audit,
+            ..
+        } = self.clone();
+        Box::pin(async move {
+            if let Some(auth) = auth {
+                let checked = auth
+                    .authenticate(req.headers(), protocol, req.uri().path(), audit.as_deref())
+                    .await;
+                match checked {
+                    Ok(ctx) => req.extensions_mut().insert(ctx),
+                    Err(e) => {
+                        let status = if e.is_auth_failure() {
+                            tonic::Status::unauthenticated(e.client_message())
+                        } else {
+                            tonic::Status::unavailable(e.client_message())
+                        };
+                        return Ok(status.into_http());
+                    }
+                };
+            }
+            service.call(req).await
+        })
     }
 }
 
@@ -558,7 +451,7 @@ impl Interceptor for GrpcAuthInterceptor {
 /// denies it.
 pub fn require_capability(
     state: &crate::http::SharedState,
-    auth_ctx: Option<&chronix_security::auth::AuthContext>,
+    auth_ctx: Option<&AuthContext>,
     action: chronix_security::authz::ChronixAction,
 ) -> Result<(), (StatusCode, String)> {
     debug_assert!(
@@ -590,9 +483,9 @@ pub fn require_capability(
         crate::audit::record(
             state,
             &ctx.principal,
-            chronix_security::audit::AuditAction::Admin,
+            AuditAction::Admin,
             action.to_string(),
-            chronix_security::audit::AuditDecision::Deny,
+            AuditDecision::Deny,
             &[("reason", reason.to_string())],
         );
         Err((StatusCode::FORBIDDEN, message))
@@ -643,35 +536,24 @@ pub async fn capability_layer(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let auth_ctx = req
-        .extensions()
-        .get::<chronix_security::auth::AuthContext>()
-        .cloned();
+    let auth_ctx = req.extensions().get::<AuthContext>().cloned();
     if let Err((status, msg)) = require_capability(&state, auth_ctx.as_ref(), action) {
         return (status, msg).into_response();
     }
     next.run(req).await
 }
 
-/// Axum middleware function that authenticates incoming requests.
-///
-/// Extracts the Bearer token from the `Authorization` header and
-/// validates it against the configured auth methods. On success,
-/// inserts an `AuthContext` extension into the request.
+/// Authenticate an HTTP request and attach who it comes from.
 pub async fn auth_layer(
     State(state): State<AppState>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let auth = match &state.auth_state {
-        Some(a) => a,
-        None => return next.run(req).await,
+    let Some(auth) = &state.auth_state else {
+        return next.run(req).await;
     };
-
-    let path = req.uri().path().to_string();
-
-    // Skip auth for exempt paths
-    if auth.middleware.is_exempt(&path) {
+    let path = req.uri().path();
+    if auth.authenticator.is_exempt(path) {
         return next.run(req).await;
     }
 
@@ -689,103 +571,21 @@ pub async fn auth_layer(
         return next.run(req).await;
     }
 
-    // Extract bearer token from Authorization header (RFC 6750: case-insensitive)
-    let bearer_token = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let lower = v.to_ascii_lowercase();
-            if lower.starts_with("bearer ") {
-                Some(v[7..].to_string())
-            } else {
-                None
-            }
-        });
-
-    // Try middleware first, then check mutable key store.
-    //
-    // The async form so a JWKS-backed deployment can fetch and cache the
-    // issuer's keys; it delegates to the sync form whenever no cache is
-    // attached, which is every other deployment.
     match auth
-        .middleware
-        .authenticate_async(bearer_token.as_deref(), None)
+        .authenticate(req.headers(), "http", path, state.audit_logger.as_deref())
         .await
     {
         Ok(ctx) => {
-            // If this was an API key auth, verify the key hasn't been
-            // revoked from the runtime key store.  The middleware holds a
-            // static copy from startup, so runtime revocations won't be
-            // reflected there.
-            if ctx.method == chronix_security::auth::AuthMethod::ApiKey {
-                let still_valid = {
-                    let store = auth.key_store.read();
-                    // If the runtime store can validate the same token,
-                    // the key hasn't been revoked.
-                    bearer_token
-                        .as_ref()
-                        .is_some_and(|t| store.validate(t).is_ok())
-                };
-                if !still_valid {
-                    warn!(
-                        principal = %ctx.principal,
-                        path = %path,
-                        "API key was revoked — rejecting"
-                    );
-                    return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
-                }
-            }
-            debug!(
-                principal = %ctx.principal,
-                method = ?ctx.method,
-                path = %path,
-                "request authenticated"
-            );
             req.extensions_mut().insert(ctx);
             next.run(req).await
         }
-        Err(mw_err) => {
-            // Fall back to runtime key store (drop guard before await)
-            if let Some(ref token) = bearer_token {
-                let validated = {
-                    let store = auth.key_store.read();
-                    store.authenticate(token).ok()
-                };
-                if let Some(ctx) = validated {
-                    debug!(
-                        principal = %ctx.principal,
-                        path = %path,
-                        "request authenticated via runtime key"
-                    );
-                    req.extensions_mut().insert(ctx);
-                    return next.run(req).await;
-                }
-            }
-            warn!(path = %path, error = %mw_err, "authentication failed");
-            // A refused credential is a *rate*, not just a log line: the
-            // security checklist tells an operator to watch this for
-            // brute-force attempts, and the metric it named did not exist, so
-            // the alert was silently dead. Labelled by protocol rather than by
-            // principal — a failed credential has no trustworthy principal,
-            // and labelling by one would let an attacker mint cardinality.
-            metrics::counter!("chronix_auth_failures_total", "protocol" => "http").increment(1);
-            // A refused credential is exactly the event an audit trail
-            // exists for, and only the gRPC side was recording it.
-            crate::audit::record(
-                &state,
-                "anonymous",
-                chronix_security::audit::AuditAction::LoginFailure,
-                path.clone(),
-                chronix_security::audit::AuditDecision::Deny,
-                &[
-                    ("reason", mw_err.to_string()),
-                    ("protocol", "http".to_string()),
-                ],
-            );
-            // Return generic error message — never leak auth method details or key names.
-            (StatusCode::UNAUTHORIZED, mw_err.client_message()).into_response()
-        }
+        Err(e) if e.is_auth_failure() => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            e.client_message(),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.client_message()).into_response(),
     }
 }
 
@@ -793,6 +593,7 @@ pub async fn auth_layer(
 
 /// Request body for `POST /api/v1/auth/keys`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateKeyRequest {
     /// Human-readable name for the API key.
     pub name: String,
@@ -832,7 +633,7 @@ pub struct CreateKeyResponse {
 /// `POST /api/v1/auth/keys` — create a new API key (requires authenticated admin).
 pub async fn create_key_handler(
     State(state): State<AppState>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(body): Json<CreateKeyRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let auth = state
@@ -864,10 +665,16 @@ pub async fn create_key_handler(
         .create_key(
             name,
             body.expires_at,
-            body.namespaces.clone(),
-            body.roles.clone(),
+            KeyGrant {
+                namespaces: body.namespaces.clone(),
+                admin: false,
+                roles: body.roles.clone(),
+            },
         )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| match e {
+            AuthError::KeyExists(_) => (StatusCode::CONFLICT, e.to_string()),
+            e => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        })?;
 
     info!(name = %name, "API key created");
     // The **caller**, not the key that was just minted. Recording the new
@@ -875,10 +682,10 @@ pub async fn create_key_handler(
     // that was done, which is the one question the trail exists for.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
-        chronix_security::audit::AuditAction::ApiKeyCreate,
+        caller.principal(),
+        AuditAction::ApiKeyCreate,
         format!("api_key:{name}"),
-        chronix_security::audit::AuditDecision::Allow,
+        AuditDecision::Allow,
         &[
             ("namespaces", body.namespaces.join(",")),
             ("roles", body.roles.join(",")),
@@ -904,12 +711,8 @@ pub struct ListKeysResponse {
 /// `GET /api/v1/auth/keys` — list all API key names.
 pub async fn list_keys_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(auth) = &state.auth_state {
-        let store = auth.key_store.read();
-        let keys: Vec<String> = store
-            .list_keys()
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect();
+        let keys = auth.authenticator.keys.read();
+        let keys = keys.names().map(str::to_owned).collect();
         Json(ListKeysResponse { keys })
     } else {
         Json(ListKeysResponse { keys: vec![] })
@@ -919,7 +722,7 @@ pub async fn list_keys_handler(State(state): State<AppState>) -> impl IntoRespon
 /// `DELETE /api/v1/auth/keys/{name}` — revoke an API key.
 pub async fn revoke_key_handler(
     State(state): State<AppState>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let auth = match &state.auth_state {
@@ -936,10 +739,10 @@ pub async fn revoke_key_handler(
             warn!(name = %name, error = %e, "could not record the revocation");
             crate::audit::record(
                 &state,
-                &crate::audit::principal_of(&req_extensions),
-                chronix_security::audit::AuditAction::ApiKeyRevoke,
+                caller.principal(),
+                AuditAction::ApiKeyRevoke,
                 format!("api_key:{name}"),
-                chronix_security::audit::AuditDecision::Deny,
+                AuditDecision::Deny,
                 &[("reason", "could not be made durable".to_string())],
             );
             return StatusCode::INTERNAL_SERVER_ERROR;
@@ -950,10 +753,10 @@ pub async fn revoke_key_handler(
         info!(name = %name, "API key revoked");
         crate::audit::record(
             &state,
-            &crate::audit::principal_of(&req_extensions),
-            chronix_security::audit::AuditAction::ApiKeyRevoke,
+            caller.principal(),
+            AuditAction::ApiKeyRevoke,
             format!("api_key:{name}"),
-            chronix_security::audit::AuditDecision::Allow,
+            AuditDecision::Allow,
             &[],
         );
         StatusCode::NO_CONTENT
@@ -965,341 +768,198 @@ pub async fn revoke_key_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ApiKeyEntry, JwtAuthConfig};
+    use crate::config::{ApiKeyEntry as ConfiguredKey, JwtAuthConfig};
 
-    #[test]
-    fn auth_state_from_empty_config_rejects_by_default() {
-        let config = AuthConfig {
-            api_keys: vec![],
+    const SECRET: &str = "a-configured-secret";
+
+    fn configured(name: &str, key: &str) -> AuthConfig {
+        AuthConfig {
+            api_keys: vec![ConfiguredKey {
+                name: name.to_string(),
+                key: key.to_string(),
+                namespaces: Vec::new(),
+                admin: false,
+                roles: Vec::new(),
+            }],
             jwt: None,
-            exempt_paths: vec!["/health".to_string()],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // No auth configured with allow_anonymous=false — rejects by default
-        let result = state.middleware.authenticate(None, None);
-        assert!(result.is_err(), "should reject when no auth configured");
+            exempt_paths: vec![],
+        }
     }
 
-    /// **Reproduction.** Revoking a key must outlive the process.
-    ///
-    /// `DELETE /api/v1/admin/auth/keys/{name}` answers `204` and removes the
-    /// key from an **in-memory** store. Every `[[auth.api_keys]]` entry is
-    /// re-registered from the config at the next start, so revoking a leaked
-    /// credential lasts exactly as long as the process does — and nothing
-    /// says so. An operator revokes a compromised key during an incident,
-    /// is told it is done, and a restart hands it back.
-    #[test]
-    fn a_revoked_key_stays_revoked_across_a_restart() {
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
+    async fn who(auth: &AuthState, token: &str) -> Option<String> {
+        auth.authenticate(&bearer(token), "http", "/", None)
+            .await
+            .ok()
+            .map(|ctx| ctx.principal)
+    }
+
+    #[tokio::test]
+    async fn a_key_change_outlives_the_process() {
         let dir = tempfile::tempdir().unwrap();
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "leaked".to_string(),
-                key: "leaked-secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
+        let config = configured("leaked", SECRET);
+        let open = |config: &AuthConfig| AuthState::open(config, false, Some(dir.path())).unwrap();
+
+        let auth = open(&config);
+        let grant = KeyGrant {
+            namespaces: vec!["tenant-a".into()],
+            admin: false,
+            roles: vec!["writer".into()],
         };
+        let raw = auth.create_key("minted", None, grant.clone()).unwrap();
+        // Beside a configured key, and as often as it is used.
+        for _ in 0..20 {
+            assert_eq!(who(&auth, &raw).await.as_deref(), Some("minted"));
+        }
+        assert!(matches!(
+            auth.create_key("minted", None, KeyGrant::default()),
+            Err(AuthError::KeyExists(_))
+        ));
+        assert!(auth.revoke("leaked").unwrap());
+        assert!(!auth.revoke("leaked").unwrap());
 
-        let state = AuthState::from_config_at(&config, Some(dir.path())).unwrap();
-        assert!(state.key_store.read().validate("leaked-secret").is_ok());
-        assert!(state.revoke("leaked").unwrap());
-        assert!(
-            state.key_store.read().validate("leaked-secret").is_err(),
-            "the revocation takes effect immediately"
+        let auth = open(&config);
+        assert_eq!(who(&auth, SECRET).await, None, "a revoked key came back");
+        assert_eq!(who(&auth, &raw).await.as_deref(), Some("minted"));
+        assert_eq!(
+            auth.authenticator.keys.read().get("minted").unwrap().grant,
+            grant
         );
+        assert!(auth.revoke("minted").unwrap());
+        assert_eq!(who(&open(&config), &raw).await, None);
 
-        // The same config, a new process.
-        let restarted = AuthState::from_config_at(&config, Some(dir.path())).unwrap();
-        assert!(
-            restarted
-                .key_store
-                .read()
-                .validate("leaked-secret")
-                .is_err(),
-            "a revoked credential must not come back when the server restarts"
+        // The remedy for a leaked key: a new secret under the same name.
+        let auth = open(&configured("leaked", "another-configured-secret"));
+        assert_eq!(
+            who(&auth, "another-configured-secret").await.as_deref(),
+            Some("leaked")
         );
     }
 
-    /// A key minted through the admin API must outlive the process too.
-    ///
-    /// It is shown **once**, in the creation response, and cannot be
-    /// recovered — so an operator writes it into a deployment and it stops
-    /// working at the next restart, with no way to get it back.
     #[test]
-    fn a_minted_key_survives_a_restart() {
+    fn an_unreadable_record_is_not_an_empty_one() {
         let dir = tempfile::tempdir().unwrap();
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
+        for content in ["", "{", r#"{"created": [], "revoked": ["a-name"]}"#] {
+            std::fs::write(KeyRecord::path(dir.path()), content).unwrap();
+            let opened = AuthState::open(&configured("k", SECRET), false, Some(dir.path()));
+            assert!(opened.is_err(), "{content:?}");
+        }
+    }
 
-        let state = AuthState::from_config_at(&config, Some(dir.path())).unwrap();
-        let raw = state
-            .create_key(
-                "ingest",
-                None,
-                vec!["tenant-a".into()],
-                vec!["writer".into()],
-            )
+    #[cfg(unix)]
+    #[test]
+    fn the_record_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthState::open(&configured("k", SECRET), false, Some(dir.path())).unwrap();
+        auth.create_key("minted", None, KeyGrant::default())
             .unwrap();
-
-        let restarted = AuthState::from_config_at(&config, Some(dir.path())).unwrap();
-        let store = restarted.key_store.read();
-        let name = store
-            .validate(&raw)
-            .expect("a key the API said it created must still work");
-        assert_eq!(name, "ingest");
-        assert_eq!(store.namespaces_for("ingest"), ["tenant-a"]);
-        assert_eq!(store.roles("ingest"), ["writer"]);
-    }
-
-    #[test]
-    fn auth_state_with_api_key() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "super-secret-key-123".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec!["/health".to_string()],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Exempt path check
-        assert!(state.middleware.is_exempt("/health"));
-
-        // Non-exempt path fails without token
-        let err = state.middleware.authenticate(None, None);
-        assert!(err.is_err());
-
-        // Non-exempt path passes with valid API key
-        let ctx = state
-            .middleware
-            .authenticate(Some("super-secret-key-123"), None)
-            .unwrap();
-        assert_eq!(ctx.principal, "test-key");
-    }
-
-    #[test]
-    fn auth_state_with_jwt() {
-        use jsonwebtoken::{EncodingKey, Header, encode};
-
-        let secret = "test-jwt-secret-256-bits-long!!!!"; // 32 bytes
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: Some(JwtAuthConfig {
-                secret: secret.to_string(),
-                algorithm: "HS256".to_string(),
-                issuer: None,
-                audience: None,
-                public_key_pem_file: None,
-                jwks_url: None,
-                role_claim: None,
-            }),
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Create a valid JWT
-        let claims = serde_json::json!({
-            "sub": "user@example.com",
-            "exp": expiry_in_an_hour(),
-        });
-        let token = encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .unwrap();
-
-        let ctx = state.middleware.authenticate(Some(&token), None).unwrap();
-        assert_eq!(ctx.principal, "user@example.com");
-    }
-
-    #[test]
-    fn auth_state_invalid_key_rejected() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "k".to_string(),
-                key: "real-key".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        let err = state.middleware.authenticate(Some("wrong-key"), None);
-        assert!(err.is_err());
-    }
-
-    /// Helper to create an expiry timestamp 1 hour from now.
-    fn expiry_in_an_hour() -> u64 {
-        (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let mode = std::fs::metadata(KeyRecord::path(dir.path()))
             .unwrap()
-            .as_secs())
-            + 3600
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
-    // ── API key management tests ────────────────────────────────────
+    #[tokio::test]
+    async fn a_configured_key_is_a_secret_or_its_hash_and_nothing_weaker() {
+        let hash = String::from(KeyHash::of(SECRET));
+        let auth = AuthState::from_config(&configured("k", &hash)).unwrap();
+        assert_eq!(who(&auth, SECRET).await.as_deref(), Some("k"));
+        assert_eq!(who(&auth, &hash).await, None, "the hash is not the key");
 
-    #[test]
-    fn create_key_at_runtime() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "admin".to_string(),
-                key: "admin-key".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Create a new key at runtime
-        let raw_key = {
-            let mut store = state.key_store.write();
-            store.create_key("runtime-key", None).unwrap()
-        };
-
-        // Validate via runtime key store
-        {
-            let store = state.key_store.read();
-            let name = store.validate(&raw_key).unwrap();
-            assert_eq!(name, "runtime-key");
-        }
-    }
-
-    #[test]
-    fn revoke_key_at_runtime() {
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Create and then revoke
-        let raw_key = {
-            let mut store = state.key_store.write();
-            store.create_key("temp", None).unwrap()
-        };
-
-        {
-            let store = state.key_store.read();
-            assert!(store.validate(&raw_key).is_ok());
-        }
-
-        {
-            let mut store = state.key_store.write();
-            assert!(store.revoke("temp"));
-        }
-
-        {
-            let store = state.key_store.read();
-            assert!(store.validate(&raw_key).is_err());
-        }
-    }
-
-    #[test]
-    fn list_runtime_keys() {
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        {
-            let mut store = state.key_store.write();
-            let _k1 = store.create_key("alpha", None).unwrap();
-            let _k2 = store.create_key("beta", None).unwrap();
-        }
-
-        let store = state.key_store.read();
-        let mut names = store.list_keys();
-        names.sort();
-        assert_eq!(names, vec!["alpha", "beta"]);
-    }
-
-    #[test]
-    fn create_key_with_expiry() {
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Create an already-expired key
-        let raw_key = {
-            let mut store = state.key_store.write();
-            store.create_key("expired", Some(0)).unwrap()
-        };
-
-        let store = state.key_store.read();
-        let result = store.validate(&raw_key);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn bearer_token_case_insensitive() {
-        // Verify that the extraction logic handles various casings per RFC 6750
-        for prefix in &["Bearer ", "bearer ", "BEARER ", "bEaReR "] {
-            let header_val = format!("{prefix}my-secret-token");
-            let lower = header_val.to_ascii_lowercase();
-            let token = if lower.starts_with("bearer ") {
-                Some(header_val[7..].to_string())
-            } else {
-                None
-            };
-            assert_eq!(
-                token.as_deref(),
-                Some("my-secret-token"),
-                "failed for prefix: {prefix}"
+        for bad in [
+            "",
+            "short",
+            "sha256:abc",
+            "$CHRONIX_TEST_NO_SUCH_VARIABLE",
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+        ] {
+            assert!(
+                AuthState::from_config(&configured("k", bad)).is_err(),
+                "{bad}"
             );
         }
     }
 
-    #[test]
-    fn create_key_name_validation() {
-        // Empty name should be rejected by the handler. We test the validation
-        // logic directly here since setting up a full AppState is expensive.
-        let name = "";
-        let trimmed = name.trim();
-        assert!(
-            trimmed.is_empty() || trimmed.len() > 128,
-            "empty name should fail validation"
+    #[tokio::test]
+    async fn a_token_works_beside_the_keys() {
+        let secret = "test-jwt-secret-256-bits-long!!!!";
+        let config = AuthConfig {
+            jwt: Some(JwtAuthConfig {
+                secret: Some(secret.to_string()),
+                ..Default::default()
+            }),
+            ..configured("k", SECRET)
+        };
+        let auth = AuthState::from_config(&config).unwrap();
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({"sub": "user@example.com", "exp": 32_503_680_000_u64}),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(
+            who(&auth, &token).await.as_deref(),
+            Some("user@example.com")
         );
+        assert_eq!(who(&auth, SECRET).await.as_deref(), Some("k"));
+    }
 
-        // Very long name should be rejected
-        let long_name = "x".repeat(129);
-        let trimmed = long_name.trim();
-        assert!(
-            trimmed.is_empty() || trimmed.len() > 128,
-            "long name should fail validation"
-        );
+    #[tokio::test]
+    async fn a_grpc_service_is_behind_the_same_gate() {
+        #[derive(Clone)]
+        struct Whoami;
+        impl tower::Service<Request<()>> for Whoami {
+            type Response = Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: Request<()>) -> Self::Future {
+                let ctx = req.extensions().get::<AuthContext>().unwrap();
+                let mut response = Response::new(tonic::body::Body::empty());
+                response
+                    .headers_mut()
+                    .insert("who", ctx.principal.parse().unwrap());
+                std::future::ready(Ok(response))
+            }
+        }
+        async fn call(service: &GrpcAuth<Whoami>, headers: HeaderMap) -> HeaderMap {
+            let mut req = Request::new(());
+            *req.headers_mut() = headers;
+            let response = tower::Service::call(&mut service.clone(), req)
+                .await
+                .unwrap();
+            response.headers().clone()
+        }
 
-        // Normal name should pass
-        let good_name = "my-api-key";
-        let trimmed = good_name.trim();
-        assert!(
-            !trimmed.is_empty() && trimmed.len() <= 128,
-            "good name should pass"
-        );
+        let auth = AuthState::from_config(&configured("k", SECRET)).unwrap();
+        let audit = Arc::new(AuditLogger::new());
+        let service = AuthState::grpc(Some(auth.clone()), Whoami, "grpc", Some(audit.clone()));
+
+        assert_eq!(call(&service, bearer(SECRET)).await["who"], "k");
+        let raw = auth
+            .create_key("minted", None, KeyGrant::default())
+            .unwrap();
+        assert_eq!(call(&service, bearer(&raw)).await["who"], "minted");
+
+        auth.revoke("k").unwrap();
+        let before = audit.next_sequence();
+        let unauthenticated = (tonic::Code::Unauthenticated as i32).to_string();
+        for headers in [bearer(SECRET), HeaderMap::new()] {
+            assert_eq!(
+                call(&service, headers).await["grpc-status"],
+                *unauthenticated
+            );
+        }
+        assert_eq!(audit.next_sequence(), before + 2);
     }
 
     /// A database, with the temporary directory that owns it — returned, so the
@@ -1327,9 +987,6 @@ mod tests {
             sql_contexts,
             auth_state: None,
             namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-            model_catalog: std::sync::Arc::new(parking_lot::RwLock::new(
-                chronix::chronix_analytics::forecast::ModelCatalog::new(),
-            )),
             authz_engine: None,
             audit_logger: None,
             namespace_rate_limiter: crate::rate_limit::NamespaceRateLimiter::new(),
@@ -1342,10 +999,9 @@ mod tests {
             query_slots: Default::default(),
             write_timeout: std::time::Duration::ZERO,
         };
-        let ctx = chronix_security::auth::AuthContext {
+        let ctx = AuthContext {
             principal: "user1".to_string(),
             method: chronix_security::auth::AuthMethod::ApiKey,
-            claims: Default::default(),
             namespaces: Vec::new(),
             admin: false,
             roles: Vec::new(),
@@ -1358,7 +1014,7 @@ mod tests {
         .expect_err("an ordinary key must not be an administrator");
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let admin_ctx = chronix_security::auth::AuthContext { admin: true, ..ctx };
+        let admin_ctx = AuthContext { admin: true, ..ctx };
         assert!(
             super::require_capability(
                 &state,
@@ -1382,9 +1038,6 @@ mod tests {
             sql_contexts,
             auth_state: None,
             namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-            model_catalog: std::sync::Arc::new(parking_lot::RwLock::new(
-                chronix::chronix_analytics::forecast::ModelCatalog::new(),
-            )),
             authz_engine: None,
             audit_logger: None,
             namespace_rate_limiter: crate::rate_limit::NamespaceRateLimiter::new(),
@@ -1421,9 +1074,6 @@ mod tests {
             sql_contexts,
             auth_state: None,
             namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-            model_catalog: std::sync::Arc::new(parking_lot::RwLock::new(
-                chronix::chronix_analytics::forecast::ModelCatalog::new(),
-            )),
             authz_engine: Some(std::sync::Arc::new(engine)),
             audit_logger: None,
             namespace_rate_limiter: crate::rate_limit::NamespaceRateLimiter::new(),
@@ -1436,10 +1086,9 @@ mod tests {
             query_slots: Default::default(),
             write_timeout: std::time::Duration::ZERO,
         };
-        let ctx = chronix_security::auth::AuthContext {
+        let ctx = AuthContext {
             principal: "user1".to_string(),
             method: chronix_security::auth::AuthMethod::ApiKey,
-            claims: Default::default(),
             namespaces: Vec::new(),
             admin: false,
             roles: Vec::new(),
@@ -1452,238 +1101,5 @@ mod tests {
         assert!(result.is_err());
         let (status, _msg) = result.unwrap_err();
         assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-
-    // ── gRPC Interceptor tests ──────────────────────────────────────
-
-    #[test]
-    fn grpc_interceptor_rejects_unauthenticated() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "my-secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-        let mut interceptor = state.grpc_interceptor();
-
-        // No auth header → reject
-        let req = tonic::Request::new(());
-        let result = interceptor.call(req);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Unauthenticated);
-    }
-
-    #[test]
-    fn grpc_interceptor_accepts_valid_api_key() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "my-secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-        let mut interceptor = state.grpc_interceptor();
-
-        let mut req = tonic::Request::new(());
-        req.metadata_mut()
-            .insert("authorization", "Bearer my-secret".parse().unwrap());
-        let result = interceptor.call(req);
-        assert!(result.is_ok());
-        let req = result.unwrap();
-        let ctx = req
-            .extensions()
-            .get::<chronix_security::auth::AuthContext>()
-            .unwrap();
-        assert_eq!(ctx.principal, "test-key");
-    }
-
-    #[test]
-    fn grpc_interceptor_rejects_invalid_key() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "my-secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-        let mut interceptor = state.grpc_interceptor();
-
-        let mut req = tonic::Request::new(());
-        req.metadata_mut()
-            .insert("authorization", "Bearer wrong-key".parse().unwrap());
-        let result = interceptor.call(req);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Unauthenticated);
-    }
-
-    #[test]
-    fn grpc_interceptor_accepts_runtime_key() {
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Create a runtime key
-        let raw_key = {
-            let mut store = state.key_store.write();
-            store.create_key("runtime", None).unwrap()
-        };
-
-        let mut interceptor = state.grpc_interceptor();
-        let mut req = tonic::Request::new(());
-        req.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {raw_key}").parse().unwrap(),
-        );
-        let result = interceptor.call(req);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn grpc_interceptor_rejects_revoked_key() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "my-secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Revoke the key at runtime
-        {
-            let mut store = state.key_store.write();
-            store.revoke("test-key");
-        }
-
-        let mut interceptor = state.grpc_interceptor();
-        let mut req = tonic::Request::new(());
-        req.metadata_mut()
-            .insert("authorization", "Bearer my-secret".parse().unwrap());
-        let result = interceptor.call(req);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn resolve_claim_path_simple_key() {
-        let mut claims = std::collections::HashMap::new();
-        claims.insert("roles".to_string(), serde_json::json!(["admin", "reader"]));
-        let val = chronix_security::auth::jwt::resolve_claim_path(&claims, "roles").unwrap();
-        assert_eq!(val, &serde_json::json!(["admin", "reader"]));
-    }
-
-    #[test]
-    fn resolve_claim_path_nested_dot() {
-        let mut claims = std::collections::HashMap::new();
-        claims.insert(
-            "realm_access".to_string(),
-            serde_json::json!({"roles": ["admin"]}),
-        );
-        let val =
-            chronix_security::auth::jwt::resolve_claim_path(&claims, "realm_access.roles").unwrap();
-        assert_eq!(val, &serde_json::json!(["admin"]));
-    }
-
-    #[test]
-    fn resolve_claim_path_uri_key() {
-        let mut claims = std::collections::HashMap::new();
-        claims.insert(
-            "https://example.com/roles".to_string(),
-            serde_json::json!(["editor"]),
-        );
-        let val =
-            chronix_security::auth::jwt::resolve_claim_path(&claims, "https://example.com/roles")
-                .unwrap();
-        assert_eq!(val, &serde_json::json!(["editor"]));
-    }
-
-    #[test]
-    fn resolve_claim_path_missing() {
-        let claims = std::collections::HashMap::new();
-        assert!(chronix_security::auth::jwt::resolve_claim_path(&claims, "roles").is_none());
-        assert!(chronix_security::auth::jwt::resolve_claim_path(&claims, "a.b.c").is_none());
-    }
-
-    #[test]
-    fn resolve_claim_path_deep_nested() {
-        let mut claims = std::collections::HashMap::new();
-        claims.insert(
-            "a".to_string(),
-            serde_json::json!({"b": {"c": "deep_value"}}),
-        );
-        let val = chronix_security::auth::jwt::resolve_claim_path(&claims, "a.b.c").unwrap();
-        assert_eq!(val, &serde_json::json!("deep_value"));
-    }
-
-    // ── gRPC auth failure audit logging ───────────────────────
-
-    #[test]
-    fn grpc_interceptor_logs_auth_failure_to_audit() {
-        let config = AuthConfig {
-            api_keys: vec![ApiKeyEntry {
-                name: "test-key".to_string(),
-                key: "secret".to_string(),
-                namespaces: Vec::new(),
-                admin: false,
-                roles: Vec::new(),
-            }],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        let logger = std::sync::Arc::new(chronix_security::audit::AuditLogger::new());
-        let before = logger.next_sequence();
-
-        let mut interceptor = state.grpc_interceptor_with_audit(logger.clone());
-
-        // Send a request with an invalid token.
-        let mut req = tonic::Request::new(());
-        req.metadata_mut()
-            .insert("authorization", "Bearer wrong-token".parse().unwrap());
-        let result = interceptor.call(req);
-        assert!(result.is_err());
-
-        // The audit logger should have recorded one LoginFailure event.
-        assert_eq!(logger.next_sequence(), before + 1);
-    }
-
-    #[test]
-    fn grpc_interceptor_no_audit_without_logger() {
-        let config = AuthConfig {
-            api_keys: vec![],
-            jwt: None,
-            exempt_paths: vec![],
-        };
-        let state = AuthState::from_config(&config).unwrap();
-
-        // Without an audit logger, auth failures should still work.
-        let mut interceptor = state.grpc_interceptor();
-        let req = tonic::Request::new(());
-        let result = interceptor.call(req);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Unauthenticated);
     }
 }

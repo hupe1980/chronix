@@ -35,6 +35,12 @@
       "url": {{ config.base_url | json_encode | safe }},
       "license": [{% for l in config.extra.licenses %}{{ l | json_encode | safe }}{% if not loop.last %}, {% endif %}{% endfor %}],
       "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [{% for f in section.extra.faq %}
+        {"@type": "Question", "name": {{ f.q | json_encode | safe }}, "acceptedAnswer": {"@type": "Answer", "text": {{ f.a | markdown(inline=true) | striptags | json_encode | safe }}}}{% if not loop.last %},{% endif %}{% endfor %}
+      ]
     }
   ]
 }
@@ -106,7 +112,18 @@
   </div>
 </section>
 
-<section class="band" aria-label="Project status">
+<section class="band" aria-labelledby="faq">
+  <div class="wrap">
+    <div class="band-head"><h2 id="faq">Questions</h2></div>
+    <dl class="faq">
+    {% for f in section.extra.faq %}
+      <div><dt>{{ f.q }}</dt><dd>{{ f.a | markdown(inline=true) | safe }}</dd></div>
+    {% endfor %}
+    </dl>
+  </div>
+</section>
+
+<section class="band band-alt" aria-label="Project status">
   <div class="wrap">
     <p class="limits">Chronix runs on a single node. See the <a href="{{ get_url(path='@/reference/cluster.md') }}">cluster reference</a> for the frozen distributed tier.</p>
   </div>

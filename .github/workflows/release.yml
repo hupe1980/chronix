@@ -221,6 +221,10 @@ jobs:
         env:
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          # Every checksum is a CRC-32C. Rust's Linux baseline leaves the
+          # instruction out, and then `crc32c` calls a function for each word.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-feature=+crc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crc
         run: cargo build --release --locked -p chronixd --target ${{ matrix.target }}
 
       - name: Archive

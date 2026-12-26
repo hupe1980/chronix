@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)] // benches may unwrap
-//! Benchmarks for the chronix-segment crate.
+//! Benchmarks for writing and reading segments.
 
 use std::collections::BTreeMap;
 
@@ -7,8 +7,10 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use tempfile::TempDir;
 
+use chronix_core::CompressionCodec;
 use chronix_core::types::{FieldValue, Point, SeriesKey};
-use chronix_engine::segment::reader::SegmentReader;
+use chronix_engine::memtable::{MeasurementBatch, Memtable};
+use chronix_engine::segment::reader::{SegmentRead, SegmentReader};
 use chronix_engine::segment::writer::{SegmentWriter, SegmentWriterConfig};
 
 fn generate_points(n: usize) -> Vec<Point> {
@@ -33,41 +35,39 @@ fn generate_points(n: usize) -> Vec<Point> {
         .collect()
 }
 
-fn bench_segment_write(c: &mut Criterion) {
-    let points = generate_points(10_000);
+fn generate_rows(n: usize) -> MeasurementBatch {
+    let memtable = Memtable::new();
+    memtable.insert_batch(&generate_points(n)).unwrap();
+    memtable.to_record_batches().unwrap().remove(0)
+}
 
-    c.bench_function("segment_write_10K", |b| {
-        b.iter_with_setup(
-            || {
-                let dir = TempDir::new().unwrap();
-                let path = dir.path().join("bench.csx");
-                (dir, path)
-            },
-            |(_dir, path)| {
-                let config = SegmentWriterConfig {
-                    compress: true,
-                    ..Default::default()
-                };
-                let mut writer = SegmentWriter::new(&path, config).unwrap();
-                writer.write_rows(black_box(&points)).unwrap();
-                black_box(writer.finalize().unwrap());
-            },
-        );
-    });
+fn write(path: &std::path::Path, compression_codec: CompressionCodec, rows: &MeasurementBatch) {
+    let config = SegmentWriterConfig {
+        compression_codec,
+        ..Default::default()
+    };
+    let mut writer =
+        SegmentWriter::create(path, config, &rows.measurement, &rows.batch.schema()).unwrap();
+    writer.write(black_box(&rows.batch)).unwrap();
+    black_box(writer.finish().unwrap());
+}
+
+fn bench_segment_write(c: &mut Criterion) {
+    let rows = generate_rows(10_000);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bench.csx");
+    for (name, codec) in [
+        ("segment_write_10K", CompressionCodec::Lz4),
+        ("segment_write_uncompressed_10K", CompressionCodec::None),
+    ] {
+        c.bench_function(name, |b| b.iter(|| write(&path, codec, &rows)));
+    }
 }
 
 fn bench_segment_read(c: &mut Criterion) {
-    let points = generate_points(10_000);
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("bench_read.csx");
-
-    let config = SegmentWriterConfig {
-        compress: true,
-        ..Default::default()
-    };
-    let mut writer = SegmentWriter::new(&path, config).unwrap();
-    writer.write_rows(&points).unwrap();
-    writer.finalize().unwrap();
+    write(&path, CompressionCodec::Lz4, &generate_rows(10_000));
 
     c.bench_function("segment_read_all_10K", |b| {
         b.iter(|| {
@@ -79,38 +79,17 @@ fn bench_segment_read(c: &mut Criterion) {
     c.bench_function("segment_read_column_10K", |b| {
         b.iter(|| {
             let reader = SegmentReader::open(black_box(&path)).unwrap();
-            black_box(reader.read_columns(&["usage"], 0).unwrap());
+            black_box(
+                reader
+                    .read(&SegmentRead {
+                        columns: &["usage"],
+                        ..SegmentRead::default()
+                    })
+                    .unwrap(),
+            );
         });
     });
 }
 
-fn bench_segment_write_uncompressed(c: &mut Criterion) {
-    let points = generate_points(10_000);
-
-    c.bench_function("segment_write_uncompressed_10K", |b| {
-        b.iter_with_setup(
-            || {
-                let dir = TempDir::new().unwrap();
-                let path = dir.path().join("bench.csx");
-                (dir, path)
-            },
-            |(_dir, path)| {
-                let config = SegmentWriterConfig {
-                    compress: false,
-                    ..Default::default()
-                };
-                let mut writer = SegmentWriter::new(&path, config).unwrap();
-                writer.write_rows(black_box(&points)).unwrap();
-                black_box(writer.finalize().unwrap());
-            },
-        );
-    });
-}
-
-criterion_group!(
-    benches,
-    bench_segment_write,
-    bench_segment_read,
-    bench_segment_write_uncompressed,
-);
+criterion_group!(benches, bench_segment_write, bench_segment_read);
 criterion_main!(benches);

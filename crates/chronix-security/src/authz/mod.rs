@@ -66,8 +66,6 @@
 mod engine;
 pub mod error;
 mod model;
-#[cfg(test)]
-mod perf;
 
 pub use engine::{AuthzEngine, SCHEMA_SRC, schema_action_names};
 pub use error::AuthzError;

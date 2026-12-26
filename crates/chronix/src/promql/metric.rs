@@ -50,7 +50,7 @@ pub const VALUE_FIELD: &str = "value";
 /// does not grow three entries per histogram and `{__name__=~".+"}` does not
 /// return the same observations three times over. A name you type works; a
 /// name you browse is the one the data is actually stored under.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ClassicView {
     /// The column itself — a float series, or a histogram the `histogram_*`
     /// family reads.
@@ -73,7 +73,7 @@ const CLASSIC_SUFFIXES: [(&str, ClassicView); 3] = [
 ];
 
 /// One metric: the name PromQL addresses it by, and the column it reads.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MetricRef {
     /// The PromQL metric name — the value of `__name__`.
     pub name: String,

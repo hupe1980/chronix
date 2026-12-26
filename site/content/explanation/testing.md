@@ -25,8 +25,8 @@ no destructors, no flush — in the middle of the work:
 | `restart_invariants` | a clean close replays nothing; a refused write never reappears; a failed flush loses nothing; an orphaned segment is removed at open |
 | `maintenance_interleaving` | flush, compaction, GC, retention and rollups running at once against live writes lose no acknowledged point |
 
-Directories written by the previous format generation are kept as fixtures, and
-every reader must refuse them as a version mismatch — never as corruption.
+Every reader must refuse a file of another format version as a version mismatch,
+never as corruption.
 
 ## Faults on demand
 

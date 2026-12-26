@@ -1,40 +1,28 @@
 //! # Authentication
 //!
-//! Authentication and encryption library for the Chronix time-series database.
+//! - **API keys**: random secrets stored as SHA-256 digests, with a grant and
+//!   an optional expiry
+//! - **JWT**: signature, issuer, audience and expiry, against a configured key
+//!   or the keys an OIDC issuer publishes
+//! - **Encryption at rest**: AES-256-GCM
 //!
-//! ## Features
-//!
-//! - **API key authentication** — Argon2-hashed keys with optional expiry
-//! - **JWT/OIDC authentication** — RS256/HS256 token validation with configurable claims
-//! - **mTLS authentication** — Client certificate identity extraction
-//! - **Encryption at rest** — AES-256-GCM authenticated encryption with key rotation
-//! - **Unified auth context** — Common `AuthContext` across all methods
-//!
-//! ## Architecture
-//!
-//! ```text
-//! Request → AuthMiddleware → [mTLS → JWT → API Key] → AuthContext
-//!                                                       ├── principal
-//!                                                       ├── method
-//!                                                       └── claims
-//! ```
+//! An [`Authenticator`] turns a bearer token into an [`AuthContext`], which
+//! every gate behind it reads.
 
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
 
 pub mod api_key;
+pub mod authenticator;
 pub mod encryption;
 pub mod error;
 pub mod jwt;
-pub mod middleware;
-pub mod mtls;
-pub mod oidc;
-pub mod rotation;
+mod oidc;
 
 /// Fill `dest` from the operating system's random source.
 ///
-/// One definition for every secret this crate generates — nonces, data keys,
-/// API keys and password salts. `rand` 0.10 renamed the OS generator to
+/// One definition for every secret this crate generates — nonces, data keys
+/// and API keys. `rand` 0.10 renamed the OS generator to
 /// `SysRng` and made it fallible, and a failure here means the kernel has no
 /// entropy source: there is no safe fallback, so it panics rather than
 /// returning a key nobody should trust.
@@ -45,11 +33,8 @@ pub(crate) fn fill_random(dest: &mut [u8]) {
         .expect("the operating system random source must be available");
 }
 
-pub use api_key::ApiKeyStore;
+pub use api_key::{ApiKeyEntry, ApiKeyStore, KeyGrant, KeyHash};
+pub use authenticator::{ALL_NAMESPACES, AuthContext, AuthMethod, Authenticator, bearer_token};
 pub use encryption::{EncryptionService, KeyProvider, SecretKey};
 pub use error::AuthError;
-pub use jwt::JwtValidator;
-pub use middleware::{AuthContext, AuthMethod, AuthMiddleware};
-pub use mtls::MtlsValidator;
-pub use oidc::{CachedKey, JwksCache};
-pub use rotation::{RotatingKeyProvider, RotationEvent, RotationPolicy, RotationReason};
+pub use jwt::{JwtConfig, JwtValidator};

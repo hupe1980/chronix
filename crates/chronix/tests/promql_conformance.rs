@@ -1590,3 +1590,122 @@ fn first_over_time_returns_the_oldest_sample_and_keeps_the_name() {
             .contains(&("__name__".to_string(), "data".to_string()))
     );
 }
+
+/// `c` rises by 10 per second and is scraped every 15 s for ten minutes.
+fn steady_counter() -> Arc<Chronix> {
+    let points: Vec<Point> = (0..=40)
+        .map(|i| {
+            Point::new(
+                SeriesKey::new("c", tags! {}).unwrap(),
+                fields! { "value" => (i * 150) as f64 },
+                i * 15 * SEC,
+            )
+            .unwrap()
+        })
+        .collect();
+    db_with(&points)
+}
+
+/// The window a range function extrapolates to is the one that was read:
+/// `@` and `offset` move both, on a range selector and on a subquery.
+#[test]
+fn a_pinned_or_shifted_window_extrapolates_to_its_own_bounds() {
+    let db = steady_counter();
+    let at = 600 * SEC;
+    for (query, per_second) in [
+        ("rate(c[1m] @ 300)", 10.0),
+        ("rate(c[1m] offset 5m)", 10.0),
+        ("rate(c[1m] @ 300 offset 1m)", 10.0),
+        ("rate(c[1m:15s] @ 300)", 10.0),
+        ("rate(c[1m:15s] offset 5m)", 10.0),
+        ("increase(c[1m:15s] @ 300)", 600.0),
+        ("delta(c[1m] @ 300)", 600.0),
+        ("delta(c[1m:15s] offset 5m)", 600.0),
+    ] {
+        let got = one_value(&db, query, at);
+        assert!(
+            (got - per_second).abs() < 1e-6,
+            "{query}: got {got}, want {per_second}"
+        );
+    }
+}
+
+/// `^` binds tighter than a unary sign; `*` does not.
+#[test]
+fn a_unary_minus_applies_after_a_power() {
+    let db = steady_counter();
+    let scalar = |q: &str| match db.promql(q, 600 * SEC).unwrap() {
+        promql::PromQLValue::Scalar(v) => v,
+        other => panic!("{q}: {other:?}"),
+    };
+    assert_eq!(scalar("-2 ^ 2"), -4.0);
+    assert_eq!(scalar("(-2) ^ 2"), 4.0);
+    assert_eq!(scalar("2 ^ -1"), 0.5);
+    assert_eq!(scalar("+2 ^ 2"), 4.0);
+    assert_eq!(scalar("-2 * 3 + 1"), -5.0);
+    assert_eq!(one_value(&db, "-c ^ 2", 15 * SEC), -22_500.0);
+}
+
+/// `{host=""}` selects the series that do not carry the label.
+#[test]
+fn an_empty_equality_matches_the_absent_label() {
+    let point = |tags: std::collections::BTreeMap<String, String>, v: f64| {
+        Point::new(
+            SeriesKey::new("m", tags).unwrap(),
+            fields! { "value" => v },
+            SEC,
+        )
+        .unwrap()
+    };
+    let db = db_with(&[point(tags! { "host" => "a" }, 1.0), point(tags! {}, 2.0)]);
+    assert_eq!(one_value(&db, r#"m{host=""}"#, SEC), 2.0);
+    assert_eq!(one_value(&db, r#"m{host!=""}"#, SEC), 1.0);
+}
+
+/// A scalar expression is a series without labels in a range query.
+#[test]
+fn a_range_query_over_a_scalar_returns_a_point_per_step() {
+    let db = steady_counter();
+    let got = range(&db, "1 + 1", 0, 60 * SEC, 30 * SEC);
+    assert_eq!(got, vec![vec![(0, 2.0), (30 * SEC, 2.0), (60 * SEC, 2.0)]]);
+}
+
+/// A label named in `group_left` comes from the "one" side, and an absent
+/// label there is an absent label in the result.
+#[test]
+fn group_left_removes_an_included_label_the_one_side_lacks() {
+    let point = |m: &str, tags: std::collections::BTreeMap<String, String>| {
+        Point::new(
+            SeriesKey::new(m, tags).unwrap(),
+            fields! { "value" => 1.0 },
+            SEC,
+        )
+        .unwrap()
+    };
+    let db = db_with(&[
+        point("many", tags! { "host" => "a", "dc" => "stale" }),
+        point("one", tags! { "host" => "a" }),
+    ]);
+    for query in [
+        "many * on(host) group_left(dc) one",
+        "one * on(host) group_right(dc) many",
+    ] {
+        let got = instant(&db, query, SEC);
+        assert_eq!(
+            got[0].0,
+            vec![("host".to_string(), "a".to_string())],
+            "{query}"
+        );
+    }
+}
+
+/// Only a selector hands `timestamp()` a scrape time. Everything computed is
+/// computed at the evaluation time.
+#[test]
+fn the_timestamp_of_a_computed_value_is_the_evaluation_time() {
+    let db = steady_counter();
+    let at = 607 * SEC;
+    assert_eq!(one_value(&db, "timestamp(c)", at), 600.0);
+    assert_eq!(one_value(&db, "timestamp(c + 1)", at), 607.0);
+    assert_eq!(one_value(&db, "timestamp(abs(c))", at), 607.0);
+}

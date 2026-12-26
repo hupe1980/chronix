@@ -1,31 +1,11 @@
 //! Parallel batch anomaly detection.
 //!
-//! Provides batch-fit and batch-detect operations across many series using
-//! rayon per-series parallelism, with SIMD-accelerated inner statistics via
-//! the [`CpuEngine`].
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌────────────────────────────────────────┐
-//! │   batch_fit / batch_detect / batch_*   │
-//! │   rayon per-series parallelism (outer) │
-//! ├────────────────────────────────────────┤
-//! │   CpuEngine (inner math)               │
-//! │   batch_z_score for Z-Score detection  │
-//! └────────────────────────────────────────┘
-//! ```
-//!
-//! [`CpuEngine`]: crate::compute::CpuEngine
-
-use std::sync::Arc;
+//! Fits and scores many series at once, one task per series.
 
 use crate::par;
 
-use crate::compute::CpuEngine;
-
 use crate::anomaly::error::AnomalyError;
-use crate::anomaly::traits::{AnomalyDetector, AnomalyScore, DetectorType};
+use crate::anomaly::traits::{AnomalyDetector, AnomalyScore};
 
 /// Fit multiple detectors on multiple series in parallel.
 ///
@@ -81,82 +61,6 @@ pub fn batch_detect<D: AnomalyDetector + Send>(
     results
 }
 
-/// Fit detectors and detect anomalies in one pass across multiple series.
-///
-/// Creates one detector per series via `factory`, fits it, then detects.
-/// Returns `AnomalyScore` vectors per series.
-pub fn batch_fit_detect<D, F>(
-    data: &[(&[i64], &[f64])],
-    factory: F,
-) -> Vec<Result<Vec<AnomalyScore>, AnomalyError>>
-where
-    D: AnomalyDetector + Send,
-    F: Fn() -> D + Sync,
-{
-    let _start = std::time::Instant::now();
-    let results = par::map(data, |(ts, vals)| {
-        let mut det = factory();
-        det.fit(ts, vals)?;
-        det.detect(ts, vals)
-    });
-    metrics::histogram!("chronix_anomaly_batch_fit_detect_duration_seconds")
-        .record(_start.elapsed().as_secs_f64());
-    results
-}
-
-/// Parallel batch Z-Score anomaly detection.
-///
-/// Uses the [`CpuEngine`]'s `batch_z_score` operation which dispatches to
-/// GPU for large batches. This computes raw z-scores on the engine, then maps
-/// them to `AnomalyScore` with sigmoid normalization.
-///
-/// Each series is processed independently via rayon parallelism, with the
-/// z-score computation itself GPU-accelerated for large series.
-///
-/// # GPU Fallback Behaviour
-///
-/// This function **always uses Z-Score** regardless of the caller's
-/// preferred detector type. Other detectors (Modified Z-Score, IQR,
-/// Moving Average Residual, Dynamic Threshold) go through the generic
-/// per-detector path, so this function is a Z-Score-only fast path. For other detector types, use [`batch_detect`] (CPU/rayon)
-/// or [`batch_detect_iqr`] (parallel IQR).
-///
-/// # Arguments
-///
-/// * `engine` — shared CPU compute engine
-/// * `data` — slice of `(timestamps, values)` per series
-/// * `threshold` — z-score threshold for anomaly flagging (default: 3.0 if `None`)
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use chronix_analytics::compute::CpuEngine;
-/// use chronix_analytics::anomaly::batch::batch_detect_zscore;
-/// use std::sync::Arc;
-///
-/// let engine = Arc::new(CpuEngine::new(Default::default()).unwrap());
-/// let data = vec![(&ts[..], &vals[..])];
-/// let results = batch_detect_zscore(&engine, &data, None);
-/// ```
-pub fn batch_detect_zscore(
-    engine: &Arc<CpuEngine>,
-    data: &[(&[i64], &[f64])],
-    threshold: Option<f64>,
-) -> Vec<Result<Vec<AnomalyScore>, AnomalyError>> {
-    let threshold = threshold.unwrap_or(3.0);
-    let _start = std::time::Instant::now();
-
-    let results = par::map(data, |(ts, vals)| {
-        detect_zscore_engine(engine, ts, vals, threshold)
-    });
-
-    metrics::histogram!("chronix_anomaly_batch_detect_zscore_duration_seconds")
-        .record(_start.elapsed().as_secs_f64());
-    metrics::counter!("chronix_anomaly_batch_detect_zscore_series_total")
-        .increment(data.len() as u64);
-    results
-}
-
 /// Parallel batch IQR anomaly detection.
 ///
 /// Uses rayon parallelism with sorted-based IQR computation per series;
@@ -185,61 +89,22 @@ pub fn batch_detect_iqr(
 ///
 /// # Why there is no fast path
 ///
-/// [`batch_detect_zscore`] and [`batch_detect_iqr`] are not faster
-/// implementations of this — they compute a *different* statistic. Both
-/// re-derive the baseline from the series they are scoring and take the
-/// threshold from an argument, so a detector fitted on a healthy window and
-/// pointed at a series that has since shifted by 1000σ flags **nothing**:
-/// relative to itself, the shifted series is ordinary. Dispatching to them
-/// on [`AnomalyDetector::detector_type`] silently discards both the fitted
+/// [`batch_detect_iqr`] is not a faster implementation of this — it
+/// computes a *different* statistic. It re-derives the baseline from the
+/// series it is scoring and takes the threshold from an argument, so a
+/// detector fitted on a healthy window and pointed at a series that has since
+/// shifted by 1000σ flags **nothing**: relative to itself, the shifted series
+/// is ordinary. Dispatching to it on [`AnomalyDetector::detector_type`] silently discards both the fitted
 /// state and the configured threshold.
 ///
 /// Detecting against a stored baseline and detecting against the batch's own
 /// distribution are two different jobs. This function does the first (and is
-/// exactly [`batch_detect`]); [`batch_detect_zscore`] and
-/// [`batch_detect_iqr`] do the second and say so.
+/// exactly [`batch_detect`]); [`batch_detect_iqr`] does the second.
 pub fn batch_detect_auto<D: AnomalyDetector + Send>(
     detectors: &mut [D],
     data: &[(&[i64], &[f64])],
 ) -> Vec<Result<Vec<AnomalyScore>, AnomalyError>> {
     batch_detect(detectors, data)
-}
-
-/// Compute z-score anomaly detection for a single series using the compute engine.
-fn detect_zscore_engine(
-    engine: &Arc<CpuEngine>,
-    timestamps: &[i64],
-    values: &[f64],
-    threshold: f64,
-) -> Result<Vec<AnomalyScore>, AnomalyError> {
-    if values.len() < 2 {
-        return Err(AnomalyError::InsufficientData {
-            min: 2,
-            got: values.len(),
-        });
-    }
-
-    // Dispatch z-score computation to the SIMD compute engine.
-    let z_scores = engine
-        .batch_z_score(values)
-        .map_err(|e| AnomalyError::InvalidInput(format!("compute engine error: {e}")))?;
-
-    let mut scores = Vec::with_capacity(values.len());
-    for (i, (&z, &v)) in z_scores.iter().zip(values.iter()).enumerate() {
-        let abs_z = z.abs();
-        let is_anomaly = abs_z > threshold;
-        scores.push(AnomalyScore {
-            timestamp: timestamps[i],
-            value: v,
-            score: normalize_sigmoid(abs_z, threshold),
-            is_anomaly,
-            method: DetectorType::ZScore,
-            threshold,
-            details: format!("z={abs_z:.4}"),
-        });
-    }
-
-    Ok(scores)
 }
 
 /// Compute IQR anomaly detection for a single series, self-calibrated.
@@ -259,23 +124,11 @@ fn detect_iqr_batch(
     det.detect(timestamps, values)
 }
 
-/// Sigmoid normalization: maps `threshold → ~0.5`, well-above → ~1.0.
-#[inline]
-fn normalize_sigmoid(raw: f64, threshold: f64) -> f64 {
-    let x = (raw - threshold) * 2.0;
-    1.0 / (1.0 + (-x).exp())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::anomaly::iqr::IqrDetector;
     use crate::anomaly::zscore::ZScoreDetector;
-    use crate::compute::ComputeConfig;
-
-    fn make_engine() -> Arc<CpuEngine> {
-        Arc::new(CpuEngine::new(ComputeConfig::default()).unwrap())
-    }
 
     fn make_normal_series(n: usize) -> (Vec<i64>, Vec<f64>) {
         let ts: Vec<i64> = (0..n as i64).map(|i| i * 1_000_000_000).collect();
@@ -341,108 +194,6 @@ mod tests {
         assert!(results[1].as_ref().unwrap()[150].is_anomaly);
     }
 
-    // ── batch_fit_detect ─────────────────────────────────────
-
-    #[test]
-    fn batch_fit_detect_convenience() {
-        let s1 = make_series_with_outliers(200, &[50], 500.0);
-        let s2 = make_normal_series(200);
-        let data: Vec<(&[i64], &[f64])> = vec![(&s1.0, &s1.1), (&s2.0, &s2.1)];
-        let results = batch_fit_detect(&data, || ZScoreDetector::new(None));
-        assert_eq!(results.len(), 2);
-        assert!(results[0].as_ref().unwrap()[50].is_anomaly);
-        // Normal series should have minimal anomalies
-        let anomaly_count = results[1]
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|s| s.is_anomaly)
-            .count();
-        assert!(anomaly_count < 5);
-    }
-
-    // ── batch_detect_zscore ─────────────────────────────────────
-
-    #[test]
-    fn batch_detect_zscore_basic() {
-        let engine = make_engine();
-        let s = make_series_with_outliers(200, &[50, 150], 500.0);
-        let data: Vec<(&[i64], &[f64])> = vec![(&s.0, &s.1)];
-        let results = batch_detect_zscore(&engine, &data, Some(3.0));
-        assert_eq!(results.len(), 1);
-        let scores = results[0].as_ref().unwrap();
-        assert!(scores[50].is_anomaly);
-        assert!(scores[150].is_anomaly);
-    }
-
-    #[test]
-    fn batch_detect_zscore_multiple_series() {
-        let engine = make_engine();
-        let s1 = make_series_with_outliers(100, &[10], 1000.0);
-        let s2 = make_normal_series(100);
-        let s3 = make_series_with_outliers(100, &[90], -1000.0);
-        let data: Vec<(&[i64], &[f64])> = vec![(&s1.0, &s1.1), (&s2.0, &s2.1), (&s3.0, &s3.1)];
-        let results = batch_detect_zscore(&engine, &data, None);
-        assert_eq!(results.len(), 3);
-        assert!(results[0].as_ref().unwrap()[10].is_anomaly);
-        // Normal series
-        let normal_anomalies = results[1]
-            .as_ref()
-            .unwrap()
-            .iter()
-            .filter(|s| s.is_anomaly)
-            .count();
-        assert!(normal_anomalies < 5);
-        assert!(results[2].as_ref().unwrap()[90].is_anomaly);
-    }
-
-    #[test]
-    fn batch_detect_zscore_matches_cpu_zscore() {
-        let engine = make_engine();
-        let s = make_series_with_outliers(200, &[50], 500.0);
-        let threshold = 3.0;
-
-        // GPU path
-        let gpu_results = batch_detect_zscore(&engine, &[(&s.0, &s.1)], Some(threshold));
-        let gpu_scores = gpu_results[0].as_ref().unwrap();
-
-        // CPU path (via ZScoreDetector)
-        let mut det = ZScoreDetector::new(Some(threshold));
-        det.fit(&s.0, &s.1).unwrap();
-        let cpu_scores = det.detect(&s.0, &s.1).unwrap();
-
-        // Anomaly flags should match
-        for (i, (g, c)) in gpu_scores.iter().zip(cpu_scores.iter()).enumerate() {
-            assert_eq!(
-                g.is_anomaly, c.is_anomaly,
-                "anomaly flag mismatch at index {i}: gpu={} cpu={}",
-                g.is_anomaly, c.is_anomaly
-            );
-        }
-    }
-
-    #[test]
-    fn batch_detect_zscore_insufficient_data() {
-        let engine = make_engine();
-        let data: Vec<(&[i64], &[f64])> = vec![(&[0], &[1.0])];
-        let results = batch_detect_zscore(&engine, &data, None);
-        assert!(results[0].is_err());
-    }
-
-    #[test]
-    fn batch_detect_zscore_constant_series() {
-        let engine = make_engine();
-        let ts: Vec<i64> = (0..50).map(|i| i * 1_000_000_000).collect();
-        let vals = vec![42.0; 50];
-        let data: Vec<(&[i64], &[f64])> = vec![(&ts, &vals)];
-        let results = batch_detect_zscore(&engine, &data, None);
-        let scores = results[0].as_ref().unwrap();
-        // All z-scores should be 0 for constant series → no anomalies
-        for s in scores {
-            assert!(!s.is_anomaly);
-        }
-    }
-
     // ── batch_detect_iqr ─────────────────────────────────────
 
     #[test]
@@ -496,11 +247,8 @@ mod tests {
 
     #[test]
     fn metrics_no_panic() {
-        let engine = make_engine();
         let s = make_normal_series(50);
         let data: Vec<(&[i64], &[f64])> = vec![(&s.0, &s.1)];
-        let _ = batch_detect_zscore(&engine, &data, None);
         let _ = batch_detect_iqr(&data, None);
-        let _ = batch_fit_detect(&data, || ZScoreDetector::new(None));
     }
 }

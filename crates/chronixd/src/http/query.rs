@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use chronix::prelude::*;
 
 use crate::error::ServerError;
-use crate::namespace::NamespaceContext;
 
 use super::types::{AppState, NAMESPACE_TAG, TimeRangeRequest, arrow_value_to_json};
 
@@ -122,7 +121,7 @@ fn scan_plan(
 
     builder
         .build()
-        .map_err(|e| chronix::DbError::Internal(format!("query build error: {e}")))
+        .map_err(|e| chronix::DbError::InvalidRequest(e.to_string()))
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────
@@ -130,15 +129,14 @@ fn scan_plan(
 /// `POST /api/v1/chronix/query` — query time-series data.
 pub async fn query_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Json(body): Json<QueryRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     let db = state.db.clone();
     let measurement = body.measurement.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
-    // Check measurement exists
-    if db.schema(&measurement).is_none() {
+    if !db.has_measurement_in(scope.as_deref(), &measurement) {
         return Err(ServerError::NotFound(measurement));
     }
 
@@ -162,7 +160,7 @@ pub async fn query_handler(
         )));
     }
 
-    let result = tokio::task::spawn_blocking(move || {
+    let work = move || {
         let plan = scan_plan(&db, scope.as_deref(), &body)?;
 
         // Apply offset + limit incrementally: skip `offset` rows without
@@ -206,11 +204,14 @@ pub async fn query_handler(
             }
         }
 
-        Ok::<_, chronix::DbError>(rows)
-    })
-    .await
-    .map_err(|e| ServerError::Internal(e.to_string()))?
-    .map_err(ServerError::Db)?;
+        Ok(rows)
+    };
+    let result = state
+        .query_limits()
+        .blocking("server.sql_query_timeout_secs", move || {
+            work().map_err(ServerError::Db)
+        })
+        .await?;
 
     if ceiling > 0 && result.len() > ceiling {
         metrics::counter!("chronix_sql_results_truncated_total").increment(1);
@@ -254,7 +255,7 @@ fn sql_plan_error(
 /// 2. Otherwise ask [`is_caller_error`], whose match has **no catch-all**, so
 ///    a DataFusion release that adds a variant breaks this build rather than
 ///    quietly answering `500`.
-fn sql_execution_error(e: datafusion::error::DataFusionError) -> ServerError {
+pub(crate) fn sql_execution_error(e: datafusion::error::DataFusionError) -> ServerError {
     match recover_db_error(e) {
         Ok(db) => ServerError::Db(db),
         Err(e) if is_caller_error(&e) => ServerError::BadRequest(format!("SQL error: {e}")),
@@ -354,7 +355,7 @@ fn is_caller_error(e: &datafusion::error::DataFusionError) -> bool {
 /// `POST /api/v1/chronix/sql` — execute a read-only SQL query.
 pub async fn sql_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Json(body): Json<SqlRequest>,
 ) -> Result<Json<SqlResponse>, ServerError> {
     let sql = body.query;
@@ -362,7 +363,7 @@ pub async fn sql_handler(
     // The namespace scopes the tables, not just the plan cache: a context built
     // for one namespace exposes tables that carry a mandatory filter, so no SQL
     // text can reach another tenant's rows.
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let ctx = state.sql_ctx(scope.as_deref());
 
     // Check SQL plan cache before parsing.
@@ -429,118 +430,51 @@ pub async fn sql_handler(
     chronix::sql::verify_read_only(df.logical_plan())
         .map_err(|e| ServerError::BadRequest(format!("SQL error: {e}")))?;
 
-    // Enforce query timeout (default: 30 s).
-    // Uses execute_stream() for incremental processing — no excess data
-    // is materialised beyond the max_rows limit.
-    use futures::StreamExt;
-    let timeout_secs = state.config.server.sql_query_timeout_secs;
-    // Held until this function returns, which is when the stream — and the
-    // DataFusion execution under it — is dropped.
-    let _slot = state
-        .query_slots
-        .acquire(std::time::Duration::from_secs(timeout_secs))
-        .await?;
-    let stream_future = df.execute_stream();
-    let mut stream = if timeout_secs > 0 {
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), stream_future)
-            .await
-            .map_err(|_| ServerError::QueryTimeout {
-                timeout: std::time::Duration::from_secs(timeout_secs),
-                setting: "server.sql_query_timeout_secs",
-            })?
-            .map_err(sql_execution_error)?
-    } else {
-        stream_future.await.map_err(sql_execution_error)?
-    };
-
-    let mut columns = Vec::new();
+    let result = state.query_limits().sql(df).await?;
+    let columns = result
+        .schema
+        .fields()
+        .iter()
+        .map(|field| SqlColumn {
+            name: field.name().clone(),
+            data_type: field.data_type().to_string(),
+        })
+        .collect();
     let mut rows = Vec::new();
-    let mut row_count = 0;
-    let max_rows = state.config.server.sql_max_rows;
-
-    // Build column metadata from the stream schema.
-    {
-        let schema = stream.schema();
-        for field in schema.fields() {
-            columns.push(SqlColumn {
-                name: field.name().clone(),
-                data_type: format!("{}", field.data_type()),
-            });
-        }
-    }
-
-    // Consume batches incrementally, respecting max_rows with early termination.
-    // The deadline covers the entire batch consumption loop, not just
-    // stream creation. Dropping the stream on timeout cancels the DataFusion
-    // execution underneath.
-    let deadline = if timeout_secs > 0 {
-        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
-    } else {
-        None
-    };
-    let mut truncated = false;
-    while let Some(batch_result) = {
-        if let Some(dl) = deadline {
-            match tokio::time::timeout_at(dl, stream.next()).await {
-                Ok(v) => v,
-                Err(_) => {
-                    // Dropping the stream cancels the DataFusion execution
-                    // underneath, so this deadline really does stop the work.
-                    return Err(ServerError::QueryTimeout {
-                        timeout: std::time::Duration::from_secs(timeout_secs),
-                        setting: "server.sql_query_timeout_secs",
-                    });
-                }
-            }
-        } else {
-            stream.next().await
-        }
-    } {
-        let batch = batch_result.map_err(sql_execution_error)?;
-        for row_idx in 0..batch.num_rows() {
-            if row_count >= max_rows {
-                tracing::warn!(max_rows, "SQL result truncated to max_rows limit");
-                truncated = true;
-                break;
-            }
-            let mut row = Vec::with_capacity(batch.num_columns());
-            for col_idx in 0..batch.num_columns() {
-                row.push(arrow_value_to_json(batch.column(col_idx), row_idx));
-            }
-            rows.push(row);
-            row_count += 1;
-        }
-        if truncated {
-            break;
+    for batch in &result.batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| arrow_value_to_json(column, row))
+                    .collect(),
+            );
         }
     }
 
     metrics::counter!("chronix_sql_queries_total").increment(1);
-    if truncated {
-        metrics::counter!("chronix_sql_results_truncated_total").increment(1);
-    }
     Ok(Json(SqlResponse {
         columns,
+        row_count: rows.len(),
         rows,
-        row_count,
-        truncated,
+        truncated: result.truncated,
     }))
 }
 
 /// `POST /api/v1/chronix/query/explain` — return the query plan without running it.
 pub async fn query_explain_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Json(body): Json<QueryRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
     let db = state.db.clone();
     let measurement = body.measurement.clone();
     // The same scope `query_handler` uses, so the plan described is the plan
     // that would run.
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
-    // Check measurement exists
-    if db.schema(&measurement).is_none() {
+    if !db.has_measurement_in(scope.as_deref(), &measurement) {
         return Err(ServerError::NotFound(measurement));
     }
 
@@ -761,16 +695,12 @@ fn query_plan_to_json(plan: &QueryPlan) -> serde_json::Value {
             source,
             functions,
             group_by,
-            estimated_cardinality,
         } => {
             let fns: Vec<String> = functions.iter().map(|f| format!("{f:?}")).collect();
-            let strategy = chronix_query::aggregate::choose_strategy(*estimated_cardinality);
             serde_json::json!({
                 "node": "Aggregate",
                 "functions": fns,
                 "group_by": group_by,
-                "estimated_cardinality": estimated_cardinality,
-                "strategy": format!("{strategy:?}"),
                 "source": query_plan_to_json(source),
             })
         }

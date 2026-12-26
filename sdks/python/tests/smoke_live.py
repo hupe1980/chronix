@@ -8,7 +8,7 @@ script proves it agrees with the server.
 
 Run it against an already-running `chronixd`:
 
-    CHRONIX_URL=http://127.0.0.1:4242 python tests/smoke_live.py
+    CHRONIX_URL=http://127.0.0.1:8086 python tests/smoke_live.py
 
 It is not collected by pytest (the filename does not start with `test_`);
 CI starts a server and invokes it directly.
@@ -25,7 +25,7 @@ import time
 
 from chronix_client import ChronixClient, Point, TimeRange
 
-URL = os.environ.get("CHRONIX_URL", "http://127.0.0.1:4242")
+URL = os.environ.get("CHRONIX_URL", "http://127.0.0.1:8086")
 MEASUREMENT = "sdk_smoke"
 
 

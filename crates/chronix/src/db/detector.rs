@@ -142,12 +142,11 @@ impl super::Chronix {
             return Some(0);
         }
         let state: crate::detector::DetectorState = postcard::from_bytes(state).ok()?;
-        let min = f64::from(declaration.min_samples);
         let warming = state
             .series
             .values()
             .flat_map(|b| &b.slots)
-            .filter(|w| w.weight > 0.0 && w.weight < min)
+            .filter(|w| w.samples > 0 && w.samples < declaration.min_samples)
             .count();
         Some(warming as u64)
     }

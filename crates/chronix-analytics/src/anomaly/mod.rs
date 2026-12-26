@@ -20,9 +20,7 @@
 //!
 //! The [`batch`] module provides parallel batch detection:
 //!
-//! - [`batch::batch_detect_zscore`] — SIMD-accelerated Z-Score across many series
 //! - [`batch::batch_detect_iqr`] — parallel IQR detection
-//! - [`batch::batch_fit_detect`] — fit-and-detect in one pass
 //!
 //! ## Persistence
 //!
@@ -45,7 +43,7 @@ mod storage;
 mod traits;
 mod zscore;
 
-pub use batch::{batch_detect, batch_detect_iqr, batch_detect_zscore, batch_fit, batch_fit_detect};
+pub use batch::{batch_detect, batch_detect_iqr, batch_fit};
 pub use cusum::CusumDetector;
 pub use dynamic_threshold::DynamicThresholdDetector;
 pub use error::AnomalyError;

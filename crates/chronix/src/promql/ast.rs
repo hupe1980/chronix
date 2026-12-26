@@ -188,7 +188,7 @@ fn float_to_i64_safe(v: f64) -> i64 {
 }
 
 /// A label matcher.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LabelMatcher {
     /// Label name.
     pub name: String,
@@ -226,7 +226,7 @@ impl LabelMatcher {
 }
 
 /// Match operator for label matchers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MatchOp {
     /// `=`
     Equal,

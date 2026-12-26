@@ -40,12 +40,15 @@ pub struct Welford {
     pub mean: f64,
     /// Running sum of squared deviations from the mean.
     pub m2: f64,
+    /// Values folded in, whatever has been forgotten of them since.
+    pub samples: u32,
 }
 
 impl Welford {
     /// Fold one value in, after decaying the existing state by `decay`
     /// (`1.0` = no forgetting).
     pub fn update(&mut self, x: f64, decay: f64) {
+        self.samples = self.samples.saturating_add(1);
         self.weight = self.weight * decay + 1.0;
         self.m2 *= decay;
         let delta = x - self.mean;
@@ -117,7 +120,7 @@ pub struct ScoringRule {
     pub zscore: Option<f64>,
     /// CUSUM `(k, h)` in units of the slot's standard deviation.
     pub cusum: Option<(f64, f64)>,
-    /// Effective samples a slot needs before anything in it is scored.
+    /// Samples a slot needs before anything in it is scored.
     pub min_samples: f64,
 }
 
@@ -174,9 +177,10 @@ impl SeasonalBaseline {
     /// Score `x` in `slot` during `period`, then fold it into the baseline.
     ///
     /// `half_life` is in periods: the weight of what a slot learned halves
-    /// every `half_life` periods it is revisited. Returns `None` while the
-    /// slot is warming up — fewer than `rule.min_samples` effective samples —
-    /// in which case the point is still folded in.
+    /// every `half_life` periods. Returns `None` while the slot is warming up
+    /// (fewer than `rule.min_samples` samples), in which case the point is
+    /// still folded in. A slot left alone until less than half a sample's
+    /// weight remains has forgotten what it knew and starts over.
     pub fn score(
         &mut self,
         slot: usize,
@@ -198,9 +202,12 @@ impl SeasonalBaseline {
             _ => 1.0,
         };
         self.last_period[slot] = period;
+        if self.slots[slot].weight * decay < 0.5 {
+            self.slots[slot] = Welford::default();
+        }
         let state = self.slots[slot];
 
-        if state.weight < rule.min_samples {
+        if f64::from(state.samples) < rule.min_samples {
             self.slots[slot].update(x, decay);
             return None;
         }
@@ -281,6 +288,39 @@ mod tests {
         assert!(b.score(0, 1, 11.0, &rule(), None).is_none());
         assert!(b.score(0, 2, 9.0, &rule(), None).is_none());
         assert!(b.score(0, 3, 10.0, &rule(), None).is_some());
+    }
+
+    /// Forgetting bounds the weight of a slot (2 for a half-life of one
+    /// period), not the number of samples it has seen.
+    #[test]
+    fn a_short_half_life_still_warms_up() {
+        let mut b = SeasonalBaseline::default();
+        for p in 0..3 {
+            assert!(b.score(0, p, 10.0 + p as f64, &rule(), Some(1)).is_none());
+        }
+        for p in 3..20 {
+            let x = 10.0 + (p % 3) as f64;
+            assert!(b.score(0, p, x, &rule(), Some(1)).is_some(), "period {p}");
+        }
+        // Three samples of one period are three samples.
+        let mut b = SeasonalBaseline::default();
+        for x in [10.0, 11.0, 12.0] {
+            assert!(b.score(0, 0, x, &rule(), Some(1)).is_none());
+        }
+        assert!(b.score(0, 0, 11.0, &rule(), Some(1)).is_some());
+    }
+
+    /// After a gap in which a slot forgot what it knew, it learns again.
+    #[test]
+    fn a_forgotten_slot_warms_up_again() {
+        let mut b = SeasonalBaseline::default();
+        for p in 0..10 {
+            b.score(0, p, 10.0 + (p % 3) as f64, &rule(), Some(1));
+        }
+        for p in 100..103 {
+            assert!(b.score(0, p, 50.0 + p as f64, &rule(), Some(1)).is_none());
+        }
+        assert!(b.score(0, 103, 152.0, &rule(), Some(1)).is_some());
     }
 
     #[test]

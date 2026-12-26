@@ -238,6 +238,130 @@ fn render_selector(metric: Option<&str>, matchers: &[&LabelMatcher]) -> String {
     }
 }
 
+// ── The expression tree, for `promql_explain` ──────────────────────────────
+
+/// A PromQL query as a tree of sub-expressions, from
+/// [`Chronix::promql_explain`](crate::Chronix::promql_explain).
+#[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
+pub struct PromqlExplain {
+    /// The root expression.
+    pub tree: ExplainNode,
+}
+
+/// One sub-expression of a PromQL query.
+///
+/// With `analyze`, each node is evaluated on its own over the query's window
+/// and reports what it produced — the question "which step lost my series?"
+/// answered by reading down the tree.
+#[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
+pub struct ExplainNode {
+    /// What the node is: `selector`, `range selector`, a function or
+    /// aggregation name, an operator, `number`, `subquery`.
+    pub node: String,
+    /// The sub-expression as PromQL.
+    pub text: String,
+    /// Series the node outputs (`analyze` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<usize>,
+    /// Samples across those series (`analyze` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub samples: Option<usize>,
+    /// Why the node could not be evaluated alone (`analyze` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The node's operands, in the order they are written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ExplainNode>,
+}
+
+/// Evaluates one node of the tree on its own.
+type NodeEval<'a> = &'a dyn Fn(&Expr) -> Result<crate::promql::PromQLValue, String>;
+
+/// The tree for `expr`; with `analyze`, every node evaluated through
+/// `evaluator` — the instant `params`, or `range` when given. A range-vector
+/// node has no value per step, so it is read at the instant `params`.
+///
+/// The evaluator decides scope and bounds: a server passes one restricted to
+/// the caller's namespace, with its series, memory and deadline limits.
+#[must_use]
+pub fn explain_tree(
+    evaluator: &crate::promql::PromQLEvaluator,
+    expr: &Expr,
+    params: &crate::promql::eval::QueryParams,
+    range: Option<&crate::promql::eval::QueryParams>,
+    analyze: bool,
+) -> PromqlExplain {
+    let eval = |e: &Expr| {
+        let range_vector = matches!(e, Expr::MatrixSelector { .. } | Expr::Subquery { .. });
+        match range {
+            Some(r) if !range_vector => evaluator.range(e, r),
+            _ => evaluator.instant(e, params),
+        }
+        .map_err(|err| err.0)
+    };
+    let eval: Option<NodeEval<'_>> = if analyze { Some(&eval) } else { None };
+    PromqlExplain {
+        tree: tree(expr, eval),
+    }
+}
+
+/// Build the tree for `expr`. With `eval`, every node is evaluated through it.
+fn tree(expr: &Expr, eval: Option<NodeEval<'_>>) -> ExplainNode {
+    // Parentheses are syntax, not a step: show what they hold.
+    if let Expr::Paren(inner) = expr {
+        return tree(inner, eval);
+    }
+    let (node, children): (String, Vec<&Expr>) = match expr {
+        Expr::NumberLiteral(_) => ("number".into(), vec![]),
+        Expr::StringLiteral(_) => ("string".into(), vec![]),
+        Expr::VectorSelector { .. } => ("selector".into(), vec![]),
+        Expr::MatrixSelector { .. } => ("range selector".into(), vec![]),
+        Expr::Call { func, args } => (func.clone(), args.iter().collect()),
+        Expr::Aggregation {
+            op, expr, param, ..
+        } => (
+            op.to_string(),
+            param
+                .iter()
+                .map(AsRef::as_ref)
+                .chain([expr.as_ref()])
+                .collect(),
+        ),
+        Expr::BinaryExpr { op, lhs, rhs, .. } => (op.to_string(), vec![lhs, rhs]),
+        Expr::UnaryExpr { expr, .. } => ("-".into(), vec![expr]),
+        Expr::Subquery { expr, .. } => ("subquery".into(), vec![expr]),
+        Expr::Paren(_) => unreachable!("handled above"),
+    };
+    let mut out = ExplainNode {
+        node,
+        text: expr.to_string(),
+        series: None,
+        samples: None,
+        error: None,
+        children: children.into_iter().map(|c| tree(c, eval)).collect(),
+    };
+    if let Some(eval) = eval
+        && !matches!(expr, Expr::StringLiteral(_))
+    {
+        use crate::promql::PromQLValue as V;
+        match eval(expr) {
+            Ok(V::Vector(s) | V::Matrix(s)) => {
+                out.samples = Some(s.iter().map(|x| x.samples.len() + x.histograms.len()).sum());
+                out.series = Some(s.len());
+            }
+            Ok(V::Scalar(_)) => {
+                out.series = Some(1);
+                out.samples = Some(1);
+            }
+            Ok(V::String(_)) => {}
+            Err(e) => out.error = Some(e),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,128 +479,4 @@ mod tests {
             ]
         );
     }
-}
-
-// ── The expression tree, for `promql_explain` ──────────────────────────────
-
-/// A PromQL query as a tree of sub-expressions, from
-/// [`Chronix::promql_explain`](crate::Chronix::promql_explain).
-#[derive(Debug, Clone, serde::Serialize)]
-#[non_exhaustive]
-pub struct PromqlExplain {
-    /// The root expression.
-    pub tree: ExplainNode,
-}
-
-/// One sub-expression of a PromQL query.
-///
-/// With `analyze`, each node is evaluated on its own over the query's window
-/// and reports what it produced — the question "which step lost my series?"
-/// answered by reading down the tree.
-#[derive(Debug, Clone, serde::Serialize)]
-#[non_exhaustive]
-pub struct ExplainNode {
-    /// What the node is: `selector`, `range selector`, a function or
-    /// aggregation name, an operator, `number`, `subquery`.
-    pub node: String,
-    /// The sub-expression as PromQL.
-    pub text: String,
-    /// Series the node outputs (`analyze` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub series: Option<usize>,
-    /// Samples across those series (`analyze` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub samples: Option<usize>,
-    /// Why the node could not be evaluated alone (`analyze` only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    /// The node's operands, in the order they are written.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<ExplainNode>,
-}
-
-/// Evaluates one node of the tree on its own.
-type NodeEval<'a> = &'a dyn Fn(&Expr) -> Result<crate::promql::PromQLValue, String>;
-
-/// The tree for `expr`; with `analyze`, every node evaluated through
-/// `evaluator` — the instant `params`, or `range` when given. A range-vector
-/// node has no value per step, so it is read at the instant `params`.
-///
-/// The evaluator decides scope and bounds: a server passes one restricted to
-/// the caller's namespace, with its series, memory and deadline limits.
-#[must_use]
-pub fn explain_tree(
-    evaluator: &crate::promql::PromQLEvaluator,
-    expr: &Expr,
-    params: &crate::promql::eval::QueryParams,
-    range: Option<&crate::promql::eval::QueryParams>,
-    analyze: bool,
-) -> PromqlExplain {
-    let eval = |e: &Expr| {
-        let range_vector = matches!(e, Expr::MatrixSelector { .. } | Expr::Subquery { .. });
-        match range {
-            Some(r) if !range_vector => evaluator.range_query(e, r),
-            _ => evaluator.instant_query(e, params),
-        }
-        .map_err(|err| err.0)
-    };
-    let eval: Option<NodeEval<'_>> = if analyze { Some(&eval) } else { None };
-    PromqlExplain {
-        tree: tree(expr, eval),
-    }
-}
-
-/// Build the tree for `expr`. With `eval`, every node is evaluated through it.
-fn tree(expr: &Expr, eval: Option<NodeEval<'_>>) -> ExplainNode {
-    // Parentheses are syntax, not a step: show what they hold.
-    if let Expr::Paren(inner) = expr {
-        return tree(inner, eval);
-    }
-    let (node, children): (String, Vec<&Expr>) = match expr {
-        Expr::NumberLiteral(_) => ("number".into(), vec![]),
-        Expr::StringLiteral(_) => ("string".into(), vec![]),
-        Expr::VectorSelector { .. } => ("selector".into(), vec![]),
-        Expr::MatrixSelector { .. } => ("range selector".into(), vec![]),
-        Expr::Call { func, args } => (func.clone(), args.iter().collect()),
-        Expr::Aggregation {
-            op, expr, param, ..
-        } => (
-            op.to_string(),
-            param
-                .iter()
-                .map(AsRef::as_ref)
-                .chain([expr.as_ref()])
-                .collect(),
-        ),
-        Expr::BinaryExpr { op, lhs, rhs, .. } => (op.to_string(), vec![lhs, rhs]),
-        Expr::UnaryExpr { expr, .. } => ("-".into(), vec![expr]),
-        Expr::Subquery { expr, .. } => ("subquery".into(), vec![expr]),
-        Expr::Paren(_) => unreachable!("handled above"),
-    };
-    let mut out = ExplainNode {
-        node,
-        text: expr.to_string(),
-        series: None,
-        samples: None,
-        error: None,
-        children: children.into_iter().map(|c| tree(c, eval)).collect(),
-    };
-    if let Some(eval) = eval
-        && !matches!(expr, Expr::StringLiteral(_))
-    {
-        use crate::promql::PromQLValue as V;
-        match eval(expr) {
-            Ok(V::Vector(s) | V::Matrix(s)) => {
-                out.samples = Some(s.iter().map(|x| x.samples.len() + x.histograms.len()).sum());
-                out.series = Some(s.len());
-            }
-            Ok(V::Scalar(_)) => {
-                out.series = Some(1);
-                out.samples = Some(1);
-            }
-            Ok(V::String(_)) => {}
-            Err(e) => out.error = Some(e),
-        }
-    }
-    out
 }

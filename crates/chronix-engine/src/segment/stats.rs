@@ -11,9 +11,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::segment::error::{Result, SegmentError};
-use crate::segment::to_array;
-
 /// Convert an `f64` to an `i64` that preserves total ordering.
 ///
 /// IEEE 754 doubles are sign-magnitude, which means positive values sort
@@ -74,7 +71,8 @@ pub struct ColumnStats {
     /// Avoids the 2^53 precision loss of the f64 `sum` field.  Set to
     /// zero for float and non-numeric columns.
     pub sum_i128: i128,
-    /// Number of distinct values (for string/tag columns, 0 for others).
+    /// Number of distinct values of a tag column; 0 for the others, where it
+    /// is not counted.
     pub distinct_count: u32,
 }
 
@@ -185,67 +183,11 @@ impl ColumnStats {
     pub fn record_null(&mut self) {
         self.null_count += 1;
     }
-
-    /// Serialize stats to bytes (fixed 60-byte layout).
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(76);
-        buf.extend_from_slice(&self.min_value.to_le_bytes());
-        buf.extend_from_slice(&self.max_value.to_le_bytes());
-        buf.extend_from_slice(&self.min_value_u64.to_le_bytes());
-        buf.extend_from_slice(&self.max_value_u64.to_le_bytes());
-        buf.extend_from_slice(&self.null_count.to_le_bytes());
-        buf.extend_from_slice(&self.value_count.to_le_bytes());
-        buf.extend_from_slice(&self.sum.to_le_bytes());
-        buf.extend_from_slice(&self.sum_i128.to_le_bytes());
-        buf.extend_from_slice(&self.distinct_count.to_le_bytes());
-        buf
-    }
-
-    /// Deserialize stats from bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `data` is shorter than 60 bytes.
-    pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        if data.len() < 76 {
-            return Err(SegmentError::CorruptFile {
-                detail: format!("ColumnStats requires 76 bytes, got {}", data.len()),
-            });
-        }
-        Ok(Self {
-            min_value: i64::from_le_bytes(to_array!(data[0..8], "stats min_value")?),
-            max_value: i64::from_le_bytes(to_array!(data[8..16], "stats max_value")?),
-            min_value_u64: u64::from_le_bytes(to_array!(data[16..24], "stats min_value_u64")?),
-            max_value_u64: u64::from_le_bytes(to_array!(data[24..32], "stats max_value_u64")?),
-            null_count: u64::from_le_bytes(to_array!(data[32..40], "stats null_count")?),
-            value_count: u64::from_le_bytes(to_array!(data[40..48], "stats value_count")?),
-            sum: f64::from_le_bytes(to_array!(data[48..56], "stats sum")?),
-            sum_i128: i128::from_le_bytes(to_array!(data[56..72], "stats sum_i128")?),
-            distinct_count: u32::from_le_bytes(to_array!(data[72..76], "stats distinct_count")?),
-        })
-    }
 }
-
-/// Size of serialized [`ColumnStats`] in bytes.
-pub const COLUMN_STATS_SIZE: usize = 76;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stats_roundtrip() {
-        let mut stats = ColumnStats::empty();
-        stats.update_i64(10);
-        stats.update_i64(20);
-        stats.update_i64(30);
-
-        let bytes = stats.to_bytes();
-        assert_eq!(bytes.len(), COLUMN_STATS_SIZE);
-        let recovered = ColumnStats::from_bytes(&bytes).unwrap();
-        assert_eq!(stats, recovered);
-    }
 
     #[test]
     fn stats_i64_tracking() {
@@ -347,11 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn stats_from_bytes_too_short() {
-        assert!(ColumnStats::from_bytes(&[0u8; 10]).is_err());
-    }
-
-    #[test]
     fn stats_null_tracking() {
         let mut stats = ColumnStats::empty();
         stats.update_i64(42);
@@ -414,24 +351,5 @@ mod tests {
         assert!(max_f.is_infinite() && max_f.is_sign_positive());
         // Infinities are not finite, should not contribute to sum
         assert!(stats.sum.abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn stats_i128_precision_beyond_f64() {
-        // i64 values above 2^53 lose precision when cast to f64.
-        // sum_i128 must preserve exact precision.
-        let mut stats = ColumnStats::empty();
-        let big: i64 = (1_i64 << 53) + 1; // 9_007_199_254_740_993
-        stats.update_i64(big);
-        stats.update_i64(big);
-
-        // f64 sum may have lost precision
-        let expected_i128 = 2 * (big as i128);
-        assert_eq!(stats.sum_i128, expected_i128);
-
-        // Roundtrip through serialization
-        let bytes = stats.to_bytes();
-        let recovered = ColumnStats::from_bytes(&bytes).unwrap();
-        assert_eq!(recovered.sum_i128, expected_i128);
     }
 }

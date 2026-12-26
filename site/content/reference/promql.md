@@ -282,12 +282,33 @@ a Unix timestamp in seconds and answer in **UTC**, so `hour() < 9` means the
 same thing wherever the server runs. Called with no argument they use
 `vector(time())`, and all of them drop `__name__`.
 
-The native-histogram family — `histogram_count`, `histogram_sum`,
-`histogram_avg`, `histogram_stddev`, `histogram_stdvar` and
-`histogram_fraction` — reads a stored distribution, and `histogram_quantile`
-dispatches: a series carrying native histograms answers from its own buckets,
-a classic `le`-bucketed one takes the original path. The rest refuse a float
-series **by name** — `histogram_count` of a gauge is not the gauge.
+### Native histograms
+
+A native histogram is one sample holding a whole distribution. Rates and sums
+of one are histograms again, so the usual percentile needs no `le` label:
+
+```promql
+histogram_quantile(0.99, sum(rate(http_latency[5m])))
+```
+
+| Works on a histogram | |
+|---|---|
+| Read a number out of it | `histogram_quantile`, `histogram_fraction`, `histogram_count`, `histogram_sum`, `histogram_avg`, `histogram_stddev`, `histogram_stdvar` |
+| Over a range | `rate`, `irate`, `increase`, `delta`, `idelta`, `resets`, `changes`, and the `sum`, `avg`, `first`, `last`, `count` and `present` forms of `_over_time` |
+| Aggregate | `sum`, `avg`, `count`, `group` |
+| Combine | `+` and `-` of two histograms, `==` and `!=`, `*` and `/` by a number |
+
+Exponential histograms of different resolutions are combined at the coarser
+one. Custom-bucket histograms combine only when their boundaries are equal. Everything else is
+defined for numbers and leaves a histogram out of the result: `max` of a
+histogram is no series, and a group mixing numbers and histograms has no `sum`.
+`histogram_quantile` also reads classic `le` buckets; the other `histogram_*`
+functions refuse a float series.
+
+In a response, a histogram stands under `histogram` or `histograms`, where a
+number stands under `value` or `values`, in Prometheus's format.
+
+#### Classic names
 
 A stored native histogram also answers the **classic** names — `foo_bucket`
 with cumulative counts ending at `le="+Inf"`, `foo_count` and `foo_sum` — so a
@@ -333,166 +354,50 @@ curl http://localhost:8086/api/v1/label/__name__/values
 curl http://localhost:8086/api/v1/label/host/values
 ```
 
-**Response Format:**
-
-All PromQL endpoints return the standard Prometheus response envelope:
+### Response
 
 ```json
 {
   "status": "success",
   "data": {
-    "resultType": "vector|matrix|scalar|string|labels|series|metadata",
-    "result": [...]
+    "resultType": "vector",
+    "result": [{"metric": {"__name__": "cpu_usage", "host": "srv1"}, "value": [1700000000, "72.5"]}]
   }
 }
 ```
 
----
+`resultType` is `vector`, `scalar` or `string` for an instant query and
+`matrix` for a range query. Values are strings, as in Prometheus, so `NaN`,
+`+Inf` and `-Inf` survive. A range query over a scalar expression returns one
+series without labels.
 
-## PromQL Engine
+### How `rate` extrapolates
 
-Chronix includes a built-in PromQL parser and evaluator for Prometheus
-compatibility.
+`rate`, `increase` and `delta` follow Prometheus exactly:
 
-### Pipeline
+1. The changes between consecutive samples are summed. For `rate` and
+   `increase`, a drop is a counter reset and counts from zero.
+2. Samples rarely cover the whole range, so the change is scaled up towards
+   both ends of the window: to the edge when a sample is near it, by half a
+   sample interval when none is.
+3. A counter is never extrapolated below zero.
+4. `rate` divides by the length of the range.
 
-```text
-PromQL string → Lexer → Tokens → Parser → AST (Expr) → Evaluator → PromQLValue
-```
+`@` and `offset` move the window, and the extrapolation with it.
 
-### Supported Features
+`histogram_quantile` interpolates linearly inside a classic bucket. A quantile
+in the `+Inf` bucket answers the highest finite boundary, and fewer than two
+buckets give `NaN`.
 
-- **Selectors:** `metric{label="value"}`, `metric{label!="value"}`,
-  `metric{label=~"regex"}`, `metric{label!~"regex"}`
-- **Label matchers:** all four match operators fully implemented:
-  - `=` — exact string equality
-  - `!=` — string not-equal
-  - `=~` — regex match (compiled via `regex` crate)
-  - `!~` — regex not-match
-  
-  Matchers are compiled once into `CompiledMatcher` structs at evaluation
-  time and applied as post-filters after label set construction.
-- **Range vectors:** `metric[5m]`
-- **Functions:** `rate()`, `irate()`, `increase()`, `delta()`, `deriv()`,
-  `predict_linear()`, `abs()`, `ceil()`, `floor()`, `round()`, `clamp()`,
-  `label_replace()`, `label_join()`, `histogram_quantile()`
-- **Aggregations:** `sum`, `avg`, `min`, `max`, `count`, `topk`, `bottomk`
-  with `by` / `without` grouping
-- **Binary operators:** `+`, `-`, `*`, `/`, `%`, `^`, comparisons with `bool`
-  modifier
-- **Vector matching:** `on()`, `ignoring()`, `group_left()`, `group_right()`
-  with include label lists
-- **Subqueries:** `metric[5m:1m]`, and `metric[5m:]` at the engine's 1-minute
-  default step
-- **Modifiers:** `offset 5m`, `offset -5m` (forward), `@ 1609746000`,
-  `@ start()`, `@ end()`
+## Limits
 
-### Modifiers
+| Setting | Default | Bounds |
+|---------|---------|--------|
+| `prom_query_timeout_secs` | 30 | One deadline from waiting for a query slot to the result; `0` disables it |
+| `prom_max_result_bytes` | 256 MiB | The memory one PromQL query or remote read may hold |
+| `max_range_query_points` | 11,000 | Steps in one range query |
+| `prom_series_limit` | 10,000 | Series and label sets in one answer |
 
-`offset` and `@` attach to a **selector or a subquery** and to nothing else, so
-`sum(m) offset 5m` is a parse error — as it is in Prometheus.
-
-`@` replaces the evaluation instant and the offset is then subtracted, in that
-order. `@ start()` and `@ end()` take a range query's own bounds; for an instant
-query both are the evaluation time. A pinned selector reads one fixed window
-whatever the step, so it is fetched directly rather than through the range
-query's prefetch span.
-
-### Subqueries
-
-`expr[range:step]` evaluates `expr` as an instant query at each point of an
-**absolute** step grid — aligned to multiples of the step rather than to the
-evaluation time, so a subquery inside a range query samples the same points at
-every outer step instead of jittering underneath it.
-
-- Every sample carries its **step** timestamp, so the result is step-aligned
-  and strictly increasing.
-- The window is **left-open** on the grid, as range selectors are.
-- A step-less `[5m:]` uses the engine's 1-minute interval, **not** the outer
-  step, so a panel means the same thing at every zoom level.
-- A subquery is a range vector, so `rate(x[5m:15s])` extrapolates over five
-  minutes exactly as `rate(x[5m])` does.
-
-Inner selectors prefetch over the **outer** query's window widened by the
-subquery's reach, which is constant across steps — so a range query containing
-a subquery reads storage once.
-
-### Counter functions and extrapolation
-
-`rate()`, `increase()` and `delta()` follow Prometheus's `extrapolatedRate`
-exactly, because approximating it produces plausible-looking numbers that are
-simply wrong:
-
-1. Walk consecutive samples and sum the deltas. A negative delta is a counter
-   reset, so the *new* value is added instead of the difference
-   (`rate`/`increase` only — `delta` is for gauges and does not correct).
-2. The observed increase covers `sampled_interval = last_ts - first_ts`, which
-   is almost never the whole range: the first sample lands after the range
-   start and the last before the evaluation time. Scale it up by
-   `extrapolate_to / sampled_interval`, where `extrapolate_to` adds the gap at
-   each end — each capped at half a sample interval when the gap exceeds
-   ~1.1 sample intervals, since a larger gap suggests the series did not exist
-   there.
-3. Counter zero-clamping: a counter cannot have been negative, so the backward
-   extrapolation never reaches further than the point at which the counter
-   would have been zero.
-4. `rate` then divides by the range. For an evenly scraped counter steps 2 and
-   4 cancel, recovering the true per-second slope — which is the invariant to
-   test against.
-
-`histogram_quantile()` follows `bucketQuantile`: fewer than two buckets yields
-`NaN`, a quantile landing in the top bucket reports the highest finite bound
-(the top bound is `+Inf` and carries no information), a lowest bucket with a
-non-positive bound is returned as-is, and everything else interpolates
-linearly within the containing bucket. Bucket counts are made monotonic first
-to absorb scrape artifacts.
-
-### Conformance details that are easy to get subtly wrong
-
-Each is pinned by a test naming the upstream rule it encodes:
-
-- A comparison keeps the **vector element's** value whichever side the scalar
-  is written on, so `2 < some_metric` is the metric's value, not `2`.
-- A duplicate on the "one" side of `group_left` is an **error**, not a cross
-  product.
-- `last_over_time` keeps `__name__` (it returns an actual sample of the
-  series); every other `_over_time` drops it, and so does `timestamp()`.
-- `deriv` and `idelta` **drop** a series with fewer than two points rather than
-  emitting `NaN`.
-- `clamp(v, min, max)` with `max < min` is an empty vector.
-- `label_replace` refuses a destination that is not a legal label name.
-- `NaN` sorts **last** in `sort`, `sort_desc`, `topk` and `bottomk`.
-- `quantile` outside `[0, 1]` yields ±Inf rather than erroring; `round(v, 0)`
-  is `NaN`, which falls out of `Floor(v/0 + 0.5) * 0`.
-
-All of the above are covered in `chronix/tests/promql_conformance.rs`, which
-drives parse → select → evaluate against stored samples rather than calling the
-compute helpers directly.
-
-### API Endpoints (Prometheus-compatible)
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET/POST /api/v1/query` | Instant query |
-| `GET/POST /api/v1/query_range` | Range query (capped at `max_range_query_points`, default 11,000) |
-| `GET /api/v1/series` | Series metadata (defaults to `now - 1h → now` when no time range given) |
-| `GET /api/v1/labels` | Label names |
-| `GET /api/v1/label/{name}/values` | Label values |
-
-### HTTP Safety Limits
-
-The HTTP server (`chronixd`) enforces multiple safety limits to prevent abuse:
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `max_body_size` | 10 MB | Maximum HTTP request body size |
-| `max_write_batch_size` | 50,000 | Maximum points per `POST /api/v1/write` batch |
-| `max_range_query_points` | 11,000 | Maximum evaluation steps in `query_range` |
-| `sql_max_rows` | 100,000 | Maximum rows returned from SQL query |
-| `sql_query_timeout_secs` | 30 | SQL query execution timeout (covers planning, execution, and result streaming) |
-| `prom_series_limit` | 10,000 | Maximum label-sets returned by `/api/v1/prom/series` |
-| *(prom series default range)* | `now - 1h → now` | Default time range for `/api/v1/prom/series` when no `start`/`end` provided; prevents full-table scans |
-
-The SQL endpoint additionally rejects all DDL/DML statements (only `SELECT` is
-allowed). Error responses from the series endpoint now propagate query failures
-instead of silently returning partial results.
+`/series`, `/labels` and `/label/{name}/values` read the last hour when no
+`start` and `end` are given. All settings are in the
+[configuration reference](@/reference/configuration.md).

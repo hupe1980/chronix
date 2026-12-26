@@ -58,6 +58,9 @@ let f = qf.predict(24)?;
 // f.point[h]; f.quantiles[level][h]; f.calibration_counts[h] — how many errors backed step h
 ```
 
+A horizon longer than the calibrated one is refused: there are no errors to learn its
+interval from.
+
 `with_bounds` states a physical domain (power ≥ 0): learning the error shape
 and declaring physical limits are different jobs.
 

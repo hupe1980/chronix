@@ -388,14 +388,32 @@ fn a_backup_can_be_verified_without_being_restored() {
                 .path()
         })
         .expect("a segment");
-    let short = std::fs::read(&seg).unwrap();
-    std::fs::write(&seg, &short[..short.len() / 2]).unwrap();
+    let name = seg.file_name().unwrap().to_str().unwrap();
+    let whole = std::fs::read(&seg).unwrap();
+
+    // One changed bit, which leaves the size as it was. Removed first: the file
+    // may be a link to the database's own.
+    let mut flipped = whole.clone();
+    flipped[100] ^= 1;
+    std::fs::remove_file(&seg).unwrap();
+    std::fs::write(&seg, &flipped).unwrap();
+    let err = Chronix::verify_backup(&backup).expect_err("a damaged segment is not a backup");
+    let message = err.to_string();
+    assert!(
+        message.contains("damaged") && message.contains(name),
+        "{message}"
+    );
+    let target = dir.path().join("restored");
+    assert!(Chronix::restore(&backup, &target).is_err());
+    assert!(!target.exists());
+
+    std::fs::write(&seg, &whole[..whole.len() / 2]).unwrap();
 
     let err = Chronix::verify_backup(&backup).expect_err("a truncated segment is not a backup");
     let message = err.to_string();
     assert!(message.contains("truncated"), "{message}");
     assert!(
-        message.contains(seg.file_name().unwrap().to_str().unwrap()),
+        message.contains(name),
         "the message has to name the file: {message}"
     );
 

@@ -17,7 +17,7 @@ analytics — is the library, unchanged.
   (REST, PromQL, Influx, OTLP,       │                   │              (connectors)
    remote write/read, MCP, console)  │                   │                   │
                  └───────────────────┴─────────┬─────────┴───────────────────┘
-                                auth → namespace → Cedar → rate limits
+                                who → namespace → Cedar → rate limits
                                                │
                                         Arc<Chronix>  (blocking calls run off the async runtime)
 ```
@@ -37,18 +37,25 @@ analytics — is the library, unchanged.
 | Flight SQL | `:8817` | SQL queries; bulk writes with `DoPut` |
 | Operations | `/health`, `/ready`, `/metrics` | |
 
-Every data route passes the same chain: authentication, namespace resolution,
-the Cedar policy, the per-namespace rate and quota limits, then the engine. A
-route the policy has not classified is refused, and a test walks the router to
-prove each route is classified.
+Every data request passes one gate, whichever protocol it came by: the credential, the
+namespace (it must exist and the credential must be allowed in it), the Cedar policy, the
+namespace's request rate. The same mistake gets the same answer everywhere:
+
+| Refusal | HTTP | gRPC, Flight SQL |
+|---|---|---|
+| No valid credential | 401 | `UNAUTHENTICATED` |
+| Issuer's keys unavailable | 503 | `UNAVAILABLE` |
+| Unknown namespace | 400 | `INVALID_ARGUMENT` |
+| Namespace or action not allowed | 403 | `PERMISSION_DENIED` |
+| Over the request rate | 429 with `Retry-After` | `RESOURCE_EXHAUSTED` with a retry delay |
 
 **How it behaves:**
 
 - **One database.** The engine's methods are synchronous; the server runs them
   on blocking threads, so a slow query never stalls the async runtime.
-- **Bounded concurrency.** SQL, PromQL and Flight SQL share
-  `max_concurrent_queries` slots; a query that cannot get one within its
-  deadline gets 503 naming the setting. Writes and health checks never wait.
+- **Bounded queries.** Queries on every protocol share `max_concurrent_queries`
+  slots, and each has one deadline that covers waiting for a slot, running and
+  delivering the result. Writes and health checks never wait for a slot.
 - **Graceful shutdown.** `SIGTERM` or `SIGINT` stops accepting connections,
   drains requests and connectors, flushes and closes the database.
 - **TLS** with rustls on all three listeners when configured, with certificate
@@ -65,24 +72,32 @@ configured under `[kafka]` and `[mqtt]` and listed at `GET /api/v1/connectors`.
 | | Kafka (`krafka`, pure Rust) | MQTT (`rumqttc`) |
 |---|---|---|
 | Payload | line protocol or JSON | line protocol or JSON |
-| Measurement | topic name, or `topic_measurement_map` | last topic segment, or `topic_measurement_map`; topic levels become tags |
-| Delivery | at least once: offsets are committed only after the batch is written | as the subscription's QoS level provides |
-| Transport | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL`; SCRAM or PLAIN; private CA | plaintext |
-| Reconnect | retries with backoff | retries every 5 s |
+| Measurement of a JSON payload | topic name, or `topic_measurement_map` | last topic segment, or `topic_measurement_map`; the levels between become tags |
+| Delivery | at least once: offsets are committed after the points are stored | at least once with QoS 1 or 2: a message is acknowledged after its points are stored |
+| Transport | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL`; SCRAM or PLAIN; private CA | plaintext or TLS; private CA, client certificate |
 
-A connector reports `Running`, `Idle`, `Reconnecting`, `Failed(reason)` or
-`Stopped`. A broker that is down does not make the node unready — `/ready`
-asks only whether the database accepts writes — so alert on
-`chronix_connector_up` instead. Kafka lag is `chronix_kafka_consumer_lag`.
-Configuration reloads reconcile: removed connectors stop, new ones start,
-unchanged ones keep running.
+Both treat trouble the same way:
+
+- **The broker is away:** retry, pausing 250 ms at first and 30 s at most. The status is
+  `reconnecting`, and `failed` with the reason after eight attempts; retrying goes on.
+- **The database cannot take the points now** (overload, a full disk): nothing is
+  acknowledged and the same messages are tried again.
+- **A message or point that can never be stored** (malformed, another field type, a
+  timestamp in the future): counted, logged and passed over, so it does not block the
+  rest.
+- **A backlog:** points older than the out-of-order window are backfilled, so what queued
+  up during an outage is not lost.
+
+The status is `running`, `idle`, `reconnecting`, `failed` or `stopped`. A broker that is
+down does not make the node unready — `/ready` asks only whether the database accepts
+writes — so alert on `chronix_connector_up`.
 
 ## Observability
 
 - **Metrics** at `/metrics` in Prometheus format: request, ingest, query,
   storage, connector and analytics series, with histograms for latencies. The
   full list is in the [metrics reference](@/reference/metrics.md).
-- **Logs** in pretty, compact or JSON form, filtered with `RUST_LOG`-style
+- **Logs** as text, compact text or JSON, filtered with `RUST_LOG`-style
   directives.
 - **Traces** with the `otlp` feature: spans exported over OTLP, sampled always,
   never or by ratio, with errors always sampled if asked. W3C `traceparent`

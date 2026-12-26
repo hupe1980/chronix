@@ -1,18 +1,17 @@
-//! # chronix-segment
+//! The columnar segment file, `.csx`.
 //!
-//! Columnar segment file format (`.csx`) for the Chronix time-series database.
+//! A segment is immutable and holds the rows of one measurement, ordered by
+//! series and time:
 //!
-//! Segment files are immutable, columnar data files that store time-series data
-//! after it has been flushed from the memtable. Each segment contains:
-//!
-//! - A **header** with file metadata (version, row count, time range).
-//! - One or more **row groups**, each containing encoded column blocks.
-//! - **Column metadata** enabling selective column reads.
-//! - A **footer** with `CRC32c` integrity checksum.
+//! - a [header](SegmentHeader): counts and the time range;
+//! - row groups: the time and field columns, each a block of its own, and how
+//!   many rows each series has;
+//! - the segment's series: one block for each tag;
+//! - the [metadata](SegmentMetadata): the columns and where every block is;
+//! - a [footer](SegmentFooter), which locates the metadata.
 
 #![warn(missing_docs)]
 
-pub mod bloom;
 pub mod compression;
 pub mod error;
 #[cfg(feature = "field-encryption")]
@@ -20,7 +19,10 @@ pub mod field_encryption;
 pub mod header;
 pub mod metadata;
 pub mod reader;
+pub mod runs;
 pub mod stats;
+#[cfg(test)]
+mod tests;
 pub mod validity;
 pub mod writer;
 
@@ -44,9 +46,28 @@ pub use field_encryption::{
     FieldEncryptionConfig, FieldEncryptionKey, FieldKeyProvider, StaticKeyProvider,
 };
 pub use header::{SegmentFileMeta, SegmentFooter, SegmentHeader, read_meta};
-pub use metadata::{ColumnBlockMeta, ColumnMeta, SegmentMetadata};
-pub use reader::SegmentReader;
+pub use metadata::{BlockMeta, ColumnBlock, ColumnMeta, RowGroup, SegmentMetadata};
 pub use reader::{FieldPredicate, StatsOp};
+pub use reader::{SegmentRead, SegmentReader};
+pub use runs::{SeriesRun, TagColumns, series_runs};
 pub use stats::ColumnStats;
-pub use validity::{ValidityBuilder, null_buffer_from_bytes};
+pub use validity::null_buffer_from_bytes;
 pub use writer::{SegmentMeta, SegmentWriter, SegmentWriterConfig};
+
+/// Write `points` as one segment, the way a flush does.
+#[cfg(test)]
+pub(crate) fn write_points(
+    path: &std::path::Path,
+    config: SegmentWriterConfig,
+    points: &[chronix_core::Point],
+) -> SegmentMeta {
+    let memtable = crate::memtable::Memtable::new();
+    memtable.insert_batch(points).unwrap();
+    let batches = memtable.to_record_batches().unwrap();
+    assert_eq!(batches.len(), 1, "one segment holds one measurement");
+    let rows = &batches[0];
+    let mut writer =
+        SegmentWriter::create(path, config, &rows.measurement, &rows.batch.schema()).unwrap();
+    writer.write(&rows.batch).unwrap();
+    writer.finish().unwrap()
+}

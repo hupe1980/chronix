@@ -76,7 +76,7 @@ namespace Chronix {
     // capability is `action == Chronix::Action::"ManageBackups"`.
     action Admin;
 
-    action ManageKeys, ManageBackups, ManageConfig, ManageModels,
+    action ManageKeys, ManageBackups, ManageConfig,
            ManageNamespaces, ManageNodes, ManageRegions, ManageCluster,
            ViewCluster in [Admin]
         appliesTo {

@@ -179,10 +179,10 @@ fn record_scan_stats(kind: &'static str, stats: chronix::promql::eval::ScanStats
 /// `GET/POST /api/v1/prom/query` handler.
 pub async fn prom_instant_query_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     params: super::PromParams,
 ) -> axum::response::Response {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let query_str = match params.require("query") {
         Ok(q) => q.to_string(),
         Err(e) => return prom_error("bad_data", e.to_string()),
@@ -278,7 +278,7 @@ pub async fn prom_instant_query_handler(
             } else {
                 Vec::new()
             };
-            let mut response = prom_value_to_response(value, limit);
+            let mut response = prom_value_to_response(value, limit, eval_time_ns);
             response.warnings.extend(warnings);
             Json(response).into_response()
         }
@@ -329,10 +329,10 @@ pub(super) fn positioned(query: &str, e: &chronix::promql::ParseError) -> String
 /// `GET/POST /api/v1/prom/query_range` handler.
 pub async fn prom_range_query_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     params: super::PromParams,
 ) -> axum::response::Response {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let (query_str, start_ns, end_ns, step_ns) = match (|| {
         Ok::<_, ServerError>((
             params.require("query")?.to_string(),
@@ -446,7 +446,7 @@ pub async fn prom_range_query_handler(
             } else {
                 Vec::new()
             };
-            let mut response = prom_value_to_response(value, limit);
+            let mut response = prom_value_to_response(value, limit, end_ns);
             response.warnings.extend(warnings);
             Json(response).into_response()
         }
@@ -494,7 +494,7 @@ pub async fn prom_buildinfo_handler() -> Json<serde_json::Value> {
 /// own series and its own limit only.
 pub async fn prom_status_tsdb_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     prom_params: super::PromParams,
 ) -> Result<Json<serde_json::Value>, PromApiError> {
     let limit = match prom_params.get("limit") {
@@ -511,7 +511,7 @@ pub async fn prom_status_tsdb_handler(
         },
     };
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let stats = tokio::task::spawn_blocking(move || db.cardinality(limit, scope.as_deref()))
         .await
         .map_err(|e| ServerError::Internal(e.to_string()))?
@@ -578,11 +578,11 @@ pub async fn prom_empty_exemplars_handler() -> Json<serde_json::Value> {
 /// `GET /api/v1/prom/labels` — every label name in the window.
 pub async fn prom_labels_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     prom_params: super::PromParams,
 ) -> Result<Json<PromListResponse>, PromApiError> {
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let params = PromSeriesQuery::from_params(&prom_params)?;
     let (start_ns, end_ns) = params.window()?;
     let matchers = params.matchers;
@@ -638,12 +638,12 @@ pub async fn prom_labels_handler(
 /// a measurement whose series are `cpu_usage` and `cpu_load`.
 pub async fn prom_label_values_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Path(label_name): Path<String>,
     prom_params: super::PromParams,
 ) -> Result<Json<PromListResponse>, PromApiError> {
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let params = PromSeriesQuery::from_params(&prom_params)?;
     let (start_ns, end_ns) = params.window()?;
     let matchers = params.matchers;
@@ -1096,11 +1096,11 @@ struct Scan<'a> {
 /// answers here answers there.
 pub async fn prom_series_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     prom_params: super::PromParams,
 ) -> Result<Json<PromListResponse>, PromApiError> {
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let params = PromSeriesQuery::from_params(&prom_params)?;
     let (start_ns, end_ns) = params.window()?;
     let matchers = params.matchers;
@@ -1156,10 +1156,10 @@ pub struct PromMetadataResponse {
 /// `GET /api/v1/prom/metadata` — target metadata (Grafana compatibility).
 pub async fn prom_metadata_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
 ) -> Result<Json<PromMetadataResponse>, PromApiError> {
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let limit = state.config.server.prom_series_limit;
     let now_ns = crate::util::now_nanos()?;
     let start_ns = now_ns - 3_600_000_000_000;
@@ -1202,6 +1202,56 @@ pub async fn prom_metadata_handler(
     }))
 }
 
+fn prom_labels(labels: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {
+    labels
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect()
+}
+
+/// A sample value in the Prometheus JSON format: a string, because JSON has
+/// neither `NaN` nor infinities.
+fn prom_number(v: f64) -> String {
+    if v == f64::INFINITY {
+        "+Inf".into()
+    } else if v == f64::NEG_INFINITY {
+        "-Inf".into()
+    } else {
+        v.to_string()
+    }
+}
+
+/// A native histogram in the Prometheus JSON format.
+///
+/// Each bucket is `[boundary rule, lower, upper, count]`, where the rule says
+/// which ends are inclusive: 0 the upper, 1 the lower, 3 both.
+fn prom_histogram(h: &chronix_core::histogram::Histogram) -> serde_json::Value {
+    let buckets: Vec<serde_json::Value> = h
+        .ordered_buckets()
+        .into_iter()
+        .map(|(lower, upper, count)| {
+            let rule = if h.has_custom_buckets() {
+                0
+            } else if lower == -upper {
+                3
+            } else {
+                i32::from(upper <= 0.0)
+            };
+            serde_json::json!([
+                rule,
+                prom_number(lower),
+                prom_number(upper),
+                prom_number(count)
+            ])
+        })
+        .collect();
+    serde_json::json!({
+        "count": prom_number(h.count),
+        "sum": prom_number(h.sum),
+        "buckets": buckets,
+    })
+}
+
 /// Render a PromQL value, applying the request's `limit` to the number of
 /// series and saying so when it bites.
 ///
@@ -1210,6 +1260,7 @@ pub async fn prom_metadata_handler(
 fn prom_value_to_response(
     value: chronix::promql::PromQLValue,
     limit: Option<usize>,
+    evaluated_at: i64,
 ) -> PromResponse {
     use chronix::promql::PromQLValue;
 
@@ -1228,60 +1279,57 @@ fn prom_value_to_response(
         (other, _) => other,
     };
 
+    let at = |ns: i64| ns as f64 / 1e9;
     let (result_type, result) = match value {
-        PromQLValue::Scalar(v) => ("scalar".into(), serde_json::json!([0, v.to_string()])),
-        PromQLValue::String(s) => ("string".into(), serde_json::json!([0, s])),
-        PromQLValue::Vector(series) => {
-            let data: Vec<serde_json::Value> = series
+        PromQLValue::Scalar(v) => (
+            "scalar",
+            serde_json::json!([at(evaluated_at), prom_number(v)]),
+        ),
+        PromQLValue::String(s) => ("string", serde_json::json!([at(evaluated_at), s])),
+        PromQLValue::Vector(series) => (
+            "vector",
+            series
                 .iter()
                 .map(|s| {
-                    let labels: serde_json::Map<String, serde_json::Value> = s
-                        .labels
-                        .iter()
-                        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                        .collect();
-
-                    let value = s.samples.first().map(|sample| {
-                        let ts = sample.timestamp as f64 / 1_000_000_000.0;
-                        serde_json::json!([ts, sample.value.to_string()])
-                    });
-
-                    serde_json::json!({
-                        "metric": labels,
-                        "value": value,
-                    })
+                    let mut out = serde_json::json!({ "metric": prom_labels(&s.labels) });
+                    if let Some(h) = s.histograms.first() {
+                        out["histogram"] =
+                            serde_json::json!([at(h.timestamp), prom_histogram(&h.histogram)]);
+                    } else if let Some(v) = s.samples.first() {
+                        out["value"] = serde_json::json!([at(v.timestamp), prom_number(v.value)]);
+                    }
+                    out
                 })
-                .collect();
-            ("vector".into(), serde_json::json!(data))
-        }
-        PromQLValue::Matrix(series) => {
-            let data: Vec<serde_json::Value> = series
+                .collect(),
+        ),
+        PromQLValue::Matrix(series) => (
+            "matrix",
+            series
                 .iter()
                 .map(|s| {
-                    let labels: serde_json::Map<String, serde_json::Value> = s
-                        .labels
-                        .iter()
-                        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                        .collect();
-
-                    let values: Vec<serde_json::Value> = s
-                        .samples
-                        .iter()
-                        .map(|sample| {
-                            let ts = sample.timestamp as f64 / 1_000_000_000.0;
-                            serde_json::json!([ts, sample.value.to_string()])
-                        })
-                        .collect();
-
-                    serde_json::json!({
-                        "metric": labels,
-                        "values": values,
-                    })
+                    let mut out = serde_json::json!({ "metric": prom_labels(&s.labels) });
+                    if !s.samples.is_empty() || s.histograms.is_empty() {
+                        out["values"] = s
+                            .samples
+                            .iter()
+                            .map(|v| serde_json::json!([at(v.timestamp), prom_number(v.value)]))
+                            .collect();
+                    }
+                    if !s.histograms.is_empty() {
+                        out["histograms"] = s
+                            .histograms
+                            .iter()
+                            .map(|h| {
+                                serde_json::json!([at(h.timestamp), prom_histogram(&h.histogram)])
+                            })
+                            .collect();
+                    }
+                    out
                 })
-                .collect();
-            ("matrix".into(), serde_json::json!(data))
-        }
+                .collect(),
+        ),
     };
+    let result_type = result_type.into();
 
     PromResponse {
         status: "success".into(),

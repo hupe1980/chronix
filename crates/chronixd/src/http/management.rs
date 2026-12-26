@@ -22,11 +22,11 @@ use super::types::{
 /// Supports optional `offset` and `limit` query parameters for pagination.
 pub async fn list_measurements_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Query(pagination): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<MeasurementInfo>>, ServerError> {
     let db = state.db.clone();
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     // No cardinality cap on the listing: pagination is the bound, and it is
     // exact, so `total` is the real total. Under tenancy this costs one
     // `LIMIT 1` probe per measurement, bounded by the number of measurements
@@ -69,10 +69,10 @@ pub async fn list_measurements_handler(
 /// `GET /api/v1/measurements/:name/schema` — measurement schema.
 pub async fn get_schema_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<Json<MeasurementInfo>, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
     // The schema registry is process-wide, so answering from it directly
     // told a tenant that another tenant's measurement exists — and its
@@ -109,18 +109,12 @@ pub async fn get_schema_handler(
 /// is a type change and Chronix does not have those.
 pub async fn declare_field_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
     Json(req): Json<crate::http::types::DeclareFieldRequest>,
 ) -> Result<Json<MeasurementInfo>, ServerError> {
-    // Under multi-tenancy a measurement is **shared** — every tenant writing
-    // `meter` writes the same measurement, distinguished by the namespace
-    // tag — so its schema is shared too, and a declaration is a declaration
-    // for all of them. That is the same thing a write does when it
-    // introduces a column, so it needs no extra scoping; the extension is
-    // taken only so the handler signature matches the other schema routes.
-    let _ = &ns_ctx;
+    // Tenants share a measurement and so its columns, whether a write or a
+    // declaration introduces them.
     let measurement = name.clone();
 
     let mut column_type: chronix_core::ColumnType = req
@@ -153,7 +147,7 @@ pub async fn declare_field_handler(
     // measurement is shared, so one tenant's declaration binds them all.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::SchemaChange,
         measurement.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -191,12 +185,13 @@ pub(crate) enum MeasurementDropReport {
 /// `DELETE /api/v1/measurements/:name` — drop a measurement.
 pub async fn drop_measurement_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let db = state.db.clone();
     let measurement_name = name.clone();
+    let namespace = scope.clone().unwrap_or_default();
 
     // Under multi-tenancy a measurement is **shared**: every tenant writing
     // `cpu` writes the same measurement, distinguished by the namespace tag.
@@ -236,7 +231,15 @@ pub async fn drop_measurement_handler(
             }
         }
     };
-    tracing::info!(measurement = %name, outcome = ?report, "audit: measurement drop");
+    tracing::info!(measurement = %name, outcome = ?report, "measurement dropped");
+    crate::audit::record(
+        &state,
+        caller.principal(),
+        chronix_security::audit::AuditAction::Delete,
+        name,
+        chronix_security::audit::AuditDecision::Allow,
+        &[("namespace", namespace), ("outcome", format!("{report:?}"))],
+    );
     Ok(Json(report))
 }
 
@@ -254,10 +257,10 @@ pub async fn drop_measurement_handler(
 /// itself fails.
 pub async fn restore_measurement_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     if scope.is_some() {
         return Err(ServerError::NotFound(format!(
             "measurement '{name}' is not pending deletion: under multi-tenancy a drop \
@@ -280,7 +283,15 @@ pub async fn restore_measurement_handler(
         )));
     }
 
-    tracing::info!(measurement = %name, "audit: pending measurement drop restored");
+    tracing::info!(measurement = %name, "pending measurement drop restored");
+    crate::audit::record(
+        &state,
+        caller.principal(),
+        chronix_security::audit::AuditAction::SchemaChange,
+        name,
+        chronix_security::audit::AuditDecision::Allow,
+        &[("change", "pending drop restored".to_string())],
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -288,6 +299,7 @@ pub async fn restore_measurement_handler(
 
 /// JSON body for predicate-based delete.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteBody {
     /// Measurement to delete from.
     pub measurement: String,
@@ -302,11 +314,10 @@ pub struct DeleteBody {
 /// `POST /api/v1/delete` — predicate-based delete.
 pub async fn delete_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    auth_ctx: Option<axum::extract::Extension<chronix_security::auth::AuthContext>>,
+    caller: crate::namespace::Caller,
     Json(body): Json<DeleteBody>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let db = state.db.clone();
 
     let request = crate::namespace::scoped_delete_request(
@@ -323,12 +334,9 @@ pub async fn delete_handler(
 
     // A delete is the one operation nothing can undo, so it is recorded
     // whether or not anyone is watching the logs.
-    let principal = auth_ctx
-        .as_ref()
-        .map_or("anonymous", |c| c.0.principal.as_str());
     crate::audit::record(
         &state,
-        principal,
+        caller.principal(),
         chronix_security::audit::AuditAction::Delete,
         body.measurement.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -350,6 +358,7 @@ pub async fn delete_handler(
 
 /// JSON body for a bulk delete request.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteBatchBody {
     /// Array of individual delete requests.
     pub deletes: Vec<DeleteBody>,
@@ -373,7 +382,7 @@ pub struct DeleteBatchItemResult {
 /// `POST /api/v1/delete_batch` — bulk predicate-based delete.
 pub async fn delete_batch_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Json(body): Json<DeleteBatchBody>,
 ) -> Result<Json<Vec<DeleteBatchItemResult>>, ServerError> {
     if body.deletes.is_empty() {
@@ -382,7 +391,7 @@ pub async fn delete_batch_handler(
         ));
     }
 
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let db = state.db.clone();
 
     // Every request is built through the one scoping helper, so a batch
@@ -426,6 +435,27 @@ pub async fn delete_batch_handler(
     .await
     .map_err(|e| ServerError::Internal(e.to_string()))?;
 
+    for item in &results {
+        crate::audit::record(
+            &state,
+            caller.principal(),
+            chronix_security::audit::AuditAction::Delete,
+            item.measurement.clone(),
+            chronix_security::audit::AuditDecision::Allow,
+            &[
+                ("namespace", caller.scope.clone().unwrap_or_default()),
+                (
+                    "series_tombstoned",
+                    item.deleted.unwrap_or_default().to_string(),
+                ),
+                (
+                    "complete",
+                    (item.error.is_none() && item.segments_skipped == 0).to_string(),
+                ),
+            ],
+        );
+    }
+
     Ok(Json(results))
 }
 
@@ -466,29 +496,23 @@ pub struct RollupInfo {
 /// Supports optional `offset` and `limit` query parameters for pagination.
 pub async fn list_rollups_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Query(pagination): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<RollupInfo>>, ServerError> {
-    // Rollup names are namespace-qualified when multi-tenancy is on, so a
-    // tenant sees its own and the prefix is stripped from what it sees.
-    let prefix =
-        crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(|ns| format!("{ns}/"));
+    // A tenant sees the tiers fed by something it holds: those it can read.
+    let scope = caller.scope.clone();
     let db = state.db.clone();
 
     let all_infos: Vec<RollupInfo> = tokio::task::spawn_blocking(move || {
         let rollups = db.list_rollups()?;
         let mut infos = Vec::with_capacity(rollups.len());
         for r in rollups {
-            let visible_name = match &prefix {
-                None => r.name.clone(),
-                Some(p) => match r.name.strip_prefix(p.as_str()) {
-                    Some(rest) => rest.to_string(),
-                    None => continue, // another tenant's rollup
-                },
-            };
+            if scope.is_some() && !db.has_measurement_in(scope.as_deref(), &r.source_measurement) {
+                continue;
+            }
             let state = db.rollup_state(&r.name)?;
             infos.push(RollupInfo {
-                name: visible_name,
+                name: r.name.clone(),
                 source_measurement: r.source_measurement.clone(),
                 target_measurement: r.target_measurement.clone(),
                 every: r.bucket.width().to_string(),
@@ -524,6 +548,7 @@ pub async fn list_rollups_handler(
 
 /// Query parameters for a rollup refresh.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RefreshParams {
     /// Inclusive start of the range to recompute, nanoseconds.
     pub start: i64,
@@ -540,6 +565,28 @@ pub struct RefreshResponse {
     pub points_written: usize,
 }
 
+/// Refuse a tenant's change to a rollup.
+///
+/// Measurements are shared between tenants, and so is the tier over one: it
+/// decides for all of them when raw data may expire. That makes it the
+/// operator's, and a tenant reads its own rows of it.
+fn may_manage_rollups(
+    state: &AppState,
+    caller: &crate::namespace::Caller,
+) -> Result<(), ServerError> {
+    if caller.scope.is_none() {
+        return Ok(());
+    }
+    crate::auth::require_capability(
+        state,
+        caller.credential.as_ref(),
+        chronix_security::authz::ChronixAction::ManageConfig,
+    )
+    .map_err(|(_, message)| {
+        ServerError::Forbidden(format!("{message}; a rollup is shared by every namespace"))
+    })
+}
+
 /// `POST /api/v1/rollups/{name}/refresh?start=&end=` — recompute a range.
 ///
 /// The engine already repairs the ranges a `backfill` or a delete touched,
@@ -548,12 +595,11 @@ pub struct RefreshResponse {
 /// operator who does not want to wait for the next maintenance pass.
 pub async fn refresh_rollup_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     axum::extract::Path(name): axum::extract::Path<String>,
     Query(params): Query<RefreshParams>,
 ) -> Result<Json<RefreshResponse>, ServerError> {
-    // Names are namespace-qualified, so a tenant can only refresh its own.
-    let name = crate::namespace::qualify_rollup(&state, ns_ctx.as_ref().map(|e| &e.0), &name);
+    may_manage_rollups(&state, &caller)?;
     if params.end < params.start {
         return Err(ServerError::BadRequest(
             "end must not be before start".into(),
@@ -566,6 +612,17 @@ pub async fn refresh_rollup_handler(
             .await
             .map_err(|e| ServerError::Internal(e.to_string()))?
             .map_err(ServerError::Db)?;
+    crate::audit::record(
+        &state,
+        caller.principal(),
+        chronix_security::audit::AuditAction::Write,
+        format!("rollup:{rollup}"),
+        chronix_security::audit::AuditDecision::Allow,
+        &[
+            ("start", params.start.to_string()),
+            ("end", params.end.to_string()),
+        ],
+    );
     Ok(Json(RefreshResponse {
         rollup,
         points_written,
@@ -617,22 +674,23 @@ pub struct CreateRollupRequest {
 /// `POST /api/v1/rollups` — create a rollup configuration.
 pub async fn create_rollup_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(body): Json<CreateRollupRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let db = state.db.clone();
-    // A rollup definition is global, but measurements are shared between
-    // tenants — so an unscoped rollup aggregates *every* tenant's rows into
-    // one target series, and two tenants asking for `cpu_1m` collide on the
-    // name. The name is qualified per namespace, and the namespace tag joins
-    // the group-by so each tenant's rows aggregate separately and the target
-    // stays readable through the ordinary scoped read path.
-    let rollup_name = match &scope {
-        None => body.name.clone(),
-        Some(ns) => format!("{ns}/{}", body.name),
-    };
+    may_manage_rollups(&state, &caller)?;
+    let retention_ns = body
+        .retention_seconds
+        .map(|secs| {
+            i64::try_from(secs)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1_000_000_000))
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!("retention_seconds is out of range: {secs}"))
+                })
+        })
+        .transpose()?;
 
     // Parse aggregation function names.
     let agg_fns: Vec<chronix::RollupAggFn> = body
@@ -663,11 +721,11 @@ pub async fn create_rollup_handler(
             .map_err(|e| ServerError::BadRequest(e.0))?;
     }
 
-    let name_for_builder = rollup_name.clone();
+    let rollup_name = body.name.clone();
     let audited_source = body.source_measurement.clone();
     tokio::task::spawn_blocking(move || {
         let mut builder = chronix::RollupBuilder::new()
-            .name(&name_for_builder)
+            .name(&body.name)
             .source(&body.source_measurement)
             .target(&body.target_measurement)
             .bucket(bucket);
@@ -678,11 +736,12 @@ pub async fn create_rollup_handler(
         for tag in &body.group_by_tags {
             builder = builder.group_by(tag);
         }
+        // Each tenant's rows aggregate apart, and stay readable by it alone.
         if scope.is_some() {
             builder = builder.group_by(crate::namespace::NAMESPACE_TAG);
         }
-        if let Some(retention_secs) = body.retention_seconds {
-            builder = builder.retention_ns(retention_secs as i64 * 1_000_000_000);
+        if let Some(retention_ns) = retention_ns {
+            builder = builder.retention_ns(retention_ns);
         }
 
         let config = builder
@@ -697,7 +756,7 @@ pub async fn create_rollup_handler(
     tracing::info!(rollup = %rollup_name, "rollup created");
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::CreateRollup,
         rollup_name.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -710,13 +769,12 @@ pub async fn create_rollup_handler(
 /// `DELETE /api/v1/rollups/:name` — delete a rollup configuration.
 pub async fn delete_rollup_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
     let db = state.db.clone();
-    let rollup_name =
-        crate::namespace::qualify_rollup(&state, ns_ctx.as_ref().map(|e| &e.0), &name);
+    may_manage_rollups(&state, &caller)?;
+    let rollup_name = name.clone();
 
     let removed = tokio::task::spawn_blocking(move || db.delete_rollup(&rollup_name))
         .await
@@ -730,7 +788,7 @@ pub async fn delete_rollup_handler(
     tracing::info!(rollup = %name, "rollup deleted");
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::DropRollup,
         name.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -759,12 +817,14 @@ pub struct ExportRequest {
 /// Parquet file on the server's filesystem.
 pub async fn export_parquet_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(body): Json<ExportRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let db = state.db.clone();
+    if !db.has_measurement_in(scope.as_deref(), &body.measurement) {
+        return Err(ServerError::NotFound(body.measurement));
+    }
 
     // Restrict export path to the database data directory to prevent path traversal.
     let data_dir = state.db.data_dir().to_path_buf();
@@ -781,7 +841,7 @@ pub async fn export_parquet_handler(
         let file_name = std::path::Path::new(&body.output_path)
             .file_name()
             .ok_or_else(|| {
-                chronix::DbError::Internal("invalid export path: no filename".to_string())
+                chronix::DbError::InvalidRequest("output_path has no file name".to_string())
             })?;
         let safe_path = export_dir.join(file_name);
         // Verify the canonical path still lives under the export directory.
@@ -789,8 +849,8 @@ pub async fn export_parquet_handler(
             .canonicalize()
             .unwrap_or_else(|_| safe_path.clone());
         if !canonical.starts_with(&export_dir) {
-            return Err(chronix::DbError::Internal(
-                "path traversal not allowed".to_string(),
+            return Err(chronix::DbError::InvalidRequest(
+                "output_path leaves the export directory".to_string(),
             ));
         }
 
@@ -804,7 +864,7 @@ pub async fn export_parquet_handler(
         }
         let plan = builder
             .build()
-            .map_err(|e| chronix::DbError::Internal(format!("query build error: {e}")))?;
+            .map_err(|e| chronix::DbError::InvalidRequest(e.to_string()))?;
         let config = chronix::ParquetExportConfig::default();
         db.export_parquet(&plan, &safe_path, &config)
     })
@@ -818,7 +878,7 @@ pub async fn export_parquet_handler(
     // obligation is audited against, and it was recorded nowhere.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::DataExport,
         audited_measurement,
         chronix_security::audit::AuditDecision::Allow,
@@ -971,90 +1031,14 @@ pub async fn update_log_level_handler(
 
 // ── Dashboard export ───────────────────────────────────────────────────
 
-/// `GET /api/v1/dashboards/export` — export bundled Grafana dashboard JSONs.
-///
-/// Looks for dashboards in the following locations (in order):
-/// 1. `<data_dir>/dashboards/`
-/// 2. `./dashboards/` (relative to the working directory)
-/// 3. Compile-time fallback via `CARGO_MANIFEST_DIR` (dev builds only)
-///
-/// # `CARGO_MANIFEST_DIR` path leak
-///
-/// The third fallback candidate embeds the **build-time** source tree
-/// path via `env!("CARGO_MANIFEST_DIR")`. In release/production builds
-/// this directory typically does not exist, so the fallback is harmless.
-/// However, the path is compiled into the binary and could be observed
-/// via `strings(1)`. If this is a concern, use `include_dir!` to embed
-/// dashboards at compile time or strip the binary with `--strip=symbols`.
-///
-/// All filesystem I/O is offloaded to a blocking thread pool to avoid
-/// stalling the async runtime.
-pub async fn export_dashboards_handler(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<serde_json::Value>>, ServerError> {
-    let data_dir = state.config.database.data_dir.clone();
-
-    let dashboards =
-        tokio::task::spawn_blocking(move || -> Result<Vec<serde_json::Value>, ServerError> {
-            #[allow(unused_mut)]
-            let mut candidates = vec![
-                data_dir.join("dashboards"),
-                std::path::PathBuf::from("dashboards"),
-            ];
-            // Compile-time fallback: only included in debug builds to avoid
-            // leaking CARGO_MANIFEST_DIR (build-time source path) into
-            // release binaries.
-            #[cfg(debug_assertions)]
-            candidates.push(
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .map(|p| p.join("dashboards"))
-                    .unwrap_or_default(),
-            );
-
-            let dashboards_dir = candidates.iter().find(|p| p.exists()).ok_or_else(|| {
-                ServerError::Internal(format!(
-                    "dashboards directory not found (searched: {})",
-                    candidates
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?;
-
-            let mut dashboards = Vec::new();
-
-            if dashboards_dir.exists() {
-                let entries = std::fs::read_dir(dashboards_dir).map_err(|e| {
-                    ServerError::Internal(format!("cannot read dashboards dir: {e}"))
-                })?;
-
-                for entry in entries {
-                    let entry = entry
-                        .map_err(|e| ServerError::Internal(format!("dir entry error: {e}")))?;
-                    let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "json") {
-                        let content = std::fs::read_to_string(&path).map_err(|e| {
-                            ServerError::Internal(format!("cannot read {}: {e}", path.display()))
-                        })?;
-                        let value: serde_json::Value =
-                            serde_json::from_str(&content).map_err(|e| {
-                                ServerError::Internal(format!(
-                                    "invalid JSON in {}: {e}",
-                                    path.display()
-                                ))
-                            })?;
-                        dashboards.push(value);
-                    }
-                }
-            }
-
-            Ok(dashboards)
-        })
-        .await
-        .map_err(|e| ServerError::Internal(e.to_string()))??;
-
-    Ok(Json(dashboards))
+/// `GET /api/v1/dashboards/export` — the bundled Grafana dashboards, by file
+/// name.
+pub async fn export_dashboards_handler()
+-> Json<std::collections::BTreeMap<&'static str, serde_json::Value>> {
+    Json(
+        crate::cli::DASHBOARDS
+            .iter()
+            .filter_map(|(name, json)| Some((*name, serde_json::from_str(json).ok()?)))
+            .collect(),
+    )
 }

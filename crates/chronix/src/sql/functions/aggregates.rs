@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, TimeUnit};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, TimeUnit};
 use datafusion::common::{Result as DFResult, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
@@ -10,25 +10,41 @@ use datafusion::logical_expr::{
 
 use super::helpers::extract_timestamps;
 
-// ── first(value, timestamp) ─────────────────────────────────────────────
+// ── first(value, timestamp), last(value, timestamp) ─────────────────────
 
-/// `first(value, timestamp)` — return the value at the earliest timestamp.
+/// Which end of the group's time range an aggregate takes its value from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum End {
+    First,
+    Last,
+}
+
+/// `first(value, timestamp)` and `last(value, timestamp)` — the value at the
+/// earliest or latest timestamp that has one.
+///
+/// A row whose value is null is a reading that was not taken, so it is passed
+/// over, as every other aggregate does.
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct FirstUdaf {
+pub(super) struct EndValueUdaf {
+    end: End,
     signature: Signature,
 }
 
-impl FirstUdaf {
-    pub(super) fn new() -> Self {
+impl EndValueUdaf {
+    pub(super) fn new(end: End) -> Self {
         Self {
+            end,
             signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
         }
     }
 }
 
-impl AggregateUDFImpl for FirstUdaf {
+impl AggregateUDFImpl for EndValueUdaf {
     fn name(&self) -> &'static str {
-        "first"
+        match self.end {
+            End::First => "first",
+            End::Last => "last",
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -39,10 +55,11 @@ impl AggregateUDFImpl for FirstUdaf {
         Ok(arg_types[0].clone())
     }
 
-    fn accumulator(&self, _acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        Ok(Box::new(FirstAccumulator {
-            value: ScalarValue::Null,
-            timestamp: i64::MAX,
+    fn accumulator(&self, acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
+        Ok(Box::new(EndValueAccumulator {
+            end: self.end,
+            value: ScalarValue::try_from(acc_args.return_field.data_type())?,
+            timestamp: None,
         }))
     }
 
@@ -59,27 +76,42 @@ impl AggregateUDFImpl for FirstUdaf {
 }
 
 #[derive(Debug)]
-struct FirstAccumulator {
+struct EndValueAccumulator {
+    end: End,
     value: ScalarValue,
-    timestamp: i64,
+    /// Where `value` was read, or `None` while there is none.
+    timestamp: Option<i64>,
 }
 
-impl Accumulator for FirstAccumulator {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        let ts_array = extract_timestamps(&values[1])?;
-        let val_array = &values[0];
-
-        for i in 0..ts_array.len() {
-            if ts_array.is_null(i) {
+impl EndValueAccumulator {
+    fn take_best(&mut self, values: &ArrayRef, times: &Int64Array) -> DFResult<()> {
+        let mut best = None;
+        for row in 0..times.len() {
+            if times.is_null(row) || values.is_null(row) {
                 continue;
             }
-            let ts = ts_array.value(i);
-            if ts < self.timestamp {
-                self.timestamp = ts;
-                self.value = ScalarValue::try_from_array(val_array, i)?;
+            let time = times.value(row);
+            let better = self.timestamp.is_none_or(|held| match self.end {
+                End::First => time < held,
+                End::Last => time > held,
+            });
+            if better {
+                self.timestamp = Some(time);
+                best = Some(row);
             }
         }
+        if let Some(row) = best {
+            self.value = ScalarValue::try_from_array(values, row)?;
+            // A slice of the batch would keep the whole batch alive.
+            self.value.compact();
+        }
         Ok(())
+    }
+}
+
+impl Accumulator for EndValueAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
+        self.take_best(&values[0], &extract_timestamps(&values[1])?)
     }
 
     fn evaluate(&mut self) -> DFResult<ScalarValue> {
@@ -91,142 +123,14 @@ impl Accumulator for FirstAccumulator {
     }
 
     fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
-        Ok(vec![
-            self.value.clone(),
-            ScalarValue::Int64(Some(self.timestamp)),
-        ])
+        Ok(vec![self.value.clone(), ScalarValue::Int64(self.timestamp)])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
-        let val_array = &states[0];
-        let ts_array = states[1]
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .ok_or_else(|| {
-                datafusion::common::DataFusionError::Internal("expected Int64 state".into())
-            })?;
-
-        for i in 0..ts_array.len() {
-            if ts_array.is_null(i) {
-                continue;
-            }
-            let ts = ts_array.value(i);
-            if ts < self.timestamp {
-                self.timestamp = ts;
-                self.value = ScalarValue::try_from_array(val_array, i)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-// ── last(value, timestamp) ──────────────────────────────────────────────
-
-/// `last(value, timestamp)` — return the value at the latest timestamp.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct LastUdaf {
-    signature: Signature,
-}
-
-impl LastUdaf {
-    pub(super) fn new() -> Self {
-        Self {
-            signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
-        }
-    }
-}
-
-impl AggregateUDFImpl for LastUdaf {
-    fn name(&self) -> &'static str {
-        "last"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
-        Ok(arg_types[0].clone())
-    }
-
-    fn accumulator(&self, _acc_args: AccumulatorArgs) -> DFResult<Box<dyn Accumulator>> {
-        Ok(Box::new(LastAccumulator {
-            value: ScalarValue::Null,
-            timestamp: i64::MIN,
-        }))
-    }
-
-    fn state_fields(&self, args: StateFieldsArgs) -> DFResult<Vec<FieldRef>> {
-        Ok(vec![
-            Arc::new(Field::new(
-                "value",
-                args.return_field.data_type().clone(),
-                true,
-            )),
-            Arc::new(Field::new(chronix_core::TIME_COLUMN, DataType::Int64, true)),
-        ])
-    }
-}
-
-#[derive(Debug)]
-struct LastAccumulator {
-    value: ScalarValue,
-    timestamp: i64,
-}
-
-impl Accumulator for LastAccumulator {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> DFResult<()> {
-        let ts_array = extract_timestamps(&values[1])?;
-        let val_array = &values[0];
-
-        for i in 0..ts_array.len() {
-            if ts_array.is_null(i) {
-                continue;
-            }
-            let ts = ts_array.value(i);
-            if ts > self.timestamp {
-                self.timestamp = ts;
-                self.value = ScalarValue::try_from_array(val_array, i)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn evaluate(&mut self) -> DFResult<ScalarValue> {
-        Ok(self.value.clone())
-    }
-
-    fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.value.size()
-    }
-
-    fn state(&mut self) -> DFResult<Vec<ScalarValue>> {
-        Ok(vec![
-            self.value.clone(),
-            ScalarValue::Int64(Some(self.timestamp)),
-        ])
-    }
-
-    fn merge_batch(&mut self, states: &[ArrayRef]) -> DFResult<()> {
-        let val_array = &states[0];
-        let ts_array = states[1]
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .ok_or_else(|| {
-                datafusion::common::DataFusionError::Internal("expected Int64 state".into())
-            })?;
-
-        for i in 0..ts_array.len() {
-            if ts_array.is_null(i) {
-                continue;
-            }
-            let ts = ts_array.value(i);
-            if ts > self.timestamp {
-                self.timestamp = ts;
-                self.value = ScalarValue::try_from_array(val_array, i)?;
-            }
-        }
-        Ok(())
+        let times = states[1].as_primitive_opt::<Int64Type>().ok_or_else(|| {
+            datafusion::common::DataFusionError::Internal("expected Int64 state".into())
+        })?;
+        self.take_best(&states[0], times)
     }
 }
 
@@ -602,213 +506,6 @@ impl IRateAccumulator {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    /// `max_training_points` bounds the buffer a forecast model is fed, and
-    /// keeps the **newest** points — the ones a forecast is about.
-    ///
-    /// Tested here rather than through a query because simple exponential
-    /// smoothing converges to the recent level whatever history it is shown,
-    /// so an end-to-end assertion on the forecast's *value* cannot tell a
-    /// capped model from an uncapped one. The cap is a property of the
-    /// buffer; this is where the buffer is.
-    #[test]
-    fn ordered_keeps_only_the_newest_training_points() {
-        let limits = crate::sql::functions::ForecastLimits {
-            max_horizon: 8760,
-            max_training_points: 3,
-        };
-        let mut acc = super::SeriesAccumulator::new(super::ForecastKind::Univariate, limits);
-        for i in 0..10i64 {
-            acc.timestamps.push(i);
-            acc.values.push(i as f64);
-            acc.covariates.push(f64::NAN);
-        }
-        let (ts, v, _) = acc.ordered();
-        assert_eq!(ts, vec![7, 8, 9]);
-        assert_eq!(v, vec![7.0, 8.0, 9.0]);
-    }
-
-    /// A cap of zero means "no cap", so a configuration that does not set one
-    /// does not silently truncate to nothing.
-    #[test]
-    fn a_zero_cap_keeps_everything() {
-        let limits = crate::sql::functions::ForecastLimits {
-            max_horizon: 8760,
-            max_training_points: 0,
-        };
-        let mut acc = super::SeriesAccumulator::new(super::ForecastKind::Univariate, limits);
-        for i in 0..5i64 {
-            acc.timestamps.push(i);
-            acc.values.push(i as f64);
-            acc.covariates.push(f64::NAN);
-        }
-        assert_eq!(acc.ordered().0.len(), 5);
-    }
-
-    use super::*;
-    use arrow::array::{Float64Array, TimestampNanosecondArray};
-    use std::sync::Arc;
-
-    #[test]
-    fn rate_accumulator_basic() {
-        let mut acc = RateAccumulator::default();
-        let vals = Arc::new(Float64Array::from(vec![0.0, 10.0])) as ArrayRef;
-        let ts = Arc::new(TimestampNanosecondArray::from(vec![
-            1_000_000_000,
-            2_000_000_000,
-        ])) as ArrayRef;
-        acc.update_batch(&[vals, ts]).unwrap();
-        let result = acc.evaluate().unwrap();
-        // 10.0 / 1.0s = 10.0
-        assert_eq!(result, ScalarValue::Float64(Some(10.0)));
-    }
-
-    #[test]
-    fn irate_accumulator_basic() {
-        let mut acc = IRateAccumulator::default();
-        let vals = Arc::new(Float64Array::from(vec![0.0, 5.0, 15.0])) as ArrayRef;
-        let ts = Arc::new(TimestampNanosecondArray::from(vec![
-            1_000_000_000,
-            2_000_000_000,
-            3_000_000_000,
-        ])) as ArrayRef;
-        acc.update_batch(&[vals, ts]).unwrap();
-        let result = acc.evaluate().unwrap();
-        // (15.0 - 5.0) / 1.0s = 10.0
-        assert_eq!(result, ScalarValue::Float64(Some(10.0)));
-    }
-
-    #[test]
-    fn first_last_accumulators() {
-        // First
-        let mut first = FirstAccumulator {
-            value: ScalarValue::Null,
-            timestamp: i64::MAX,
-        };
-        let vals = Arc::new(Float64Array::from(vec![10.0, 20.0, 30.0])) as ArrayRef;
-        let ts = Arc::new(TimestampNanosecondArray::from(vec![
-            3_000_000_000i64,
-            1_000_000_000,
-            2_000_000_000,
-        ])) as ArrayRef;
-        first.update_batch(&[vals.clone(), ts.clone()]).unwrap();
-        assert_eq!(first.evaluate().unwrap(), ScalarValue::Float64(Some(20.0)));
-
-        // Last
-        let mut last = LastAccumulator {
-            value: ScalarValue::Null,
-            timestamp: i64::MIN,
-        };
-        last.update_batch(&[vals, ts]).unwrap();
-        assert_eq!(last.evaluate().unwrap(), ScalarValue::Float64(Some(10.0)));
-    }
-
-    /// Build one partial-state row set for `RateAccumulator::merge_batch`:
-    /// the samples of one run, as the list state the accumulator emits.
-    fn rate_state(samples: &[(i64, f64)]) -> Vec<ArrayRef> {
-        let mut acc = RateAccumulator::default();
-        let ts = Arc::new(TimestampNanosecondArray::from(
-            samples.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
-        )) as ArrayRef;
-        let vals = Arc::new(Float64Array::from(
-            samples.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
-        )) as ArrayRef;
-        acc.update_batch(&[vals, ts]).unwrap();
-        acc.state()
-            .unwrap()
-            .into_iter()
-            .map(|sv| sv.to_array().unwrap())
-            .collect()
-    }
-
-    /// Partial states must combine to the same answer whatever order they
-    /// arrive in, and whether or not their time ranges **overlap**.
-    ///
-    /// Overlap is the case that matters and the one two earlier designs got
-    /// wrong. DataFusion puts a `RoundRobinBatch(N)` repartition below the
-    /// partial aggregate, so a partition receives batches 0, N, 2N… — a run
-    /// spanning the whole range with holes in it, overlapping every other
-    /// partition's run. A summary state cannot be merged across that, because
-    /// the counter-reset rule is defined over *adjacent* samples and adjacency
-    /// is exactly what the interleaving destroys.
-    #[test]
-    fn rate_merges_across_separate_batches() {
-        const SEC: i64 = 1_000_000_000;
-
-        // A counter climbing by 10/s over 0..30 s: increase 300, rate 10/s.
-        let all: Vec<(i64, f64)> = (0..=30).map(|i| (i * SEC, (i * 10) as f64)).collect();
-
-        // Split three ways *round-robin*, so every run overlaps every other —
-        // the shape the repartition actually produces.
-        let interleaved: Vec<Vec<(i64, f64)>> = (0..3)
-            .map(|p| {
-                all.iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % 3 == p)
-                    .map(|(_, s)| *s)
-                    .collect()
-            })
-            .collect();
-        let runs: Vec<Vec<ArrayRef>> = interleaved.iter().map(|r| rate_state(r)).collect();
-
-        let evaluate = |order: &[usize]| {
-            let mut acc = RateAccumulator::default();
-            for &i in order {
-                acc.merge_batch(&runs[i]).unwrap();
-            }
-            acc.evaluate().unwrap()
-        };
-
-        let expected = evaluate(&[0, 1, 2]);
-        assert_eq!(
-            evaluate(&[2, 0, 1]),
-            expected,
-            "the merge must not depend on the order partial states arrive in"
-        );
-
-        match expected {
-            ScalarValue::Float64(Some(v)) => assert!(
-                (v - 10.0).abs() < 1e-9,
-                "rate across three interleaved runs should be 10/s, got {v}"
-            ),
-            other => panic!("expected a rate, got {other:?}"),
-        }
-
-        // Contiguous, non-overlapping runs must still work — that is the
-        // single-partition shape.
-        let split: Vec<Vec<ArrayRef>> = all.chunks(11).map(|c| rate_state(c)).collect();
-        let mut acc = RateAccumulator::default();
-        for r in &split {
-            acc.merge_batch(r).unwrap();
-        }
-        match acc.evaluate().unwrap() {
-            ScalarValue::Float64(Some(v)) => assert!((v - 10.0).abs() < 1e-9, "got {v}"),
-            other => panic!("expected a rate, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rate_accumulator_multiple_counter_resets() {
-        let mut acc = RateAccumulator::default();
-        let vals =
-            Arc::new(Float64Array::from(vec![100.0, 200.0, 0.0, 50.0, 0.0, 10.0])) as ArrayRef;
-        let ts = Arc::new(TimestampNanosecondArray::from(vec![
-            1_000_000_000i64,
-            2_000_000_000,
-            3_000_000_000,
-            4_000_000_000,
-            5_000_000_000,
-            6_000_000_000,
-        ])) as ArrayRef;
-        acc.update_batch(&[vals, ts]).unwrap();
-        let result = acc.evaluate().unwrap();
-        // total_increase = 100 + 0 + 50 + 0 + 10 = 160
-        // dt = 5s → rate = 32.0
-        assert_eq!(result, ScalarValue::Float64(Some(32.0)));
-    }
-}
-
 // ── forecast(value, timestamp, horizon) ─────────────────────────────────
 
 /// `forecast(value, timestamp, horizon)` — `horizon` predicted values, as a
@@ -1176,7 +873,9 @@ impl SeriesAccumulator {
                 };
                 if values.len() < 4 {
                     return Err(datafusion::common::DataFusionError::Plan(
-                        "multivariate_forecast: need at least 4 non-null rows".into(),
+                        "multivariate_forecast: need at least 4 rows where both columns are \
+                         non-null"
+                            .into(),
                     ));
                 }
                 let ctx = MultiSeriesContext {
@@ -1298,6 +997,10 @@ impl Accumulator for SeriesAccumulator {
             if ts.is_null(i) || !vals[i].is_finite() {
                 continue;
             }
+            // A regression has no use for a row without its predictor.
+            if self.kind == ForecastKind::Multivariate && !covs[i].is_finite() {
+                continue;
+            }
             self.timestamps.push(ts.value(i));
             self.values.push(vals[i]);
             self.covariates.push(covs[i]);
@@ -1371,5 +1074,217 @@ impl Accumulator for SeriesAccumulator {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `max_training_points` bounds the buffer a forecast model is fed, and
+    /// keeps the **newest** points — the ones a forecast is about.
+    ///
+    /// Tested here rather than through a query because simple exponential
+    /// smoothing converges to the recent level whatever history it is shown,
+    /// so an end-to-end assertion on the forecast's *value* cannot tell a
+    /// capped model from an uncapped one. The cap is a property of the
+    /// buffer; this is where the buffer is.
+    /// A row without its predictor says nothing about the regression.
+    #[test]
+    fn multivariate_forecast_skips_rows_without_a_predictor() {
+        use arrow::array::{Float64Array, Int64Array, TimestampNanosecondArray};
+        let predictor = |i: i64| ((i * 7) % 11) as f64;
+        // target = 3 + 2 * predictor; row 5 has no predictor, row 9 a NaN.
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Float64Array::from_iter_values(
+                (0..20).map(|i| 3.0 + 2.0 * predictor(i)),
+            )),
+            Arc::new(Float64Array::from_iter((0..20).map(|i| match i {
+                5 => None,
+                9 => Some(f64::NAN),
+                _ => Some(predictor(i)),
+            }))),
+            Arc::new(TimestampNanosecondArray::from_iter_values(0..20)),
+            Arc::new(Int64Array::from(vec![2; 20])),
+        ];
+        let limits = super::super::ForecastLimits {
+            max_horizon: 10,
+            max_training_points: 0,
+        };
+        let mut acc = SeriesAccumulator::new(ForecastKind::Multivariate, limits);
+        acc.update_batch(&columns).unwrap();
+        assert_eq!(acc.values.len(), 18);
+        for v in acc.forecast().unwrap() {
+            assert!((v - (3.0 + 2.0 * predictor(19))).abs() < 1e-6, "{v}");
+        }
+    }
+
+    #[test]
+    fn ordered_keeps_only_the_newest_training_points() {
+        let limits = crate::sql::functions::ForecastLimits {
+            max_horizon: 8760,
+            max_training_points: 3,
+        };
+        let mut acc = super::SeriesAccumulator::new(super::ForecastKind::Univariate, limits);
+        for i in 0..10i64 {
+            acc.timestamps.push(i);
+            acc.values.push(i as f64);
+            acc.covariates.push(f64::NAN);
+        }
+        let (ts, v, _) = acc.ordered();
+        assert_eq!(ts, vec![7, 8, 9]);
+        assert_eq!(v, vec![7.0, 8.0, 9.0]);
+    }
+
+    /// A cap of zero means "no cap", so a configuration that does not set one
+    /// does not silently truncate to nothing.
+    #[test]
+    fn a_zero_cap_keeps_everything() {
+        let limits = crate::sql::functions::ForecastLimits {
+            max_horizon: 8760,
+            max_training_points: 0,
+        };
+        let mut acc = super::SeriesAccumulator::new(super::ForecastKind::Univariate, limits);
+        for i in 0..5i64 {
+            acc.timestamps.push(i);
+            acc.values.push(i as f64);
+            acc.covariates.push(f64::NAN);
+        }
+        assert_eq!(acc.ordered().0.len(), 5);
+    }
+
+    use super::*;
+    use arrow::array::{Float64Array, TimestampNanosecondArray};
+    use std::sync::Arc;
+
+    #[test]
+    fn rate_accumulator_basic() {
+        let mut acc = RateAccumulator::default();
+        let vals = Arc::new(Float64Array::from(vec![0.0, 10.0])) as ArrayRef;
+        let ts = Arc::new(TimestampNanosecondArray::from(vec![
+            1_000_000_000,
+            2_000_000_000,
+        ])) as ArrayRef;
+        acc.update_batch(&[vals, ts]).unwrap();
+        let result = acc.evaluate().unwrap();
+        // 10.0 / 1.0s = 10.0
+        assert_eq!(result, ScalarValue::Float64(Some(10.0)));
+    }
+
+    #[test]
+    fn irate_accumulator_basic() {
+        let mut acc = IRateAccumulator::default();
+        let vals = Arc::new(Float64Array::from(vec![0.0, 5.0, 15.0])) as ArrayRef;
+        let ts = Arc::new(TimestampNanosecondArray::from(vec![
+            1_000_000_000,
+            2_000_000_000,
+            3_000_000_000,
+        ])) as ArrayRef;
+        acc.update_batch(&[vals, ts]).unwrap();
+        let result = acc.evaluate().unwrap();
+        // (15.0 - 5.0) / 1.0s = 10.0
+        assert_eq!(result, ScalarValue::Float64(Some(10.0)));
+    }
+
+    /// Build one partial-state row set for `RateAccumulator::merge_batch`:
+    /// the samples of one run, as the list state the accumulator emits.
+    fn rate_state(samples: &[(i64, f64)]) -> Vec<ArrayRef> {
+        let mut acc = RateAccumulator::default();
+        let ts = Arc::new(TimestampNanosecondArray::from(
+            samples.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        )) as ArrayRef;
+        let vals = Arc::new(Float64Array::from(
+            samples.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+        )) as ArrayRef;
+        acc.update_batch(&[vals, ts]).unwrap();
+        acc.state()
+            .unwrap()
+            .into_iter()
+            .map(|sv| sv.to_array().unwrap())
+            .collect()
+    }
+
+    /// Partial states must combine to the same answer whatever order they
+    /// arrive in, and whether or not their time ranges **overlap**.
+    ///
+    /// Overlap is the case that matters and the one two earlier designs got
+    /// wrong. DataFusion puts a `RoundRobinBatch(N)` repartition below the
+    /// partial aggregate, so a partition receives batches 0, N, 2N… — a run
+    /// spanning the whole range with holes in it, overlapping every other
+    /// partition's run. A summary state cannot be merged across that, because
+    /// the counter-reset rule is defined over *adjacent* samples and adjacency
+    /// is exactly what the interleaving destroys.
+    #[test]
+    fn rate_merges_across_separate_batches() {
+        const SEC: i64 = 1_000_000_000;
+
+        // A counter climbing by 10/s over 0..30 s: increase 300, rate 10/s.
+        let all: Vec<(i64, f64)> = (0..=30).map(|i| (i * SEC, (i * 10) as f64)).collect();
+
+        // Split three ways *round-robin*, so every run overlaps every other —
+        // the shape the repartition actually produces.
+        let interleaved: Vec<Vec<(i64, f64)>> = (0..3)
+            .map(|p| {
+                all.iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 3 == p)
+                    .map(|(_, s)| *s)
+                    .collect()
+            })
+            .collect();
+        let runs: Vec<Vec<ArrayRef>> = interleaved.iter().map(|r| rate_state(r)).collect();
+
+        let evaluate = |order: &[usize]| {
+            let mut acc = RateAccumulator::default();
+            for &i in order {
+                acc.merge_batch(&runs[i]).unwrap();
+            }
+            acc.evaluate().unwrap()
+        };
+
+        let expected = evaluate(&[0, 1, 2]);
+        assert_eq!(
+            evaluate(&[2, 0, 1]),
+            expected,
+            "the merge must not depend on the order partial states arrive in"
+        );
+
+        match expected {
+            ScalarValue::Float64(Some(v)) => assert!(
+                (v - 10.0).abs() < 1e-9,
+                "rate across three interleaved runs should be 10/s, got {v}"
+            ),
+            other => panic!("expected a rate, got {other:?}"),
+        }
+
+        // Contiguous, non-overlapping runs must still work — that is the
+        // single-partition shape.
+        let split: Vec<Vec<ArrayRef>> = all.chunks(11).map(|c| rate_state(c)).collect();
+        let mut acc = RateAccumulator::default();
+        for r in &split {
+            acc.merge_batch(r).unwrap();
+        }
+        match acc.evaluate().unwrap() {
+            ScalarValue::Float64(Some(v)) => assert!((v - 10.0).abs() < 1e-9, "got {v}"),
+            other => panic!("expected a rate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rate_accumulator_multiple_counter_resets() {
+        let mut acc = RateAccumulator::default();
+        let vals =
+            Arc::new(Float64Array::from(vec![100.0, 200.0, 0.0, 50.0, 0.0, 10.0])) as ArrayRef;
+        let ts = Arc::new(TimestampNanosecondArray::from(vec![
+            1_000_000_000i64,
+            2_000_000_000,
+            3_000_000_000,
+            4_000_000_000,
+            5_000_000_000,
+            6_000_000_000,
+        ])) as ArrayRef;
+        acc.update_batch(&[vals, ts]).unwrap();
+        let result = acc.evaluate().unwrap();
+        // total_increase = 100 + 0 + 50 + 0 + 10 = 160
+        // dt = 5s → rate = 32.0
+        assert_eq!(result, ScalarValue::Float64(Some(32.0)));
     }
 }

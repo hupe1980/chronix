@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -26,6 +27,12 @@ from chronix_client.models import (
 )
 
 _DEFAULT_TIMEOUT = 30.0
+
+
+def _segment(name: str) -> str:
+    """A name as one path segment: ``a/b`` and ``a?b`` are legal measurements."""
+    return quote(name, safe="")
+
 
 #: The namespace header `chronixd` reads (`chronixd::namespace::NAMESPACE_HEADER`).
 NAMESPACE_HEADER = "X-Namespace"
@@ -313,7 +320,7 @@ class ChronixClient:
 
     async def get_schema(self, measurement: str) -> list[ColumnSchema]:
         """Get schema for a measurement."""
-        data = await self._get(f"/api/v1/measurements/{measurement}/schema")
+        data = await self._get(f"/api/v1/measurements/{_segment(measurement)}/schema")
         # `data_type` is omitted for timestamp and tag columns — the server
         # skips serialising `None` — so indexing it raised `KeyError` on every
         # measurement that has a tag.
@@ -326,7 +333,7 @@ class ChronixClient:
 
     async def drop_measurement(self, measurement: str) -> DropMeasurementResult | DeleteResult:
         """Report segment retirement, or the series delete when namespace-scoped."""
-        resp = await self._client.delete(f"/api/v1/measurements/{measurement}")
+        resp = await self._client.delete(f"/api/v1/measurements/{_segment(measurement)}")
         self._check_response(resp)
         data = resp.json()
         if data["kind"] == "series":
@@ -426,7 +433,7 @@ class ChronixClient:
 
     async def prom_label_values(self, label: str) -> list[str]:
         """Get values for a Prometheus label."""
-        data = await self._get(f"/api/v1/prom/label/{label}/values")
+        data = await self._get(f"/api/v1/prom/label/{_segment(label)}/values")
         return data.get("data", [])
 
     async def prom_series(self, match: list[str]) -> list[dict[str, str]]:

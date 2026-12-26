@@ -60,6 +60,7 @@ prost.workspace = true
 # TLS
 rustls.workspace = true
 tokio-rustls.workspace = true
+rustls-platform-verifier.workspace = true
 axum-server.workspace = true
 
 # Arrow / Flight SQL
@@ -136,6 +137,8 @@ mqtt = ["dep:rumqttc"]
 all-connectors = ["kafka", "mqtt"]
 
 [dev-dependencies]
+# The in-process fake broker, for connector faults without Docker.
+krafka = { workspace = true, features = ["test-broker"] }
 # Real clients gzip their bodies; the tests that prove we accept them have to
 # produce the same bytes.
 flate2 = "1"

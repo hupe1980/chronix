@@ -97,32 +97,39 @@ pub fn load_rustls_config(config: &TlsConfig) -> Result<Arc<rustls::ServerConfig
     Ok(Arc::new(tls_config))
 }
 
-/// Load a `tonic` TLS identity from PEM files for the gRPC server.
+/// Client-side TLS for a broker connection.
 ///
-/// When `config.client_ca` is set, enables mutual TLS on the gRPC endpoint.
+/// `ca` replaces the operating system's trust store; `identity` is the
+/// certificate and key to present.
 ///
 /// # Errors
 ///
-/// Returns an error if the cert or key files cannot be read.
-pub fn load_tonic_tls_config(
-    config: &TlsConfig,
-) -> Result<tonic::transport::ServerTlsConfig, TlsError> {
-    let cert_pem = std::fs::read(&config.cert)
-        .map_err(|e| TlsError::Io(config.cert.display().to_string(), e))?;
-    let key_pem = std::fs::read(&config.key)
-        .map_err(|e| TlsError::Io(config.key.display().to_string(), e))?;
-
-    let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
-
-    let mut tls = tonic::transport::ServerTlsConfig::new().identity(identity);
-
-    if let Some(ref ca_path) = config.client_ca {
-        let ca_pem =
-            std::fs::read(ca_path).map_err(|e| TlsError::Io(ca_path.display().to_string(), e))?;
-        tls = tls.client_ca_root(Certificate::from_pem(ca_pem));
-    }
-
-    Ok(tls)
+/// Returns an error if a file cannot be read or parsed.
+pub fn client_config(
+    ca: Option<&Path>,
+    identity: Option<(&Path, &Path)>,
+) -> Result<Arc<rustls::ClientConfig>, TlsError> {
+    use rustls_platform_verifier::BuilderVerifierExt;
+    ensure_crypto_provider();
+    let invalid = |e: rustls::Error| TlsError::Config(e.to_string());
+    let builder = rustls::ClientConfig::builder();
+    let builder = match ca {
+        Some(path) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in load_certs(path)? {
+                roots.add(cert).map_err(invalid)?;
+            }
+            builder.with_root_certificates(roots)
+        }
+        None => builder.with_platform_verifier().map_err(invalid)?,
+    };
+    let config = match identity {
+        Some((cert, key)) => builder
+            .with_client_auth_cert(load_certs(cert)?, load_private_key(key)?)
+            .map_err(invalid)?,
+        None => builder.with_no_client_auth(),
+    };
+    Ok(Arc::new(config))
 }
 
 /// Load PEM certificates from a file.
@@ -299,6 +306,58 @@ pub fn build_reloadable_grpc_tls(
 
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
     Ok((acceptor, resolver))
+}
+
+/// How long a client has to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long to wait before accepting again after an error that is the host's,
+/// such as running out of file descriptors.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Accept TLS connections until the stream is dropped.
+///
+/// Handshakes run beside each other, so a slow client delays only itself, and
+/// one that never finishes is dropped after ten seconds. A failed `accept` is
+/// logged and retried: it says something about one connection or about a
+/// shortage that passes, and never that the listener is gone.
+pub fn accept_tls(
+    name: &'static str,
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> impl futures::Stream<Item = std::io::Result<GrpcTlsStream>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                () = tx.closed() => return,
+            };
+            let (tcp, addr) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(%error, "{name} cannot accept a connection");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
+            let (acceptor, tx) = (acceptor.clone(), tx.clone());
+            tokio::spawn(async move {
+                let _ = tcp.set_nodelay(true);
+                let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp));
+                let error = match handshake.await {
+                    Ok(Ok(tls)) => {
+                        let _ = tx.send(Ok(GrpcTlsStream::new(tls, addr))).await;
+                        return;
+                    }
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "timed out".to_owned(),
+                };
+                tracing::warn!(%addr, error, "{name} TLS handshake failed");
+            });
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
 /// A TLS-wrapped TCP stream that implements tonic's `Connected` trait.

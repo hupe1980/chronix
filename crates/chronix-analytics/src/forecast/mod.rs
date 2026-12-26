@@ -60,8 +60,7 @@ pub use cross_validation::{
     CrossValidationMode, CrossValidationResult, CrossValidator, FoldResult,
 };
 pub use diagnostics::{
-    LjungBoxResult, ModelDiagnostics, aic, aicc, bic, compute_diagnostics, ljung_box, mae, mape,
-    residual_acf, rmse, smape,
+    LjungBoxResult, aic, aicc, bic, ljung_box, mae, mape, residual_acf, rmse, smape,
 };
 pub use error::ForecastError;
 pub use holt::HoltLinearModel;

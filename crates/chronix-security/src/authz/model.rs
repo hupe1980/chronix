@@ -78,8 +78,6 @@ pub enum ChronixAction {
     ManageBackups,
     /// Change runtime configuration, such as the log level.
     ManageConfig,
-    /// List, inspect, delete and retrain analytics models.
-    ManageModels,
     /// Create, delete and inspect namespaces.
     ManageNamespaces,
     /// Register, deregister and decommission cluster nodes.
@@ -102,7 +100,6 @@ impl ChronixAction {
         Self::ManageKeys,
         Self::ManageBackups,
         Self::ManageConfig,
-        Self::ManageModels,
         Self::ManageNamespaces,
         Self::ManageNodes,
         Self::ManageRegions,
@@ -120,7 +117,6 @@ impl ChronixAction {
             Self::ManageKeys => "ManageKeys",
             Self::ManageBackups => "ManageBackups",
             Self::ManageConfig => "ManageConfig",
-            Self::ManageModels => "ManageModels",
             Self::ManageNamespaces => "ManageNamespaces",
             Self::ManageNodes => "ManageNodes",
             Self::ManageRegions => "ManageRegions",

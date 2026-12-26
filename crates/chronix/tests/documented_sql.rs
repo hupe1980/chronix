@@ -53,6 +53,12 @@ fn fixture(dir: &tempfile::TempDir) -> Arc<Chronix> {
             ts,
         );
         insert(
+            "mem",
+            tags! { "host" => "web-01" },
+            fields! { "used" => 1.0 },
+            ts,
+        );
+        insert(
             "cpu_usage",
             tags! { "host" => "web-01" },
             fields! { "usage" => 1.0, "value" => 1.0 },

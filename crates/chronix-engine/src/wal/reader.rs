@@ -50,45 +50,15 @@ impl WalReader {
     ///
     /// # Errors
     ///
-    /// Returns [`WalError::InvalidHeader`] if magic bytes or version are wrong.
+    /// Returns [`WalError::InvalidHeader`] if the file is not a WAL file and
+    /// [`WalError::UnsupportedVersion`] if another release wrote it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
         let file_len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
 
-        // Read and validate header
-        let mut magic = [0u8; 4];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| WalError::InvalidHeader {
-                path: path.clone(),
-                detail: format!("Failed to read magic bytes: {e}"),
-            })?;
-
-        if &magic != WAL_MAGIC {
-            return Err(WalError::InvalidHeader {
-                path,
-                detail: format!("Invalid magic bytes: expected CXWL, got {magic:?}"),
-            });
-        }
-
-        let mut version_bytes = [0u8; 2];
-        reader
-            .read_exact(&mut version_bytes)
-            .map_err(|e| WalError::InvalidHeader {
-                path: path.clone(),
-                detail: format!("Failed to read version: {e}"),
-            })?;
-        let file_version = u16::from_le_bytes(version_bytes);
-
-        if let Some(detail) = crate::format::check(
-            "this write-ahead log",
-            u64::from(file_version),
-            u64::from(WAL_VERSION),
-        ) {
-            return Err(WalError::UnsupportedVersion { path, detail });
-        }
+        check_header(&path, &mut reader)?;
 
         Ok(Self {
             reader,
@@ -269,12 +239,37 @@ impl Iterator for WalReader {
     }
 }
 
+/// Read the file header and refuse a file this build does not read.
+fn check_header(path: &Path, file: &mut impl Read) -> Result<(), WalError> {
+    let mut head = [0u8; WAL_HEADER_SIZE];
+    file.read_exact(&mut head)
+        .map_err(|e| WalError::InvalidHeader {
+            path: path.to_path_buf(),
+            detail: format!("Failed to read the file header: {e}"),
+        })?;
+    let (magic, version) = (&head[..4], u16::from_le_bytes([head[4], head[5]]));
+    let what = "this write-ahead log";
+    let foreign = if crate::format::is_older(magic) {
+        Some(crate::format::older_layout(what))
+    } else if magic != WAL_MAGIC {
+        return Err(WalError::InvalidHeader {
+            path: path.to_path_buf(),
+            detail: format!("Invalid magic bytes: expected CHXW, got {magic:?}"),
+        });
+    } else {
+        crate::format::check(what, u64::from(version), u64::from(WAL_VERSION))
+    };
+    foreign.map_or(Ok(()), |detail| {
+        Err(WalError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            detail,
+        })
+    })
+}
+
 /// What a WAL file's record headers say about the records above a floor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalScan {
-    /// The format version in the file header. When it is not
-    /// [`WAL_VERSION`] nothing else was read and every count is zero.
-    pub version: u16,
     /// Records whose sequence number is above the floor.
     pub records_above_floor: u64,
     /// Bytes those records occupy, headers included.
@@ -297,34 +292,13 @@ pub struct WalScan {
 ///
 /// # Errors
 ///
-/// [`WalError::InvalidHeader`] if the file is not a WAL file, or an I/O
-/// error. A file of another format generation is not an error: its
-/// [`WalScan::version`] says so.
+/// The errors of [`WalReader::open`], or an I/O error.
 pub fn scan_headers(path: &Path, floor: u64) -> Result<WalScan, WalError> {
     use std::io::{Seek, SeekFrom};
-    let path_buf = path.to_path_buf();
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let mut head = [0u8; WAL_HEADER_SIZE];
-    file.read_exact(&mut head)
-        .map_err(|e| WalError::InvalidHeader {
-            path: path_buf.clone(),
-            detail: format!("Failed to read the file header: {e}"),
-        })?;
-    if &head[..4] != WAL_MAGIC {
-        return Err(WalError::InvalidHeader {
-            path: path_buf,
-            detail: format!("Invalid magic bytes: expected CXWL, got {:?}", &head[..4]),
-        });
-    }
-    let mut scan = WalScan {
-        version: u16::from_le_bytes([head[4], head[5]]),
-        ..WalScan::default()
-    };
-    if scan.version != WAL_VERSION {
-        return Ok(scan);
-    }
-
+    check_header(path, &mut file)?;
+    let mut scan = WalScan::default();
     let mut offset = WAL_HEADER_SIZE as u64;
     let mut rec = [0u8; WAL_RECORD_HEADER_SIZE];
     loop {
@@ -555,7 +529,6 @@ mod tests {
         let files = crate::wal::list_wal_files(dir.path()).unwrap();
         let path = &files.last().unwrap().1;
         let all = scan_headers(path, 0).unwrap();
-        assert_eq!(all.version, WAL_VERSION);
         assert_eq!(all.records_above_floor, 4);
         assert_eq!((all.seq_first, all.seq_last), (Some(1), Some(4)));
         assert!(!all.torn_tail);
@@ -573,13 +546,14 @@ mod tests {
         assert!(torn.torn_tail);
         assert_eq!(torn.records_above_floor, 3);
 
-        // Another generation: the version is reported, nothing counted.
+        // Another format is refused, not counted.
         let mut foreign = bytes.clone();
         foreign[4..6].copy_from_slice(&(WAL_VERSION + 1).to_le_bytes());
         std::fs::write(path, &foreign).unwrap();
-        let other = scan_headers(path, 0).unwrap();
-        assert_eq!(other.version, WAL_VERSION + 1);
-        assert_eq!(other.records_above_floor, 0);
+        assert!(matches!(
+            scan_headers(path, 0),
+            Err(WalError::UnsupportedVersion { .. })
+        ));
     }
 
     #[test]
@@ -897,13 +871,13 @@ mod tests {
         assert!(matches!(result, Err(WalError::InvalidHeader { .. })));
     }
 
-    /// A log from another format generation is its own error, and says what
+    /// A log of another format version is its own error, and says what
     /// to do about it.
     ///
     /// Not `InvalidHeader`: the header is well formed, and the remedy differs.
     /// See `crate::format`.
     #[test]
-    fn a_log_from_another_generation_is_not_an_invalid_header() {
+    fn a_log_of_another_format_is_not_an_invalid_header() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bad.cxwl");
         let mut data = Vec::new();
@@ -913,11 +887,11 @@ mod tests {
 
         let err = match WalReader::open(&path) {
             Err(e) => e,
-            Ok(_) => panic!("a foreign format generation must be refused"),
+            Ok(_) => panic!("a foreign format version must be refused"),
         };
         assert!(
             matches!(err, WalError::UnsupportedVersion { .. }),
-            "a foreign format generation must not be reported as a malformed \
+            "a foreign format version must not be reported as a malformed \
              header or as corruption, which send an operator looking for a \
              failing disk: got {err}"
         );

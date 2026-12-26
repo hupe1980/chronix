@@ -1,5 +1,6 @@
 //! Accessor methods (getters / setters) for [`Chronix`].
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -326,15 +327,11 @@ impl Chronix {
         };
         let shard_count = self.catalog.read().shard_count();
         let memtable_memory_bytes = self.shards.total_memory();
-        let interner_memory_bytes = self.shards.total_interner_memory();
         let wal_buffer_bytes = self.wal.memory_bytes();
         let catalog_memory_bytes = self.catalog.read().memory_bytes();
         let measurement_count = self.schema.measurement_count();
         let wal_sequence = self.wal.current_sequence();
-        let tombstone_count = {
-            let ts = self.tombstones.read();
-            ts.len()
-        };
+        let tombstone_count = self.catalog.read().tombstones().len();
         let leased_segments = self.segment_leases.len();
 
         // Emit gauge metrics so Prometheus/OTLP scrapers pick them up.
@@ -342,7 +339,6 @@ impl Chronix {
         gauge!("chronix_segment_count").set(segment_count as f64);
         gauge!("chronix_shard_count").set(shard_count as f64);
         gauge!("chronix_memtable_memory_bytes").set(memtable_memory_bytes as f64);
-        gauge!("chronix_interner_memory_bytes").set(interner_memory_bytes as f64);
         gauge!("chronix_wal_buffer_bytes").set(wal_buffer_bytes as f64);
         gauge!("chronix_catalog_memory_bytes").set(catalog_memory_bytes as f64);
         gauge!("chronix_measurement_count").set(measurement_count as f64);
@@ -356,7 +352,6 @@ impl Chronix {
             segment_count,
             shard_count,
             memtable_memory_bytes,
-            interner_memory_bytes,
             wal_buffer_bytes,
             catalog_memory_bytes,
             measurement_count,
@@ -405,20 +400,18 @@ impl Chronix {
     pub fn measurement_names_in(&self, namespace: Option<&str>) -> Vec<String> {
         let pending = self.catalog.read().pending_measurement_drops().clone();
         let Some(namespace) = namespace else {
-            return self
-                .schema
-                .measurement_names()
-                .into_iter()
-                .filter(|m| !pending.contains_key(m))
-                .collect();
+            let mut names = self.schema.measurement_names();
+            names.retain(|m| !pending.contains_key(m));
+            names.sort_unstable();
+            return names;
         };
         let mut names: Vec<String> = self
             .namespace_measurements
             .get(namespace)
             .map(|set| {
-                set.iter()
+                set.keys()
                     .filter(|m| !pending.contains_key(m.as_str()))
-                    .map(|m| m.clone())
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default();
@@ -440,7 +433,7 @@ impl Chronix {
             Some(namespace) => self
                 .namespace_measurements
                 .get(namespace)
-                .is_some_and(|set| set.contains(measurement)),
+                .is_some_and(|held| held.contains_key(measurement)),
         }
     }
 
@@ -628,14 +621,8 @@ impl Chronix {
 
     /// Every distinct tag key this database holds.
     ///
-    /// **Both halves.** The inverted index is built at flush, so it knows
-    /// only the segments on disk; a series written a second ago is in no
-    /// segment and therefore in no index. Answering from the index alone —
-    /// which this did — meant a freshly started gateway reported *no labels
-    /// at all* until its first flush, and a tag that only ever appears in
-    /// recent data was permanently invisible. The server's `/labels` never
-    /// had the bug because it scans; this is the embedded answer to the same
-    /// question, and the two must agree.
+    /// The inverted index is built at flush, so it knows only the segments on
+    /// disk; series that are still in the memtable are added to it.
     ///
     /// Sorted, and deduplicated across the two sources.
     #[must_use]
@@ -720,15 +707,10 @@ fn directory_size(root: &Path) -> u64 {
     total
 }
 
-/// Build the namespace → measurements index from a set of canonical series
-/// keys.
-///
-/// A canonical key is `measurement\0k1\0v1\0k2\0v2…` with the tags sorted,
-/// so both halves are already here — the index only makes the lookup cheap
-/// enough for the SQL planner to ask on every table reference.
+/// The number of known series for each namespace and measurement.
 pub(super) fn index_by_namespace(
     known_series: &dashmap::DashSet<String>,
-) -> dashmap::DashMap<String, dashmap::DashSet<String>> {
+) -> dashmap::DashMap<String, HashMap<String, usize>> {
     let index = dashmap::DashMap::new();
     for key in known_series.iter() {
         record_series(&index, key.as_str());
@@ -769,74 +751,67 @@ impl Chronix {
     /// not dropped. Reading it takes no lock.
     #[must_use]
     pub fn namespace_usage(&self, namespace: &str) -> crate::tenancy::NamespaceUsage {
+        let held = self.namespace_measurements.get(namespace);
         crate::tenancy::NamespaceUsage {
-            series: self
-                .namespace_series
-                .get(namespace)
-                .map_or(0, |n| *n as u64),
-            measurements: self
-                .namespace_measurements
-                .get(namespace)
-                .map_or(0, |set| u32::try_from(set.len()).unwrap_or(u32::MAX)),
+            series: held
+                .as_ref()
+                .map_or(0, |m| m.values().sum::<usize>() as u64),
+            measurements: held
+                .as_ref()
+                .map_or(0, |m| u32::try_from(m.len()).unwrap_or(u32::MAX)),
         }
     }
 
-    /// Re-derive the per-namespace series counts from `known_series`, under
-    /// the admission lock so no concurrent admission is lost.
+    /// Count the series of each namespace again, under the admission lock so
+    /// that no concurrent admission is lost.
     ///
-    /// Called by the passes that remove many series at once — a dropped
-    /// measurement, the cardinality repair — where decrementing one by one
-    /// would mean collecting what was removed.
+    /// Called by the cardinality repair, which removes many series at once. A
+    /// measurement without a series left stays: its data has expired, and a
+    /// tenant must still be able to query the empty table.
     pub(super) fn recount_namespace_series(&self) {
         let _admission = self.admission.lock();
-        let fresh = count_by_namespace(&self.known_series);
-        self.namespace_series
-            .retain(|namespace, _| fresh.contains_key(namespace));
-        for (namespace, count) in fresh {
-            self.namespace_series.insert(namespace, count);
+        let fresh = index_by_namespace(&self.known_series);
+        for mut held in self.namespace_measurements.iter_mut() {
+            let counts = fresh.get(held.key());
+            for (measurement, count) in held.value_mut() {
+                *count = counts
+                    .as_ref()
+                    .and_then(|c| c.get(measurement).copied())
+                    .unwrap_or(0);
+            }
         }
     }
 
-    /// Release one series from its namespace's count — the whole-series
-    /// delete, which removes series one at a time.
+    /// Release one deleted series from its namespace. A measurement is gone
+    /// from the namespace with its last series.
     pub(super) fn release_namespace_series(&self, canonical: &str) {
-        let Some((_, namespace)) = split_canonical(canonical) else {
+        let Some((measurement, namespace)) = split_canonical(canonical) else {
             return;
         };
         let _admission = self.admission.lock();
-        if let Some(mut count) = self.namespace_series.get_mut(namespace) {
+        if let Some(mut held) = self.namespace_measurements.get_mut(namespace)
+            && let Some(count) = held.get_mut(measurement)
+        {
             *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(measurement);
+            }
         }
-        self.namespace_series
-            .remove_if(namespace, |_, count| *count == 0);
+        self.namespace_measurements
+            .remove_if(namespace, |_, held| held.is_empty());
     }
-}
-
-/// The number of known series per namespace, built in one pass over the set.
-pub(super) fn count_by_namespace(
-    known_series: &dashmap::DashSet<String>,
-) -> dashmap::DashMap<String, usize> {
-    let counts = dashmap::DashMap::new();
-    for key in known_series.iter() {
-        if let Some((_, namespace)) = split_canonical(key.as_str()) {
-            *counts.entry(namespace.to_string()).or_insert(0) += 1;
-        }
-    }
-    counts
 }
 
 /// Record one canonical series key in the index.
 pub(super) fn record_series(
-    index: &dashmap::DashMap<String, dashmap::DashSet<String>>,
+    index: &dashmap::DashMap<String, HashMap<String, usize>>,
     canonical: &str,
 ) {
     let Some((measurement, namespace)) = split_canonical(canonical) else {
         return;
     };
-    index
-        .entry(namespace.to_string())
-        .or_default()
-        .insert(measurement.to_string());
+    let mut held = index.entry(namespace.to_string()).or_default();
+    *held.entry(measurement.to_string()).or_insert(0) += 1;
 }
 
 /// The measurement and namespace of a canonical series key.

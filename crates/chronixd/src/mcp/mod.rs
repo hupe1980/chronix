@@ -28,7 +28,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
 
 use crate::http::AppState;
-use crate::namespace::NamespaceContext;
+use crate::namespace::Caller;
 
 pub use crate::config::MCP_TOOLS;
 
@@ -120,19 +120,18 @@ impl ChronixMcp {
         self.state.config.mcp.tools.iter().any(|t| t == name)
     }
 
-    /// The caller's namespace, from the HTTP request the tool call arrived
-    /// in; `None` over stdio.
-    fn namespace(context: &RequestContext<RoleServer>) -> Option<NamespaceContext> {
-        context
-            .extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<NamespaceContext>().cloned())
+    /// The caller, from the HTTP request the tool call arrived in; over stdio
+    /// there is none, and nobody to tell apart.
+    fn caller(&self, context: &RequestContext<RoleServer>) -> Caller {
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        let none = axum::http::Extensions::new();
+        Caller::of(&self.state, parts.map_or(&none, |parts| &parts.extensions))
     }
 
-    async fn call(&self, name: &str, args: Value, ns: Option<NamespaceContext>) -> CallToolResult {
+    async fn call(&self, name: &str, args: Value, caller: Caller) -> CallToolResult {
         let ctx = tools::Ctx {
             state: self.state.clone(),
-            ns,
+            caller,
             max_bytes: self.state.config.mcp.max_result_bytes,
         };
         macro_rules! run {
@@ -220,7 +219,7 @@ impl ServerHandler for ChronixMcp {
             ));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let ns = Self::namespace(&context);
+        let ns = self.caller(&context);
         Ok(self.call(&request.name, args, ns).await.into())
     }
 }

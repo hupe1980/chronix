@@ -201,18 +201,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "argon2"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
-dependencies = [
- "base64ct",
- "blake2",
- "cpufeatures 0.3.1",
- "password-hash",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -597,6 +585,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-tungstenite"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6ab5b7664abf9ccae07576888c72bc93750c7090c1ff4ffee9317cc05d11618"
+dependencies = [
+ "atomic-waker",
+ "futures-core",
+ "futures-io",
+ "futures-task",
+ "futures-util",
+ "log",
+ "pin-project-lite",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+]
+
+[[package]]
 name = "atoi"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -726,12 +734,6 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
-name = "base64ct"
-version = "1.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "better_io"
@@ -1151,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "chronix"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "async-stream",
@@ -1194,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-analytics"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "chronix-core",
@@ -1217,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-cluster"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "chronix-analytics",
@@ -1248,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "dashmap",
  "fnv",
@@ -1266,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-dsim"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "chronix-meta",
  "openraft",
@@ -1279,19 +1281,17 @@ dependencies = [
 
 [[package]]
 name = "chronix-encoding"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
- "chronix-core",
  "criterion",
  "pco",
  "proptest",
- "rand 0.10.4",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "chronix-engine"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aes-gcm",
  "arrow",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-meta"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "futures",
  "metrics",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "chronix-query"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "chronix-core",
@@ -1363,13 +1363,13 @@ dependencies = [
 
 [[package]]
 name = "chronix-security"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "aes-gcm",
- "argon2",
  "base64 0.23.1",
  "cedar-policy",
  "chronix-core",
+ "criterion",
  "dashmap",
  "hmac",
  "jsonwebtoken",
@@ -1383,22 +1383,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "ureq",
  "zeroize",
 ]
 
 [[package]]
 name = "chronix-streaming"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
  "chronix-core",
+ "criterion",
  "dashmap",
  "fnv",
  "hmac",
@@ -1422,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "chronixd"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -1463,8 +1462,9 @@ dependencies = [
  "regex",
  "reqwest",
  "rmcp",
- "rumqttc",
+ "rumqttc-v4-next",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "snap",
@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "chronixd-cluster"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2879,6 +2879,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "ferroid"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2924,9 +2930,9 @@ dependencies = [
 
 [[package]]
 name = "flume"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
+checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -3413,7 +3419,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2",
  "tokio",
  "tower-service",
  "tracing",
@@ -3860,9 +3866,9 @@ dependencies = [
 
 [[package]]
 name = "krafka"
-version = "0.33.1"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ce85bdbaea1f680436bc0bd83e30db56578654c29e1381a0f6ff0be7d6e0e34"
+checksum = "c03a0d2c53d9d6b9ecd378a11e109b9e5384cba19103a1c7001d481d11da6a75"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -3879,19 +3885,20 @@ dependencies = [
  "rand 0.9.5",
  "regex-lite",
  "rustls",
- "ruzstd",
+ "serde",
+ "serde_json",
  "sha2",
  "snap",
- "socket2 0.5.10",
+ "socket2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-socks",
  "tokio-util",
  "tracing",
  "webpki-roots",
  "zeroize",
+ "zrip-decode",
 ]
 
 [[package]]
@@ -4309,6 +4316,16 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mqttbytes-core-next"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce8c5522d88f3aa40fd5639754944b44932aa5a49a980f2e7e8a32bad844ad7b"
+dependencies = [
+ "bytes",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4765,16 +4782,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "password-hash"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
-dependencies = [
- "getrandom 0.4.3",
- "phc",
-]
-
-[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4848,17 +4855,6 @@ dependencies = [
  "hashbrown 0.15.5",
  "indexmap 2.14.2",
  "serde",
-]
-
-[[package]]
-name = "phc"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
-dependencies = [
- "base64ct",
- "ctutils",
- "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -5232,7 +5228,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5271,7 +5267,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -5656,19 +5652,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "rumqttc"
-version = "0.25.1"
+name = "rumqttc-core-next"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0feff8d882bff0b2fddaf99355a10336d43dd3ed44204f85ece28cf9626ab519"
+checksum = "74c0ec585af44e96b4e54c87bf85d21288d6e77ca99b3c1dcb41bbc0f064f635"
 dependencies = [
+ "async-tungstenite",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+]
+
+[[package]]
+name = "rumqttc-v4-next"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5e1ab978b72e3b48f3e5a3ecea6a75be311552d677edc2af3daf152ba053d41"
+dependencies = [
+ "async-tungstenite",
  "bytes",
  "fixedbitset",
  "flume",
  "futures-util",
  "log",
+ "mqttbytes-core-next",
+ "rumqttc-core-next",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
+ "tokio-rustls",
  "tokio-util",
 ]
 
@@ -5835,15 +5853,6 @@ dependencies = [
  "quick-error",
  "tempfile",
  "wait-timeout",
-]
-
-[[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
 ]
 
 [[package]]
@@ -6088,6 +6097,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6215,16 +6235,6 @@ name = "snap"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "socket2"
@@ -6593,7 +6603,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -6616,18 +6626,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
- "tokio",
-]
-
-[[package]]
-name = "tokio-socks"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7e2948f60dbe26b35f2c7fb74ac2854c1fddded0fe9d7548fcc674a246f7615"
-dependencies = [
- "either",
- "futures-util",
- "thiserror 1.0.69",
  "tokio",
 ]
 
@@ -6729,7 +6727,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
- "socket2 0.6.5",
+ "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -6997,6 +6995,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.4",
+ "rustls",
+ "rustls-pki-types",
+ "sha1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7110,14 +7126,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
 dependencies = [
  "base64 0.23.1",
- "flate2",
  "log",
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots",
 ]
 
 [[package]]
@@ -7863,6 +7877,22 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zrip-core"
+version = "0.14.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8856878f4715c1f7a8ba869fbf4a5769cdd7983e1955bcae44443581d35b309"
+
+[[package]]
+name = "zrip-decode"
+version = "0.8.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "276c76ef69db206269cfa373e8b62e4f9daebde8623d12400269f77f4ef98aa0"
+dependencies = [
+ "fearless_simd",
+ "zrip-core",
+]
 
 [[package]]
 name = "zstd"

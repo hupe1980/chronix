@@ -197,7 +197,7 @@ fn groups_by_the_configured_tags() {
 }
 
 /// `first` and `last` are what turn a meter reading into consumption per
-/// bucket — the design partner's request — and re-materialising a range
+/// bucket, and re-materialising a range
 /// (what a crash between the backfill and the watermark save would cause)
 /// changes nothing, because a bucket point overwrites its earlier self.
 #[test]
@@ -248,10 +248,11 @@ fn first_and_last_are_exact_and_rematerialising_is_idempotent() {
     };
     check(&db);
 
-    // Re-materialise the same hour: the same four points, overwritten.
+    // Declare it again from scratch: the same four points, overwritten.
+    db.delete_rollup("meter_15m").unwrap();
     db.create_rollup(
         RollupBuilder::new()
-            .name("meter_15m_again")
+            .name("meter_15m")
             .source("meter")
             .target("meter_15m")
             .bucket(TimeBucket::fixed_ns(15 * MINUTE))
@@ -742,7 +743,7 @@ fn a_rollup_reports_the_field_columns_it_cannot_aggregate() {
 /// `rollup_where` filters both halves of the view, and refuses a tag the
 /// rollup does not group by.
 ///
-/// Asked for by the design partner: without it a caller reads every tag group
+/// Without it a caller reads every tag group
 /// and discards all but one, which is bounded for a handful of measurement
 /// points and a whole-group-set materialisation for anyone with real
 /// cardinality.

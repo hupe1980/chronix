@@ -64,9 +64,6 @@ async fn start_server_with(multi_tenancy: bool) -> (String, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: Arc::new(registry),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig {
@@ -142,6 +139,10 @@ async fn query_json(base: &str, ns: &str, measurement: &str) -> Vec<Value> {
         .send()
         .await
         .unwrap();
+    if resp.status() == StatusCode::NOT_FOUND {
+        // What a name nobody has written answers, whoever else has written it.
+        return Vec::new();
+    }
     assert_eq!(resp.status(), StatusCode::OK, "query in {ns} failed");
     resp.json().await.unwrap()
 }
@@ -445,7 +446,7 @@ async fn an_authenticated_query_returns_data() {
 
     let resp = client()
         .post(format!("{base}/api/v1/write"))
-        .header("authorization", "Bearer test-key")
+        .header("authorization", "Bearer tenancy-test-key")
         .json(&json!({
             "measurement": "power",
             "tags": {"host": "h"},
@@ -459,7 +460,7 @@ async fn an_authenticated_query_returns_data() {
 
     let resp = client()
         .post(format!("{base}/api/v1/chronix/query"))
-        .header("authorization", "Bearer test-key")
+        .header("authorization", "Bearer tenancy-test-key")
         .json(&json!({"measurement": "power"}))
         .send()
         .await
@@ -486,7 +487,7 @@ async fn start_authenticated_server() -> (String, TempDir) {
     let auth_config = chronixd::config::AuthConfig {
         api_keys: vec![chronixd::config::ApiKeyEntry {
             name: "tester".to_string(),
-            key: "test-key".to_string(),
+            key: "tenancy-test-key".to_string(),
             namespaces: Vec::new(),
             admin: false,
             roles: Vec::new(),
@@ -504,9 +505,6 @@ async fn start_authenticated_server() -> (String, TempDir) {
         sql_contexts,
         auth_state: Some(auth_state),
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),
@@ -644,56 +642,177 @@ async fn the_schema_endpoint_hides_another_tenants_measurement() {
     );
 }
 
-/// Rollup names are global in the registry, so two tenants creating `hourly`
-/// collided: the second either failed or silently redefined the first's
-/// aggregation. Names are qualified per namespace, and the list endpoint
-/// shows a tenant only its own.
-#[tokio::test]
-async fn rollups_are_per_namespace() {
-    let (base, _tmp) = start_multi_tenant_server().await;
+async fn create_rollup(base: &str, key: Option<&str>, retention: Value) -> reqwest::Response {
+    let request = client()
+        .post(format!("{base}/api/v1/rollups"))
+        .header("X-Namespace", "tenant-a")
+        .json(&json!({
+            "name": "hourly",
+            "source_measurement": "cpu",
+            "target_measurement": "cpu_hourly",
+            "every": "1h",
+            "aggregations": ["avg"],
+            "retention_seconds": retention
+        }));
+    match key {
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+    .send()
+    .await
+    .unwrap()
+}
 
-    for ns in ["tenant-a", "tenant-b"] {
+async fn rollup_names(base: &str, ns: &str) -> Vec<String> {
+    let body: Value = client()
+        .get(format!("{base}/api/v1/rollups"))
+        .header("X-Namespace", ns)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = body["items"].as_array().unwrap().iter();
+    items
+        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A tier covers a measurement every tenant shares. Each tenant could declare
+/// its own over the same rows, and its retention then expired the others'.
+#[tokio::test]
+async fn a_rollup_is_shared_and_listed_to_those_who_hold_its_source() {
+    let (base, _tmp) = start_multi_tenant_server().await;
+    let ts = 1_700_000_000_000_000_000_i64;
+    write_json(&base, "tenant-a", "cpu", "a1", 1.0, ts).await;
+
+    assert_eq!(
+        create_rollup(&base, None, json!(3600)).await.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(rollup_names(&base, "tenant-a").await, ["hourly"]);
+    assert!(rollup_names(&base, "tenant-b").await.is_empty());
+    write_json(&base, "tenant-b", "cpu", "b1", 2.0, ts).await;
+    assert_eq!(rollup_names(&base, "tenant-b").await, ["hourly"]);
+}
+
+/// The product wrapped to a negative retention, which expired everything.
+#[tokio::test]
+async fn a_retention_out_of_range_is_refused() {
+    let (base, _tmp) = start_server().await;
+    for secs in [json!(u64::MAX), json!(10_000_000_000_u64)] {
+        let resp = create_rollup(&base, None, secs).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_key_cannot_change_a_rollup() {
+    let (base, _tmp) = start_confined_server().await;
+    let key = Some("tenant-a-test-key");
+    let created = create_rollup(&base, key, Value::Null).await;
+    assert_eq!(created.status(), StatusCode::FORBIDDEN);
+    for (method, path) in [
+        (reqwest::Method::DELETE, "hourly"),
+        (reqwest::Method::POST, "hourly/refresh?start=0&end=1"),
+    ] {
         let resp = client()
-            .post(format!("{base}/api/v1/rollups"))
-            .header("X-Namespace", ns)
-            .json(&json!({
-                "name": "hourly",
-                "source_measurement": "cpu",
-                "target_measurement": "cpu_hourly",
-                "every": "1h",
-                "aggregations": ["avg"],
-                "group_by_tags": []
-            }))
+            .request(method, format!("{base}/api/v1/rollups/{path}"))
+            .bearer_auth("tenant-a-test-key")
+            .header("X-Namespace", "tenant-a")
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::CREATED,
-            "both tenants must be able to use the name `hourly`"
-        );
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
     }
+}
 
-    let resp = client()
-        .get(format!("{base}/api/v1/rollups"))
+/// Deleting a namespace removed its registry entry and kept its rows, which
+/// the next namespace of that name then inherited.
+#[tokio::test]
+async fn deleting_a_namespace_deletes_what_it_holds() {
+    let (base, _tmp) = start_multi_tenant_server().await;
+    let ts = 1_700_000_000_000_000_000_i64;
+    write_json(&base, "tenant-a", "cpu", "a1", 1.0, ts).await;
+    write_json(&base, "tenant-b", "cpu", "b1", 2.0, ts).await;
+    let declared = client()
+        .post(format!("{base}/api/v1/detectors"))
         .header("X-Namespace", "tenant-a")
+        .json(&json!({"name": "d", "source_measurement": "cpu", "field": "value", "zscore": 3.0}))
         .send()
         .await
         .unwrap();
+    assert_eq!(declared.status(), StatusCode::CREATED);
+
+    let namespaces = format!("{base}/api/v1/namespaces");
+    let delete = |name: &str| client().delete(format!("{namespaces}/{name}")).send();
+    let resp = delete("tenant-a").await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = resp.json().await.unwrap();
-    let rollups = body["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("paginated rollups: {body}"));
+    assert_eq!(body["series_deleted"], 1, "{body}");
     assert_eq!(
-        rollups.len(),
-        1,
-        "tenant-a must see exactly its own rollup, not tenant-b's: {body}"
+        delete("tenant-a").await.unwrap().status(),
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        rollups[0]["name"], "hourly",
-        "the qualified name must be stripped back to what the tenant asked for"
+        delete("default").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
     );
+
+    let created = client()
+        .post(&namespaces)
+        .json(&json!({"name": "tenant-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert!(query_json(&base, "tenant-a", "cpu").await.is_empty());
+    assert_eq!(query_json(&base, "tenant-b", "cpu").await.len(), 1);
+    let detectors: Value = client()
+        .get(format!("{base}/api/v1/detectors"))
+        .header("X-Namespace", "tenant-a")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detectors["total"], 0, "{detectors}");
+}
+
+/// A misspelt `tags` or `range` widened a delete to the whole measurement.
+#[tokio::test]
+async fn a_misspelt_delete_deletes_nothing() {
+    let (base, _tmp) = start_server().await;
+    write_json(
+        &base,
+        "default",
+        "cpu",
+        "a1",
+        1.0,
+        1_700_000_000_000_000_000,
+    )
+    .await;
+    for (path, body) in [
+        (
+            "delete",
+            json!({"measurement": "cpu", "tag": {"host": "x"}}),
+        ),
+        (
+            "delete_batch",
+            json!({"deletes": [{"measurement": "cpu", "time_range": {"start": 0, "end": 1}}]}),
+        ),
+    ] {
+        let resp = client()
+            .post(format!("{base}/api/v1/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+    }
+    assert_eq!(query_json(&base, "default", "cpu").await.len(), 1);
 }
 
 // ── The header is not authority ────────────────────────────────────────
@@ -710,7 +829,7 @@ async fn a_key_confined_to_one_namespace_cannot_read_another() {
     // tenant-a's own key writes and reads its own namespace.
     let resp = client()
         .post(format!("{base}/api/v1/write"))
-        .header("authorization", "Bearer key-a")
+        .header("authorization", "Bearer tenant-a-test-key")
         .header("X-Namespace", "tenant-a")
         .json(&json!({
             "measurement": "cpu",
@@ -731,7 +850,7 @@ async fn a_key_confined_to_one_namespace_cannot_read_another() {
     ] {
         let resp = client()
             .post(format!("{base}{path}"))
-            .header("authorization", "Bearer key-a")
+            .header("authorization", "Bearer tenant-a-test-key")
             .header("X-Namespace", "tenant-b")
             .json(&body.unwrap())
             .send()
@@ -744,16 +863,16 @@ async fn a_key_confined_to_one_namespace_cannot_read_another() {
         );
     }
 
-    // And tenant-b's key still works in tenant-b.
+    // And tenant-b's key still works in tenant-b, which has no `cpu`.
     let resp = client()
         .post(format!("{base}/api/v1/chronix/query"))
-        .header("authorization", "Bearer key-b")
+        .header("authorization", "Bearer tenant-b-test-key")
         .header("X-Namespace", "tenant-b")
         .json(&json!({"measurement": "cpu"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "tenant-b's own key");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "tenant-b's own key");
 }
 
 /// A key naming no namespaces is unconfined, which erases the tenant
@@ -826,14 +945,14 @@ async fn start_confined_server() -> (String, TempDir) {
         api_keys: vec![
             chronixd::config::ApiKeyEntry {
                 name: "a".to_string(),
-                key: "key-a".to_string(),
+                key: "tenant-a-test-key".to_string(),
                 namespaces: vec!["tenant-a".to_string()],
                 admin: false,
                 roles: Vec::new(),
             },
             chronixd::config::ApiKeyEntry {
                 name: "b".to_string(),
-                key: "key-b".to_string(),
+                key: "tenant-b-test-key".to_string(),
                 namespaces: vec!["tenant-b".to_string()],
                 admin: false,
                 roles: Vec::new(),
@@ -852,9 +971,6 @@ async fn start_confined_server() -> (String, TempDir) {
         sql_contexts,
         auth_state: Some(auth_state),
         namespace_registry: Arc::new(registry),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig {

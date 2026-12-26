@@ -2,16 +2,11 @@
 # Print the workspace's publishable crates in dependency order, one per line.
 #
 # crates.io rejects a crate whose dependencies it cannot resolve, so a release
-# has to upload them bottom-up. Deriving the order from the manifests keeps it
-# correct across dependency changes; a hand-maintained list is only checked on
-# release day, which is the worst time to find out it is stale.
+# has to upload them bottom-up. The order is derived from the manifests.
 #
 # `--check` validates the publish steps in `.github/workflows/release.yml`
 # against the manifests: same set of crates, and every crate after the ones it
-# depends on. **Not** against this script's own output, which is one
-# linearisation of several correct ones — comparing to it failed a release for
-# a reshuffle that would have published perfectly, when removing the
-# `chronix-engine → chronix-security` edge freed those two to swap.
+# depends on. Any valid order passes, not only the one this script prints.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

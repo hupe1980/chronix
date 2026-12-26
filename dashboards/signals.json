@@ -15,17 +15,15 @@
       },
       {
         "datasource": {
-          "type": "simpod-json-datasource",
-          "uid": "chronix-signals"
+          "type": "prometheus",
+          "uid": "${datasource}"
         },
         "enable": true,
         "hide": false,
         "iconColor": "#FF5722",
-        "name": "Chronix Signals",
-        "type": "tags",
-        "target": {
-          "url": "/api/v1/annotations"
-        }
+        "name": "Signals fired",
+        "expr": "increase(chronix_signal_fired_total[1m]) > 0",
+        "titleFormat": "Signal fired"
       }
     ]
   },

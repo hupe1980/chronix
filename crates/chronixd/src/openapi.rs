@@ -1018,7 +1018,7 @@ fn build_openapi(server_url: &str) -> OpenApi {
         ),
     );
 
-    // ── Rollups, annotations, dashboards ───────────────────────────
+    // ── Rollups, dashboards ────────────────────────────────────────
     paths = paths.path(
         "/api/v1/rollups/{name}",
         PathItem::new(
@@ -1042,29 +1042,6 @@ fn build_openapi(server_url: &str) -> OpenApi {
                      next maintenance pass.",
                 ))
                 .response("200", ok_json("Refresh result", obj_schema()))
-                .build(),
-        ),
-    );
-    paths = paths.path(
-        "/api/v1/annotations",
-        PathItem::new(
-            HttpMethod::Get,
-            OperationBuilder::new()
-                .tag("Streaming")
-                .summary(Some("Annotations for a time range"))
-                .description(Some("Fired signals in the Grafana annotation shape."))
-                .response("200", ok_json("Annotations", obj_schema()))
-                .build(),
-        ),
-    );
-    paths = paths.path(
-        "/api/v1/annotations/stream",
-        PathItem::new(
-            HttpMethod::Get,
-            OperationBuilder::new()
-                .tag("Streaming")
-                .summary(Some("Annotation stream (SSE)"))
-                .response("200", ok_empty("SSE stream"))
                 .build(),
         ),
     );
@@ -1129,7 +1106,7 @@ fn build_openapi(server_url: &str) -> OpenApi {
         ),
     );
 
-    // ── Admin: keys and models ─────────────────────────────────────
+    // ── Admin: keys ────────────────────────────────────────────────
     paths = paths.path(
         "/api/v1/admin/auth/keys",
         PathItem::new(
@@ -1149,39 +1126,6 @@ fn build_openapi(server_url: &str) -> OpenApi {
                 .tag("Admin")
                 .summary(Some("Revoke an API key"))
                 .response("200", ok_json("Revoked", obj_schema()))
-                .build(),
-        ),
-    );
-    paths = paths.path(
-        "/api/v1/admin/analytics/models",
-        PathItem::new(
-            HttpMethod::Get,
-            OperationBuilder::new()
-                .tag("Admin")
-                .summary(Some("List fitted models"))
-                .response("200", ok_json("Models", obj_schema()))
-                .build(),
-        ),
-    );
-    paths = paths.path(
-        "/api/v1/admin/analytics/models/{measurement}/{name}",
-        PathItem::new(
-            HttpMethod::Get,
-            OperationBuilder::new()
-                .tag("Admin")
-                .summary(Some("Read or delete one fitted model"))
-                .response("200", ok_json("Model", obj_schema()))
-                .build(),
-        ),
-    );
-    paths = paths.path(
-        "/api/v1/admin/analytics/retrain",
-        PathItem::new(
-            HttpMethod::Post,
-            OperationBuilder::new()
-                .tag("Admin")
-                .summary(Some("Refit a model now"))
-                .response("200", ok_json("Retrain result", obj_schema()))
                 .build(),
         ),
     );

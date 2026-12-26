@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rumqttc::{AsyncClient, MqttOptions, QoS};
+use rumqttc::{AsyncClient, Broker, MqttOptions, PublishOptions, QoS};
 use tempfile::TempDir;
 
 use testcontainers_modules::mosquitto::Mosquitto;
@@ -55,11 +55,12 @@ fn make_mqtt_config(
     MqttConfig {
         namespace: "default".to_string(),
         broker: broker.to_string(),
-        port,
+        port: Some(port),
         client_id: format!("chronix-test-{}", rand::random::<u32>()),
         topics,
         qos: 1,
         format,
+        tls: false,
         ca_cert: None,
         client_cert: None,
         client_key: None,
@@ -73,11 +74,8 @@ fn make_mqtt_config(
 /// Create a rumqttc publisher client connected to the broker.
 async fn make_publisher(broker: &str, port: u16) -> AsyncClient {
     let client_id = format!("test-pub-{}", rand::random::<u32>());
-    let mut opts = MqttOptions::new(client_id, broker, port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    opts.set_clean_session(true);
-
-    let (client, mut eventloop) = AsyncClient::new(opts, 64);
+    let options = MqttOptions::new(client_id, Broker::tcp(broker, port));
+    let (client, mut eventloop) = AsyncClient::builder(options).capacity(64).build();
 
     // Spawn event loop driver in background
     tokio::spawn(async move {
@@ -126,7 +124,13 @@ async fn mqtt_json_end_to_end() {
         vec!["sensors/#".to_string()],
         ConnectorFormat::Json,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-json-test", config, db.clone(), false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-json-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
     subscriber.start().await.expect("subscriber start");
 
     // Give the subscriber time to connect and subscribe
@@ -143,7 +147,11 @@ async fn mqtt_json_end_to_end() {
 
     for msg in &messages {
         publisher
-            .publish(topic, QoS::AtLeastOnce, false, msg.as_bytes())
+            .publish(
+                topic,
+                msg.as_bytes().to_vec(),
+                PublishOptions::new(QoS::AtLeastOnce),
+            )
             .await
             .expect("MQTT publish failed");
     }
@@ -207,7 +215,13 @@ async fn mqtt_line_protocol_end_to_end() {
         vec!["metrics/#".to_string()],
         ConnectorFormat::LineProtocol,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-lp-test", config, db.clone(), false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-lp-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
     subscriber.start().await.expect("subscriber start");
 
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -221,7 +235,11 @@ async fn mqtt_line_protocol_end_to_end() {
 
     for line in &lines {
         publisher
-            .publish(topic, QoS::AtLeastOnce, false, line.as_bytes())
+            .publish(
+                topic,
+                line.as_bytes().to_vec(),
+                PublishOptions::new(QoS::AtLeastOnce),
+            )
             .await
             .expect("MQTT publish failed");
     }
@@ -282,7 +300,13 @@ async fn mqtt_topic_tags_applied() {
         vec!["sensors/#".to_string()],
         ConnectorFormat::Json,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-tags-test", config, db.clone(), false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-tags-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
     subscriber.start().await.expect("subscriber start");
 
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -293,9 +317,8 @@ async fn mqtt_topic_tags_applied() {
     publisher
         .publish(
             "sensors/building-1/temperature",
-            QoS::AtLeastOnce,
-            false,
             br#"{"tags":{"device":"sensor-42"},"fields":{"temp":22.5},"timestamp":1000}"#,
+            PublishOptions::new(QoS::AtLeastOnce),
         )
         .await
         .expect("publish");
@@ -367,7 +390,13 @@ async fn mqtt_decode_error_resilience() {
         vec!["test/#".to_string()],
         ConnectorFormat::Json,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-error-test", config, db.clone(), false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-error-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
     subscriber.start().await.expect("subscriber start");
 
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -378,16 +407,19 @@ async fn mqtt_decode_error_resilience() {
     publisher
         .publish(
             "test/metric",
-            QoS::AtLeastOnce,
-            false,
             br#"{"fields":{"value":1.0},"timestamp":1000}"#,
+            PublishOptions::new(QoS::AtLeastOnce),
         )
         .await
         .expect("publish valid");
 
     // Malformed JSON
     publisher
-        .publish("test/metric", QoS::AtLeastOnce, false, b"this is not json!")
+        .publish(
+            "test/metric",
+            b"this is not json!",
+            PublishOptions::new(QoS::AtLeastOnce),
+        )
         .await
         .expect("publish invalid");
 
@@ -395,9 +427,8 @@ async fn mqtt_decode_error_resilience() {
     publisher
         .publish(
             "test/metric",
-            QoS::AtLeastOnce,
-            false,
             br#"{"fields":{"value":2.0},"timestamp":2000}"#,
+            PublishOptions::new(QoS::AtLeastOnce),
         )
         .await
         .expect("publish valid 2");
@@ -458,7 +489,13 @@ async fn mqtt_connector_lifecycle_live() {
         vec!["lifecycle/#".to_string()],
         ConnectorFormat::Json,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-lifecycle", config, db, false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-lifecycle",
+        config,
+        db,
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     assert_eq!(subscriber.status().await, ConnectorStatus::Stopped);
 
@@ -517,7 +554,13 @@ async fn mqtt_multi_topic_routing() {
         vec!["devices/#".to_string()],
         ConnectorFormat::Json,
     );
-    let subscriber = MqttSubscriber::new_arc("mqtt-multi-test", config, db.clone(), false);
+    let subscriber = MqttSubscriber::new(
+        "mqtt-multi-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
     subscriber.start().await.expect("subscriber start");
 
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -528,9 +571,8 @@ async fn mqtt_multi_topic_routing() {
     publisher
         .publish(
             "devices/temperature",
-            QoS::AtLeastOnce,
-            false,
             br#"{"fields":{"value":22.5},"timestamp":1000}"#,
+            PublishOptions::new(QoS::AtLeastOnce),
         )
         .await
         .expect("publish temp");
@@ -538,9 +580,8 @@ async fn mqtt_multi_topic_routing() {
     publisher
         .publish(
             "devices/humidity",
-            QoS::AtLeastOnce,
-            false,
             br#"{"fields":{"value":65.0},"timestamp":2000}"#,
+            PublishOptions::new(QoS::AtLeastOnce),
         )
         .await
         .expect("publish humidity");

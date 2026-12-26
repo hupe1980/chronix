@@ -797,14 +797,14 @@ fn concurrent_writes_from_multiple_threads() {
     db.close().unwrap();
 }
 
-// ── Bloom filter persistence ───────────────────────────────────────
+// ── Series index persistence ───────────────────────────────────────
 
 #[test]
 fn series_indexes_persist_across_restart() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().to_path_buf();
 
-    // Phase 1: Insert, flush (writes .bloom sidecar files), close
+    // Phase 1: insert, flush (writes the .series files), close
     {
         let db = Chronix::open(default_config(&path)).unwrap();
         for i in 0..10 {
@@ -814,13 +814,10 @@ fn series_indexes_persist_across_restart() {
         db.close().unwrap();
     }
 
-    // Verify .bloom files exist on disk (segments are in shard subdirectories)
+    // The files are in the shard subdirectories.
     let segments_dir = path.join("segments");
-    let bloom_files: Vec<_> = walkdir(&segments_dir, "series");
-    assert!(
-        !bloom_files.is_empty(),
-        "Expected at least one .bloom sidecar file after flush"
-    );
+    let series_files: Vec<_> = walkdir(&segments_dir, "series");
+    assert!(!series_files.is_empty(), "no .series file after a flush");
 
     // Phase 2: Reopen — blooms should be loaded from disk
     {
@@ -1096,7 +1093,7 @@ fn last_value_from_flushed_segments() {
     db.close().unwrap();
 }
 
-// ── Drop measurement cleans bloom files ────────────────────────────
+// ── Drop measurement removes series files ────────────────────────────
 
 // 053-database-erasure/SR-001
 #[test]
@@ -1210,24 +1207,58 @@ fn drop_measurement_removes_series_index_sidecars() {
     }
     db.flush().unwrap();
 
-    // Verify bloom files exist
+    // Verify series files exist
     let segments_dir = tmp.path().join("segments");
-    let bloom_count_before = walkdir(&segments_dir, "series").len();
-    assert!(bloom_count_before > 0, "Expected bloom files after flush");
+    let series_count_before = walkdir(&segments_dir, "series").len();
+    assert!(series_count_before > 0, "no .series file after a flush");
 
     // Drop measurement
     let report = db.drop_measurement("cpu").unwrap();
-    assert_eq!(report.segments_removed, bloom_count_before);
+    assert_eq!(report.segments_removed, series_count_before);
     assert!(report.is_complete());
 
-    // Verify bloom files removed
-    let bloom_count_after = walkdir(&segments_dir, "series").len();
+    // Verify series files removed
+    let series_count_after = walkdir(&segments_dir, "series").len();
     assert_eq!(
-        bloom_count_after, 0,
-        "Bloom files should be removed after drop_measurement"
+        series_count_after, 0,
+        "series files should be removed after drop_measurement"
     );
 
     db.close().unwrap();
+}
+
+/// The sidecars are not synced, so a power cut can leave any of these.
+#[test]
+fn a_damaged_series_sidecar_is_rebuilt_at_open() {
+    for damage in ["empty", "zeroed", "missing"] {
+        let tmp = TempDir::new().unwrap();
+        let db = Chronix::open(default_config(tmp.path())).unwrap();
+        for host in ["srv-1", "srv-2"] {
+            db.insert(&cpu_point(host, 1000, 90.0)).unwrap();
+        }
+        db.flush().unwrap();
+        db.close().unwrap();
+
+        let sidecars = walkdir(&tmp.path().join("segments"), "series");
+        assert!(!sidecars.is_empty());
+        let intact: Vec<Vec<u8>> = sidecars.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        for (path, bytes) in sidecars.iter().zip(&intact) {
+            match damage {
+                "empty" => std::fs::write(path, []).unwrap(),
+                "zeroed" => std::fs::write(path, vec![0; bytes.len()]).unwrap(),
+                _ => std::fs::remove_file(path).unwrap(),
+            }
+        }
+
+        let db = Chronix::open(default_config(tmp.path())).unwrap();
+        let plan = db.query().measurement("cpu").tag("host", "srv-2");
+        let plan = plan.range(0, i64::MAX).build().unwrap();
+        assert_eq!(db.execute(&plan).unwrap().num_rows(), 1, "{damage}");
+        db.close().unwrap();
+        for (path, bytes) in sidecars.iter().zip(&intact) {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{damage}");
+        }
+    }
 }
 
 // ── Schema type conflict ───────────────────────────────────────────
@@ -1530,7 +1561,7 @@ fn cardinality_enforced_after_restart() {
 #[test]
 fn downsample_negative_timestamps() {
     use chronix_query::aggregate::AggFn;
-    use chronix_query::downsample::downsample;
+    use chronix_query::downsample::StreamingDownsampler;
 
     use arrow::array::{Float64Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1547,14 +1578,10 @@ fn downsample_negative_timestamps() {
     let batch = RecordBatch::try_new(schema, vec![timestamps, values]).unwrap();
 
     // Downsample with 10-unit buckets
-    let result = downsample(
-        &batch,
-        "value",
-        &TimeBucket::fixed_ns(10),
-        &AggFn::Sum,
-        None,
-    )
-    .unwrap();
+    let mut ds = StreamingDownsampler::new("value", TimeBucket::fixed_ns(10), AggFn::Sum).unwrap();
+    let mut out = ds.push(&batch).unwrap();
+    out.extend(ds.finish().unwrap());
+    let result = arrow::compute::concat_batches(&out[0].schema(), &out).unwrap();
 
     let ts_col = result
         .column_by_name(chronix_core::TIME_COLUMN)
@@ -1587,7 +1614,7 @@ fn downsample_negative_timestamps() {
 
 #[test]
 fn count_on_empty_returns_zero() {
-    use chronix_query::aggregate::{AggFn, aggregate_batch};
+    use chronix_query::aggregate::{AggFn, StreamingAggregator};
 
     use arrow::array::Float64Array;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1601,7 +1628,9 @@ fn count_on_empty_returns_zero() {
     ]));
     let batch = RecordBatch::new_empty(schema);
 
-    let result = aggregate_batch(&batch, &[AggFn::Count], &["value"], None).unwrap();
+    let mut agg = StreamingAggregator::new(&[AggFn::Count], &["value"], &[]);
+    agg.push(&batch, None).unwrap();
+    let result = agg.finish(None).unwrap();
     assert_eq!(result.num_rows(), 1);
     let count_col = result
         .column_by_name("value_count")

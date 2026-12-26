@@ -7,7 +7,6 @@
 //! - **[`bic`]** — Bayesian Information Criterion
 //! - **[`aicc`]** — Corrected Akaike Information Criterion
 //! - **Error metrics**: [`rmse`], [`mae`], [`mape`], [`smape`]
-//! - **[`ModelDiagnostics`]** — All-in-one diagnostics report
 
 use std::f64::consts::PI;
 
@@ -277,71 +276,6 @@ pub fn aicc(rss: f64, n: usize, k: usize) -> Option<f64> {
     Some(base + correction)
 }
 
-// ── Composite Diagnostics ──────────────────────────────────────────
-
-/// All-in-one diagnostics report for a fitted forecast model.
-#[derive(Debug, Clone)]
-pub struct ModelDiagnostics {
-    /// RMSE of in-sample residuals.
-    pub rmse: f64,
-    /// MAE of in-sample residuals.
-    pub mae: f64,
-    /// MAPE (if computable — `None` when actuals contain zeros).
-    pub mape: Option<f64>,
-    /// sMAPE.
-    pub smape: Option<f64>,
-    /// Sample autocorrelation function of residuals.
-    pub acf: Vec<f64>,
-    /// Ljung-Box test result.
-    pub ljung_box: Option<LjungBoxResult>,
-    /// BIC.
-    pub bic: Option<f64>,
-    /// AICc.
-    pub aicc: Option<f64>,
-}
-
-/// Compute comprehensive diagnostics from actual values, predictions,
-/// and model metadata.
-///
-/// # Arguments
-///
-/// - `actual`    — observed values
-/// - `predicted` — in-sample fitted values (same length as `actual`)
-/// - `n_params`  — number of estimated model parameters
-/// - `max_lag`   — max ACF / Ljung-Box lag (default: `min(20, n/5)`)
-///
-/// # Errors
-///
-/// Returns `None` if inputs are mismatched or too short.
-#[must_use]
-pub fn compute_diagnostics(
-    actual: &[f64],
-    predicted: &[f64],
-    n_params: usize,
-    max_lag: Option<usize>,
-) -> Option<ModelDiagnostics> {
-    if actual.len() != predicted.len() || actual.is_empty() {
-        return None;
-    }
-
-    let n = actual.len();
-    let residuals: Vec<f64> = actual.iter().zip(predicted).map(|(a, p)| a - p).collect();
-    let rss: f64 = residuals.iter().map(|r| r * r).sum();
-
-    let lag = max_lag.unwrap_or_else(|| 20.min(n / 5).max(1));
-
-    Some(ModelDiagnostics {
-        rmse: rmse(actual, predicted).unwrap_or(0.0),
-        mae: mae(actual, predicted).unwrap_or(0.0),
-        mape: mape(actual, predicted),
-        smape: smape(actual, predicted),
-        acf: residual_acf(&residuals, lag).unwrap_or_default(),
-        ljung_box: ljung_box(&residuals, lag, n_params, 0.05),
-        bic: bic(rss, n, n_params),
-        aicc: aicc(rss, n, n_params),
-    })
-}
-
 // ── Chi-squared survival (upper-tail) via regularized gamma ────────
 
 /// Approximate chi-squared survival function P(X > x) for X ~ χ²(df).
@@ -355,6 +289,26 @@ fn chi_squared_survival(x: f64, df: usize) -> f64 {
     let a = df as f64 / 2.0;
     let z = x / 2.0;
     regularized_upper_gamma(a, z)
+}
+
+/// The value a χ²(df) variable stays under with probability `p`.
+pub(crate) fn chi_squared_quantile(p: f64, df: usize) -> f64 {
+    let tail = 1.0 - p;
+    let mut high = df.max(1) as f64;
+    while chi_squared_survival(high, df) > tail && high < f64::MAX / 2.0 {
+        high *= 2.0;
+    }
+    let mut low = 0.0;
+    // Each step halves the bracket; 100 reach the resolution of an `f64`.
+    for _ in 0..100 {
+        let mid = f64::midpoint(low, high);
+        if chi_squared_survival(mid, df) > tail {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    f64::midpoint(low, high)
 }
 
 /// Regularized upper incomplete gamma function Q(a, z) = 1 - P(a, z).
@@ -440,13 +394,8 @@ fn gamma_cf(a: f64, z: f64) -> f64 {
 
 /// Lanczos approximation for ln(Γ(x)).
 ///
-/// `pub(crate)` because it is the crate's **only** implementation. There were
-/// two: this one, pinned by `ln_gamma_known_values`, and a copy in
-/// `multivariate::mv_forecast` carrying the g = 7 coefficients with `t = x +
-/// 6.5` — a g = 6 offset. Mismatched Lanczos parameters are not a precision
-/// problem: that copy returned 0.928 for `ln Γ(1)`, which is 0, and it sat
-/// under `ln_beta` → `regularized_incomplete_beta` → `f_distribution_sf`, so
-/// **every Granger causality p-value in the crate was wrong**.
+/// The crate's only implementation: the F distribution, and so every Granger
+/// p-value, rests on it.
 pub(crate) fn ln_gamma(x: f64) -> f64 {
     // Coefficients for g = 7, n = 9 (Lanczos).
     const COEFFS: [f64; 9] = [
@@ -601,25 +550,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_diagnostics_full() {
-        let actual: Vec<f64> = (0..100).map(|i| i as f64 * 0.5 + 10.0).collect();
-        let predicted: Vec<f64> = actual
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| v + 0.1 * ((i * 7 % 11) as f64 - 5.0))
-            .collect();
-
-        let diag = compute_diagnostics(&actual, &predicted, 2, None).unwrap();
-        assert!(diag.rmse > 0.0);
-        assert!(diag.mae > 0.0);
-        assert!(diag.mape.is_some());
-        assert!(diag.smape.is_some());
-        assert!(!diag.acf.is_empty());
-        assert!(diag.bic.is_some());
-        assert!(diag.aicc.is_some());
-    }
-
-    #[test]
     fn empty_inputs_return_none() {
         assert!(rmse(&[], &[]).is_none());
         assert!(mae(&[], &[]).is_none());
@@ -645,19 +575,32 @@ mod tests {
         assert!((ln_gamma(0.5) - (PI.sqrt().ln())).abs() < 1e-6);
     }
 
+    /// Tabulated χ² critical values, and the closed form at two degrees of
+    /// freedom, `-2 ln(1 - p)`.
+    #[test]
+    fn chi_squared_quantile_matches_the_tables() {
+        for (p, df, expected) in [
+            (0.95, 1, 3.841),
+            (0.99, 9, 21.666),
+            (0.95, 10, 18.307),
+            (0.99, 30, 50.892),
+        ] {
+            let got = chi_squared_quantile(p, df);
+            assert!((got - expected).abs() < 1e-3, "{p} {df}: {got}");
+        }
+        let exact = -2.0 * 0.0027_f64.ln();
+        assert!((chi_squared_quantile(0.9973, 2) - exact).abs() < 1e-9);
+    }
+
     #[test]
     fn chi_squared_survival_known() {
         // `scipy.stats.chi2.sf`, across both branches of
-        // `regularized_upper_gamma` and well into the tail — which is the
-        // half that was wrong. The series covers `z < a + 1`, i.e. small `x`
-        // for large `df`, and everything else went through the continued
-        // fraction; that one carried the partial numerators of the
-        // incomplete *beta* function, so `ljung_box` reported p = 0.0722
-        // where the answer is 0.0648.
+        // `regularized_upper_gamma` and well into the tail. The series covers
+        // `z < a + 1`, i.e. small `x` for large `df`; the rest goes through
+        // the continued fraction, which `ljung_box` depends on.
         //
-        // Two examples alone would not have caught it: the previous version
-        // of this test used χ²(2) at x = 0 and x = 4, both of which take the
-        // series branch, and it passed throughout.
+        // χ²(2) at x = 0 and x = 4 alone would not do: both take the
+        // series branch.
         #[rustfmt::skip]
         const REFERENCE: &[(f64, usize, f64)] = &[
             (0.1_f64, 1, 0.7518296340458492),

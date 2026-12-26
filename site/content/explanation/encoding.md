@@ -1,88 +1,80 @@
 +++
 title = "Encoding"
-description = "How Chronix compresses columns: pcodec first, ALP and the XOR codecs behind it, and per-block adaptive selection by trial encoding."
+description = "How Chronix compresses time-series columns: Pcodec for every number, dictionaries for text, with measured bytes per value and the reasons."
 weight = 60
-aliases = ["/internals/encoding/", "/reference/encoding/", "/internals/encoding-adaptive/"]
+aliases = ["/internals/encoding/", "/reference/encoding/", "/internals/encoding-adaptive/", "/internals/encoding-floats/", "/internals/encoding-integers/", "/internals/encoding-timestamps/", "/internals/encoding-dictionary/", "/explanation/encoding-floats/", "/explanation/encoding-integers-and-time/"]
 +++
 
-Every column block of a segment is encoded by a codec chosen for its data,
-then optionally compressed with LZ4 (the default) or Zstd. The choice is made
-per block by **trial**: a stratified sample is encoded with each candidate
-codec and the smallest output wins, so a workload the usual favourite handles
-badly costs one sample encode rather than a bad ratio. The winner is recorded in
-the block's metadata; the reader decodes without trying anything. Every codec is
-lossless, bit for bit. The codecs live in `chronix-encoding`, which is also
-published as a standalone crate.
+Chronix encodes every numeric column with **Pcodec** and every text column as a
+**dictionary**, or plain where values rarely repeat. Everything is lossless, bit for
+bit, and there is nothing to configure per column.
 
-## What each column type gets
+## What a value costs
 
-| Column | Candidates (tried; smallest wins) | Measured ratio | Pinned by |
+Measured on one full row group of 65,536 rows:
+
+| Column | Encoding | Plain | Encoded |
 |---|---|---|---|
-| Timestamps | pco, delta-of-delta | 2.7× jittered 1 s sampler, 345× with gaps, 1 092× perfectly regular | `chronix-encoding/tests/timestamp_codec_check.rs` |
-| Floats that are decimals (`231.45`) | pco, ALP, Chimp128, Patas, Chimp, Gorilla | 5–29× realistic meter and inverter data; 46–85× clean low-precision counters | `chronix-encoding/tests/codec_field_check.rs`, `float_codec_ratios.rs` |
-| Floats that are not | same list; an XOR codec usually wins | 1.0–2.5× | (same) |
-| Constant floats | RLE | a few bytes per block | |
-| Integers | RLE, frame-of-reference, pco, delta + zigzag | depends on range and steps | |
-| `Decimal` | the integer codecs, on the `i128` mantissa | 475× noisy power, 1 040× monotone register, 2 731× constant tariff | `chronix-encoding/tests/decimal_codec_ratios.rs` |
-| Strings (tags) | dictionary | depends on cardinality | |
-| Booleans | bitmap | 1 bit per value | |
+| Time, exactly every second | Pcodec | 8 bytes | 0.001 bytes |
+| Time, with 10 ms of jitter | Pcodec | 8 bytes | 0.51 bytes |
+| Voltage to a tenth, as `f64` | Pcodec | 8 bytes | 0.75 bytes |
+| Energy register, as `Decimal` | Pcodec | 16 bytes | 0.93 bytes |
+| A state such as `open` or `closed` | Dictionary | 6 bytes | 0.01 bytes |
 
-These are **column** ratios. A segment's ratio is set by its worst column and its
-fixed metadata: **6.2×** end to end on two-decimal meter readings
-(`chronix/tests/segment_compression.rs`). A column ratio quoted as a database
-ratio overstates it by an order of magnitude.
+A tag costs nothing per row: a segment stores each series' tags
+[once](@/explanation/memtable-and-segments.md#the-segment-file).
 
-## Why pcodec first
+These are single columns. Plan disk space with your own data, because the noisiest
+column decides the size of the file: `chronix_segment_compression_ratio` reports it for
+each segment written.
 
-Most metric values began as decimals — a meter reporting `231.45` W. IEEE 754
-stores that as a binary fraction, and XOR codecs (Gorilla, Chimp) then compress
-the bit pattern, which is nearly random in the low bits: about 1.0–1.2× on
-real data. **pco** and **ALP** instead recover the decimal integer behind the
-double (`23145 × 10⁻²`), check that it round-trips exactly, and encode the
-integers; pco then entropy-codes their deltas, which is where it pulls ahead of
-ALP (4–9× on the same data). Values that are not decimals fall through to the
-XOR codecs, which remain in the list for exactly that case. See
-[Float encoding](@/explanation/encoding-floats.md).
+## Why one numeric codec
 
-The same reasoning applies to timestamps: a sampler that jitters by a few
-milliseconds defeats delta-of-delta — its varint per point made a jittered
-column *larger* than plain (0.9×) — while pco entropy-codes the interval deltas
-(2.7×). Delta-of-delta stays a candidate for perfectly regular clocks. See
-[Integer, timestamp and dictionary encoding](@/explanation/encoding-integers-and-time.md).
+A meter reports `231.45`: the measured number is the integer 23145 with two decimals.
+As a double, it is a binary fraction whose low bits look random, and the next reading
+shares few of them. Codecs that XOR neighbouring doubles, such as
+[Gorilla](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf), save little on such data.
 
-## Decimals cost less than the floats they replace
+[Pcodec](https://arxiv.org/abs/2502.06112) finds the structure first and compresses
+what remains:
 
-A `Decimal` column never destroys the integer, so there is nothing to recover:
-the scale is stored once per column and the codec sees plain mantissas.
+1. **Mode.** It recognises that the values are multiples of 0.01, or integers with a
+   common factor, and works on the integers.
+2. **Delta.** It takes differences between neighbours when that helps, so a clock or a
+   counter becomes a nearly constant column.
+3. **Entropy coding.** It learns which ranges are common in this block and gives them
+   short codes.
 
-- **Narrow** blocks — every mantissa fits an `i64`, which is every realistic
-  one — go to the integer codecs and get the same trial.
-- **Wide** blocks — 38-digit quantities — use delta + zigzag + LEB128, at most
-  19 bytes per value.
+That covers what used to take a codec for each of timestamps, counters, gauges and
+constants. One codec also means one decoder to secure, and no trial encoding: a flush
+encodes each block once.
 
-The same data as `f64` reaches 85× on noisy power and 1 074× on the monotone
-register: exactness is worth 5.6× where float recovery struggles and costs two
-bytes per block where it does not.
+Values that are not decimals, such as the result of a sine, use their whole mantissa. No
+lossless codec does much with them.
+
+## Exact decimals
+
+A `Decimal` column stores the scale once and compresses the mantissas as integers. A
+column whose mantissas fit 64 bits costs what the same integers cost.
+
+## Text
+
+A dictionary stores each distinct string once and an index for every row; the indices
+are integers and go through Pcodec. When more than half the values are distinct, the
+strings are stored as they are.
+
+## When nothing helps
+
+A block that would not become at least 5 % smaller is stored plain.
 
 ## Block compression
 
-After encoding, a block may be compressed again:
-
-| Codec | Use |
-|---|---|
-| LZ4 (default) | fast decode; little gain on top of a good encoding |
-| Zstd (`zstd_level`, optional dictionary training) | smaller files when CPU is cheaper than disk |
-| none | latency first |
-
-A block that encoding already shrank about 8× is not compressed again — the
-second pass would cost CPU for nothing.
+`compression` applies LZ4 (the default) or Zstd to text, booleans and native histograms.
+Numbers are already entropy-coded and are not compressed a second time, so the setting
+matters only to a database with much text. `zstd_level` trades CPU at flush for size.
 
 ## Related
 
-- [Float encoding](@/explanation/encoding-floats.md) — pco, ALP and the XOR codecs in detail
-- [Integer, timestamp and dictionary encoding](@/explanation/encoding-integers-and-time.md)
-- [Memtable and segments](@/explanation/memtable-and-segments.md) — where blocks live
-
-References: Pelkonen et al., *Gorilla* (VLDB 2015); Liakos et al., *Chimp*
-(VLDB 2022); Afroozeh, Kuffo & Boncz, *ALP* (SIGMOD 2024); the pcodec format
-specification.
+- [Memtable and segments](@/explanation/memtable-and-segments.md): where the blocks live
+- [Performance tuning](@/guides/tune-performance.md)
+- [`chronix-encoding`](https://docs.rs/chronix-encoding): the codecs as a crate

@@ -3,11 +3,12 @@
 //! Handles instant vector selectors (`metric{label="val"}`) and range
 //! vector / matrix selectors (`metric{label="val"}[5m]`).
 //!
-//! # One fetch, one conversion
+//! # One read for each selector
 //!
-//! Instant and range selectors share [`fetch_scan`](PromQLEvaluator::fetch_scan)
-//! and [`collect_series`]; they differ only in the window they ask for and how
-//! much of it they keep.
+//! A range query evaluates its selectors once per step, each time over another
+//! window. [`read_metric`](PromQLEvaluator::read_metric) reads the span all of
+//! those windows lie in, once, and groups it into series. A step then finds
+//! its window in each series by binary search.
 //!
 //! # One metric, one field
 //!
@@ -25,24 +26,24 @@
 //! `[5m]` selects five of them regardless of whether a sample happens to land
 //! exactly on the left boundary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use arrow::array::{Array, BinaryArray, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
+use chronix_core::ColumnRole;
+use chronix_core::histogram::Histogram;
 
 use crate::promql::ast::{
-    AtModifier, DurationExpr, Expr, LabelMatcher, MatchOp, PromQLValue, RangeModifier, Sample,
-    Series,
+    AtModifier, DurationExpr, Expr, HistogramSample, LabelMatcher, MatchOp, PromQLValue,
+    RangeModifier, Sample, Series,
 };
 use crate::promql::metric::{self, ClassicView, MetricRef};
 
-use super::{CompiledMatcher, EvalError, PromQLEvaluator, QueryParams, compile_post_filters};
-use super::{SCAN_CACHE_CAPACITY, ScanKey};
+use super::{CompiledMatcher, EvalError, PromQLEvaluator, QueryParams};
+use super::{SELECTED_CAPACITY, SelectorKey};
 
-/// Samples grouped by label set, ascending by timestamp within each group.
-type SeriesMap = BTreeMap<Vec<(String, String)>, SeriesSamples>;
-
-/// What one series accumulated during a scan.
+/// What one series accumulates over the steps of a range query.
 ///
 /// Two lists rather than one, matching [`Series`] — see its documentation for
 /// why floats and histograms are kept apart. In practice exactly one of these
@@ -50,113 +51,57 @@ type SeriesMap = BTreeMap<Vec<(String, String)>, SeriesSamples>;
 /// is numeric, and that is a property of the schema rather than of a row.
 #[derive(Default)]
 pub(crate) struct SeriesSamples {
-    floats: Vec<Sample>,
+    samples: Vec<Sample>,
     histograms: Vec<crate::promql::ast::HistogramSample>,
 }
 
 impl SeriesSamples {
-    /// The newest sample, as a one-sample series — what an instant vector is.
-    fn latest(&self, labels: Vec<(String, String)>) -> Option<Series> {
-        if let Some(h) = self.histograms.last() {
-            return Some(Series::histograms(labels, vec![h.clone()]));
-        }
-        let latest = *self.floats.last()?;
-        Some(Series::floats(labels, vec![latest]))
-    }
-
     /// Everything, as a range-vector series.
-    fn all(self, labels: Vec<(String, String)>) -> Series {
-        if self.histograms.is_empty() {
-            Series::floats(labels, self.floats)
-        } else {
-            Series::histograms(labels, self.histograms)
+    pub(super) fn all(self, labels: Vec<(String, String)>) -> Series {
+        Series {
+            labels,
+            samples: self.samples,
+            histograms: self.histograms,
         }
     }
 
-    fn sort(&mut self) {
-        self.floats.sort_by_key(|s| s.timestamp);
-        self.histograms.sort_by_key(|s| s.timestamp);
+    /// Append what `series` holds as of step `t`, returning its size in bytes.
+    pub(super) fn push_at(&mut self, t: i64, series: &Series) -> usize {
+        use crate::promql::ast::HistogramSample;
+        let mut bytes = 0;
+        for sample in &series.samples {
+            self.samples.push(Sample {
+                timestamp: t,
+                value: sample.value,
+            });
+            bytes += std::mem::size_of::<Sample>();
+        }
+        for sample in &series.histograms {
+            let h = &sample.histogram;
+            bytes += std::mem::size_of::<HistogramSample>()
+                + std::mem::size_of_val(h.as_ref())
+                + (h.positive.len() + h.negative.len())
+                    * std::mem::size_of::<chronix_core::histogram::Bucket>()
+                + h.custom_values.len() * std::mem::size_of::<f64>();
+            self.histograms.push(HistogramSample {
+                timestamp: t,
+                histogram: h.clone(),
+            });
+        }
+        bytes
     }
+}
+
+/// A selector's window over the samples of one series: `(start, end]`.
+fn within<T>(samples: &[T], time: impl Fn(&T) -> i64, (start, end): (i64, i64)) -> &[T] {
+    let from = samples.partition_point(|s| time(s) <= start);
+    let to = from + samples[from..].partition_point(|s| time(s) <= end);
+    &samples[from..to]
 }
 
 // ── PromQLEvaluator methods ────────────────────────────────────────────
 
 impl PromQLEvaluator {
-    /// Read `[start, end)` for a measurement, reusing an earlier read of the
-    /// same window.
-    ///
-    /// A range query evaluates every selector once per step against an
-    /// identical widened window, so without the cache the widening turns
-    /// O(steps) narrow scans into O(steps) full-range scans — strictly worse
-    /// than not widening at all.
-    fn fetch_scan(
-        &self,
-        measurement: &str,
-        matchers: &[LabelMatcher],
-        start: i64,
-        end: i64,
-        deadline: Option<super::Deadline>,
-    ) -> Result<Arc<Vec<RecordBatch>>, EvalError> {
-        let mut tags: Vec<(String, String)> = matchers
-            .iter()
-            .filter(|m| {
-                m.name != "__name__"
-                    && m.name != chronix_core::NAMESPACE_TAG
-                    && m.op == MatchOp::Equal
-            })
-            .map(|m| (m.name.clone(), m.value.clone()))
-            .collect();
-        // The namespace scope is part of the cache key as well as the scan:
-        // two tenants asking for the same window must not share an entry.
-        if let Some(ref ns) = self.namespace {
-            tags.push((chronix_core::NAMESPACE_TAG.to_string(), ns.clone()));
-        }
-        tags.sort();
-
-        let key = ScanKey {
-            measurement: measurement.to_string(),
-            tags,
-            start,
-            end,
-        };
-        if let Some(hit) = self.scan_cache.borrow().get(&key) {
-            let mut stats = self.scan_stats.get();
-            stats.cache_hits += 1;
-            self.scan_stats.set(stats);
-            return Ok(Arc::clone(hit));
-        }
-        let mut stats = self.scan_stats.get();
-        stats.scans += 1;
-        self.scan_stats.set(stats);
-
-        // A cache miss means segment I/O — the other unit of work an
-        // evaluation is made of, and the one a single-step instant query is
-        // entirely made of.
-        if let Some(deadline) = deadline {
-            deadline.check()?;
-        }
-
-        let mut builder = self.db.query().measurement(measurement);
-        for (k, v) in &key.tags {
-            builder = builder.tag(k, v);
-        }
-        let plan = builder
-            .range(start, end)
-            .build()
-            .map_err(|e| EvalError(e.to_string()))?;
-        let batches = Arc::new(
-            self.db
-                .execute_stream(&plan)
-                .map_err(|e| EvalError(e.to_string()))?,
-        );
-
-        let mut cache = self.scan_cache.borrow_mut();
-        if cache.len() < SCAN_CACHE_CAPACITY {
-            cache.insert(key, Arc::clone(&batches));
-        }
-        Ok(batches)
-    }
-
     /// The metrics a selector reads.
     ///
     /// One resolver for every `__name__` shape — a bare name, an equality
@@ -208,49 +153,82 @@ impl PromQLEvaluator {
         Ok(candidates)
     }
 
-    /// Read one metric's samples over `(window_start, window_end]`.
-    ///
-    /// The `le` matcher of a classic bucket selector is the one matcher that
-    /// cannot be pushed into the scan. `le` is not a stored tag — the bucket
-    /// view invents it from the histogram's boundaries — so a scan filtered on
-    /// `le="0.5"` matches no rows at all, and `foo_bucket{le="0.5"}` answered
-    /// nothing while bare `foo_bucket` answered every boundary. It is moved to
-    /// the post filters, where the label exists by the time it is tested.
+    /// Every series of one metric that `matchers` select, with its samples in
+    /// `[start, end)`. Read once for each selector of a query.
     fn read_metric(
         &self,
         target: &MetricRef,
         matchers: &[LabelMatcher],
-        post_filters: &[CompiledMatcher],
-        fetch: (i64, i64),
-        window: (i64, i64),
+        (start, end): (i64, i64),
         deadline: Option<super::Deadline>,
-    ) -> Result<SeriesMap, EvalError> {
-        if target.view == ClassicView::Bucket && matchers.iter().any(is_le_equality) {
-            let scan_matchers: Vec<LabelMatcher> = matchers
-                .iter()
-                .filter(|m| !is_le_equality(m))
-                .cloned()
-                .collect();
-            // Recompiled from the selector rather than cloned onto the end
-            // of `post_filters`: this is `compile_post_filters` plus the `le`
-            // equalities, and building it from one source keeps the two sets
-            // from drifting apart.
-            let filters: Vec<CompiledMatcher> = matchers
-                .iter()
-                .filter(|m| m.name != "__name__" && (m.op != MatchOp::Equal || is_le_equality(m)))
-                .map(CompiledMatcher::compile)
-                .collect::<Result<_, _>>()?;
-            let batches = self.fetch_scan(
-                &target.measurement,
-                &scan_matchers,
-                fetch.0,
-                fetch.1,
-                deadline,
-            )?;
-            return collect_series(&batches, target, &filters, window.0, window.1);
+    ) -> Result<Arc<Vec<Series>>, EvalError> {
+        let key = SelectorKey {
+            target: target.clone(),
+            matchers: matchers.to_vec(),
+            start,
+            end,
+        };
+        let mut stats = self.scan_stats.get();
+        if let Some(hit) = self.selected.borrow().get(&key) {
+            stats.cache_hits += 1;
+            self.scan_stats.set(stats);
+            return Ok(Arc::clone(hit));
         }
-        let batches = self.fetch_scan(&target.measurement, matchers, fetch.0, fetch.1, deadline)?;
-        collect_series(&batches, target, post_filters, window.0, window.1)
+        stats.scans += 1;
+        self.scan_stats.set(stats);
+        if let Some(deadline) = deadline {
+            deadline.check()?;
+        }
+
+        // `le` of a classic bucket view is not a stored tag: the view makes it
+        // from the histogram's boundaries, so it is matched after that.
+        let (scanned, matched): (Vec<_>, Vec<_>) = matchers
+            .iter()
+            .filter(|m| m.name != "__name__")
+            .partition(|m| {
+                super::is_pushed_down(m)
+                    && m.name != chronix_core::NAMESPACE_TAG
+                    && !(target.view == ClassicView::Bucket && m.name == LE_LABEL)
+            });
+        let matched = matched
+            .into_iter()
+            .map(CompiledMatcher::compile)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut query = self
+            .db
+            .query()
+            .measurement(&target.measurement)
+            .present(&target.field)
+            .range(start, end);
+        for matcher in scanned {
+            query = query.tag(&matcher.name, &matcher.value);
+        }
+        if let Some(namespace) = &self.namespace {
+            query = query.tag(chronix_core::NAMESPACE_TAG, namespace);
+        }
+        // The one field the metric is, and every tag: they are its labels.
+        let schema = self.db.schema(&target.measurement);
+        let tags = schema
+            .iter()
+            .flat_map(|s| s.columns())
+            .filter(|c| c.role == ColumnRole::Tag);
+        for tag in tags {
+            query = query.field(&*tag.name);
+        }
+        let plan = query
+            .field(&target.field)
+            .build()
+            .map_err(|e| EvalError(e.to_string()))?;
+        let batches = self
+            .db
+            .execute_stream(&plan)
+            .map_err(|e| EvalError(e.to_string()))?;
+        let series = Arc::new(collect_series(&batches, target, &matched)?);
+        let mut selected = self.selected.borrow_mut();
+        if selected.len() < SELECTED_CAPACITY {
+            selected.insert(key, Arc::clone(&series));
+        }
+        Ok(series)
     }
 
     pub(crate) fn eval_vector_selector(
@@ -283,43 +261,41 @@ impl PromQLEvaluator {
             eval_time,
             at.is_some(),
         );
-        let post_filters = compile_post_filters(matchers)?;
+        let window = (lookback_start, window_end);
 
         let mut result = Vec::new();
         for target in &targets {
-            let series_map = self.read_metric(
-                target,
-                matchers,
-                &post_filters,
-                fetch,
-                (lookback_start, window_end),
-                params.deadline,
-            )?;
-            if smoothed {
-                for (labels, samples) in series_map {
-                    if !samples.histograms.is_empty() {
-                        return Err(EvalError(
-                            "smoothed modifier is not supported with histograms".into(),
-                        ));
-                    }
-                    if let Some(value) = super::extended::smoothed_at(&samples.floats, eval_time) {
-                        result.push(Series::floats(
-                            labels,
-                            vec![Sample {
-                                timestamp: params.time,
-                                value,
-                            }],
-                        ));
-                    }
+            for series in self
+                .read_metric(target, matchers, fetch, params.deadline)?
+                .iter()
+            {
+                let floats = within(&series.samples, |s| s.timestamp, window);
+                let histograms = within(&series.histograms, |s| s.timestamp, window);
+                if !smoothed {
+                    // An instant vector is the newest sample in the window.
+                    let labels = || series.labels.clone();
+                    result.extend(match (histograms.last(), floats.last()) {
+                        (Some(h), _) => Some(Series::histograms(labels(), vec![h.clone()])),
+                        (None, Some(sample)) => Some(Series::floats(labels(), vec![*sample])),
+                        (None, None) => None,
+                    });
+                    continue;
                 }
-                continue;
+                if !histograms.is_empty() {
+                    return Err(EvalError(
+                        "smoothed modifier is not supported with histograms".into(),
+                    ));
+                }
+                if let Some(value) = super::extended::smoothed_at(floats, eval_time) {
+                    result.push(Series::floats(
+                        series.labels.clone(),
+                        vec![Sample {
+                            timestamp: params.time,
+                            value,
+                        }],
+                    ));
+                }
             }
-            // An instant vector is the newest sample in the lookback window.
-            result.extend(
-                series_map
-                    .into_iter()
-                    .filter_map(|(labels, samples)| samples.latest(labels)),
-            );
         }
 
         Ok(PromQLValue::Vector(result))
@@ -401,23 +377,20 @@ impl PromQLEvaluator {
             eval_time,
             at.is_some(),
         );
-        let post_filters = compile_post_filters(matchers)?;
+        let window = (range_start - left_extra, eval_time + right_extra);
 
         let mut series = Vec::new();
         for target in &targets {
-            let series_map = self.read_metric(
-                target,
-                matchers,
-                &post_filters,
-                fetch,
-                (range_start - left_extra, eval_time + right_extra),
-                params.deadline,
-            )?;
-            series.extend(
-                series_map
-                    .into_iter()
-                    .map(|(labels, samples)| samples.all(labels)),
-            );
+            let selected = self.read_metric(target, matchers, fetch, params.deadline)?;
+            series.extend(selected.iter().filter_map(|s| {
+                let samples = within(&s.samples, |s| s.timestamp, window);
+                let histograms = within(&s.histograms, |s| s.timestamp, window);
+                (!samples.is_empty() || !histograms.is_empty()).then(|| Series {
+                    labels: s.labels.clone(),
+                    samples: samples.to_vec(),
+                    histograms: histograms.to_vec(),
+                })
+            }));
         }
 
         Ok(RangeWindow {
@@ -455,7 +428,7 @@ pub(crate) fn modifier_name(m: RangeModifier) -> &'static str {
 ///
 /// Inside a range query this is the whole query window, read once and cached;
 /// otherwise it is just the window this step needs. Either way it is a
-/// superset of `(window_start, eval_time]`, and [`collect_series`] narrows it.
+/// superset of `(window_start, eval_time]`, which [`within`] finds in it.
 ///
 /// `reach_ns` is how far back this selector looks from its evaluation
 /// instant — the lookback delta for an instant vector, the range for a matrix
@@ -515,201 +488,184 @@ fn pinned_eval_time(params: &QueryParams, at: Option<AtModifier>) -> i64 {
     }
 }
 
-/// Turn scan batches into per-series samples inside `(window_start, window_end]`.
+/// Group scanned rows into series, ordered by label set, each in time order.
 ///
-/// Reads exactly one field — `target.field` — and labels every series with
-/// `target.name`. A batch that does not carry the field contributes nothing:
-/// a measurement gains columns over its life, and a segment written before
-/// the field existed has no value to report, not a zero.
-///
-/// The window is **left-open**: a sample landing exactly on the older
-/// boundary belongs to the previous window, so that evenly spaced samples
-/// produce a constant count per range (Prometheus 3.0).
+/// Reads one field, `target.field`, and names every series `target.name`.
 fn collect_series(
     batches: &[RecordBatch],
     target: &MetricRef,
-    post_filters: &[CompiledMatcher],
-    window_start: i64,
-    window_end: i64,
-) -> Result<SeriesMap, EvalError> {
-    let mut series_map: SeriesMap = BTreeMap::new();
+    matchers: &[CompiledMatcher],
+) -> Result<Vec<Series>, EvalError> {
+    let mut found = Found {
+        matchers,
+        series: Vec::new(),
+        by_labels: BTreeMap::new(),
+    };
+    // Rows arrive by time, so the series change from row to row. A row finds
+    // its series by the bytes of its tags; labels are built once for each.
+    let mut known: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut labels: Vec<Vec<(String, String)>> = Vec::new();
+    // Where a stored series' samples go, or `None` if the matchers refuse it.
+    let mut single: Vec<Option<usize>> = Vec::new();
+    let mut buckets: HashMap<(usize, u64), Option<usize>> = HashMap::new();
+    let mut tags_of_row = Vec::new();
 
     for batch in batches {
         let schema = batch.schema();
-        let num_rows = batch.num_rows();
-
-        let ts_col_idx = schema
-            .fields()
-            .iter()
-            .position(|f| f.name() == chronix_core::TIME_COLUMN)
-            .ok_or_else(|| EvalError("no timestamp column".into()))?;
-
-        let Some(value_col_idx) = schema
-            .fields()
-            .iter()
-            .position(|f| *f.name() == target.field)
-        else {
+        let Some(values) = batch.column_by_name(&target.field) else {
             continue;
         };
+        let times = batch
+            .column_by_name(chronix_core::TIME_COLUMN)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| EvalError("a scan returned no time column".into()))?;
+        // The namespace marker is internal: it must not become a label, so
+        // that a client can neither see it nor match on it.
+        let tags: Vec<(&str, &StringArray)> = schema
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .filter(|(field, _)| {
+                field
+                    .metadata()
+                    .get(crate::db::ROLE_KEY)
+                    .map(String::as_str)
+                    == Some("tag")
+                    && field.name() != chronix_core::NAMESPACE_TAG
+            })
+            .filter_map(|(field, column)| {
+                Some((field.name().as_str(), column.as_any().downcast_ref()?))
+            })
+            .collect();
+        let histograms = values.as_any().downcast_ref::<BinaryArray>();
 
-        let mut tag_cols = Vec::new();
-        for (idx, field) in schema.fields().iter().enumerate() {
-            if idx == ts_col_idx || idx == value_col_idx {
+        for row in 0..batch.num_rows() {
+            if values.is_null(row) {
                 continue;
             }
-            // The namespace marker is internal: it must not become a label,
-            // so it can neither be seen by a client nor matched on. A
-            // `__namespace__=…` matcher therefore falls through to the post
-            // filters and matches nothing, which is the fail-closed direction.
-            if field.name() == chronix_core::NAMESPACE_TAG {
-                continue;
+            tags_of_row.clear();
+            for (_, column) in &tags {
+                // Null and empty differ; the length keeps values apart.
+                let value = column.is_valid(row).then(|| column.value(row));
+                let len = value.map_or(0, |v| v.len() as u32 + 1);
+                tags_of_row.extend_from_slice(&len.to_le_bytes());
+                tags_of_row.extend_from_slice(value.unwrap_or_default().as_bytes());
             }
-            if matches!(field.data_type(), arrow::datatypes::DataType::Utf8) {
-                tag_cols.push((idx, field.name().clone()));
-            }
-        }
-
-        let ts_values = batch
-            .column(ts_col_idx)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .ok_or_else(|| EvalError("timestamp column is not Int64".into()))?;
-        let value_col = batch.column(value_col_idx);
-
-        for row in 0..num_rows {
-            let timestamp = ts_values.value(row);
-            if timestamp <= window_start || timestamp > window_end {
-                continue;
-            }
-            if arrow::array::Array::is_null(value_col.as_ref(), row) {
-                continue;
-            }
-
-            let mut labels: Vec<(String, String)> =
-                vec![("__name__".to_string(), target.name.clone())];
-            for (idx, name) in &tag_cols {
-                if let Some(arr) = batch
-                    .column(*idx)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    && !arrow::array::Array::is_null(arr, row)
-                {
-                    labels.push((name.clone(), arr.value(row).to_string()));
+            let stored = match known.get(&tags_of_row) {
+                Some(&stored) => stored,
+                None => {
+                    let mut set = vec![("__name__".to_string(), target.name.clone())];
+                    set.extend(tags.iter().filter(|(_, column)| column.is_valid(row)).map(
+                        |(name, column)| ((*name).to_string(), column.value(row).to_string()),
+                    ));
+                    set.sort();
+                    single.push(if target.view == ClassicView::Bucket {
+                        None
+                    } else {
+                        found.series_for(set.clone())
+                    });
+                    labels.push(set);
+                    known.insert(tags_of_row.clone(), labels.len() - 1);
+                    labels.len() - 1
                 }
-            }
-            labels.sort();
-
-            // A histogram column is `Binary`: the sample *is* a distribution,
-            // so it goes in the other list rather than through `extract_f64`,
-            // which has no float to extract.
-            if let Some(bin) = value_col
-                .as_any()
-                .downcast_ref::<arrow::array::BinaryArray>()
-            {
-                // A blob this build cannot decode is skipped rather than
-                // failing the whole query: one unreadable sample must not
-                // take a dashboard down, and the gap is visible as a
-                // missing point.
-                let Ok(h) =
-                    postcard::from_bytes::<chronix_core::histogram::Histogram>(bin.value(row))
-                else {
-                    continue;
-                };
-                match target.view {
-                    ClassicView::Native => {
-                        if !post_filters.iter().all(|f| f.matches(&labels)) {
-                            continue;
-                        }
-                        series_map.entry(labels).or_default().histograms.push(
-                            crate::promql::ast::HistogramSample {
-                                timestamp,
-                                histogram: Box::new(h),
-                            },
-                        );
-                    }
-                    ClassicView::Count => {
-                        push_float(&mut series_map, labels, post_filters, timestamp, h.count);
-                    }
-                    ClassicView::Sum => {
-                        push_float(&mut series_map, labels, post_filters, timestamp, h.sum);
-                    }
-                    ClassicView::Bucket => {
-                        // One series per boundary, carrying a **cumulative**
-                        // count — which is what `foo_bucket` has always meant
-                        // and what `histogram_quantile`'s classic path reads.
-                        for (le, cumulative) in h.classic_buckets() {
-                            let mut bucket_labels = labels.clone();
-                            // The view's `le` wins over a tag of the same
-                            // name: two labels called `le` is not a label set,
-                            // and the boundary is the one this series is
-                            // about.
-                            bucket_labels.retain(|(k, _)| k != LE_LABEL);
-                            bucket_labels.push((LE_LABEL.to_string(), format_le(le)));
-                            bucket_labels.sort();
-                            push_float(
-                                &mut series_map,
-                                bucket_labels,
-                                post_filters,
-                                timestamp,
-                                cumulative,
-                            );
-                        }
-                    }
-                }
-            } else {
+            };
+            let timestamp = times.value(row);
+            let sample = |value| Sample { timestamp, value };
+            let Some(histograms) = histograms else {
                 // A classic view of a column that is not a histogram reads
-                // nothing. `metric::resolve` does not produce one, so this is
-                // a column whose type changed under a resolved selector.
-                if target.view != ClassicView::Native {
-                    continue;
+                // nothing: its type changed after the name was resolved.
+                if let Some(series) = single[stored]
+                    && target.view == ClassicView::Native
+                {
+                    let value = extract_f64(values, row)?;
+                    found.series[series].samples.push(sample(value));
                 }
-                if !post_filters.iter().all(|f| f.matches(&labels)) {
-                    continue;
+                continue;
+            };
+            if single[stored].is_none() && target.view != ClassicView::Bucket {
+                continue;
+            }
+            // One unreadable sample must not fail the query; it shows as a gap.
+            let Ok(histogram) = postcard::from_bytes::<Histogram>(histograms.value(row)) else {
+                continue;
+            };
+            match (target.view, single[stored]) {
+                (ClassicView::Native, Some(series)) => {
+                    found.series[series].histograms.push(HistogramSample {
+                        timestamp,
+                        histogram: Box::new(histogram),
+                    });
                 }
-                series_map.entry(labels).or_default().floats.push(Sample {
-                    timestamp,
-                    value: extract_f64(value_col, row)?,
-                });
+                (ClassicView::Count, Some(series)) => {
+                    found.series[series].samples.push(sample(histogram.count));
+                }
+                (ClassicView::Sum, Some(series)) => {
+                    found.series[series].samples.push(sample(histogram.sum));
+                }
+                // One series for each boundary, with a cumulative count.
+                (ClassicView::Bucket, _) => {
+                    for (le, cumulative) in histogram.classic_buckets() {
+                        let series = *buckets.entry((stored, le.to_bits())).or_insert_with(|| {
+                            // The boundary wins over a tag of the same name.
+                            let mut set = labels[stored].clone();
+                            set.retain(|(name, _)| name != LE_LABEL);
+                            set.push((LE_LABEL.to_string(), format_le(le)));
+                            set.sort();
+                            found.series_for(set)
+                        });
+                        if let Some(series) = series {
+                            found.series[series].samples.push(sample(cumulative));
+                        }
+                    }
+                }
+                (_, None) => {}
             }
         }
     }
 
-    for samples in series_map.values_mut() {
-        samples.sort();
+    let Found {
+        mut series,
+        by_labels,
+        ..
+    } = found;
+    for s in &mut series {
+        s.samples.sort_by_key(|s| s.timestamp);
+        s.histograms.sort_by_key(|s| s.timestamp);
     }
-    Ok(series_map)
+    Ok(by_labels
+        .into_iter()
+        .map(|(labels, i)| Series {
+            labels,
+            samples: std::mem::take(&mut series[i].samples),
+            histograms: std::mem::take(&mut series[i].histograms),
+        })
+        .filter(|s| !s.samples.is_empty() || !s.histograms.is_empty())
+        .collect())
+}
+
+/// The series [`collect_series`] has come across.
+struct Found<'a> {
+    matchers: &'a [CompiledMatcher],
+    series: Vec<SeriesSamples>,
+    by_labels: BTreeMap<Vec<(String, String)>, usize>,
+}
+
+impl Found<'_> {
+    /// The series with this label set, if the matchers accept it. Two stored
+    /// series that differ only in what is no label are one series here.
+    fn series_for(&mut self, labels: Vec<(String, String)>) -> Option<usize> {
+        if !super::label_set_matches(self.matchers, &labels) {
+            return None;
+        }
+        Some(*self.by_labels.entry(labels).or_insert_with(|| {
+            self.series.push(SeriesSamples::default());
+            self.series.len() - 1
+        }))
+    }
 }
 
 /// The label a classic bucket series carries its upper bound in.
 const LE_LABEL: &str = "le";
-
-/// Is this an `le="…"` equality — the matcher the scan cannot push down?
-fn is_le_equality(m: &LabelMatcher) -> bool {
-    m.name == LE_LABEL && m.op == MatchOp::Equal
-}
-
-/// Record one float sample under `labels`, if the label set survives filtering.
-///
-/// The filters are applied **here** rather than before the histogram is
-/// decoded, because the bucket view adds `le` to the label set: a
-/// `foo_bucket{le="0.5"}` selector filtered before the label existed would see
-/// an absent `le`, which reads as the empty string, and match nothing.
-fn push_float(
-    series_map: &mut SeriesMap,
-    labels: Vec<(String, String)>,
-    post_filters: &[CompiledMatcher],
-    timestamp: i64,
-    value: f64,
-) {
-    if !post_filters.iter().all(|f| f.matches(&labels)) {
-        return;
-    }
-    series_map
-        .entry(labels)
-        .or_default()
-        .floats
-        .push(Sample { timestamp, value });
-}
 
 /// A bucket boundary as Prometheus writes it in an `le` label.
 ///

@@ -88,8 +88,6 @@ impl MovingAverageResidualDetector {
             // is chosen for simplicity and predictable overhead:
             //   Keeps worst-case relative error below ~1e-12 for typical
             //     time-series magnitudes.
-            //   Matches the strategy in RollingCorrelation and
-            //     RollingStatExpr for consistency across the codebase.
             //   Avoids the per-step branch cost of error-based approaches.
             if i > 0 && i % 1024 == 0 {
                 let start = (i + 1).saturating_sub(window);

@@ -74,11 +74,6 @@ pub enum QueryPlan {
         functions: Vec<AggFn>,
         /// Columns to group by.
         group_by: Vec<String>,
-        /// Estimated group-key cardinality from segment
-        /// column statistics. When available, the engine chooses hash
-        /// aggregation for high cardinality and sort-based grouping for
-        /// low cardinality. `None` means unknown (hash is the default).
-        estimated_cardinality: Option<usize>,
     },
     /// Downsample results into time buckets.
     ///
@@ -149,7 +144,6 @@ pub struct QueryBuilder {
     /// Namespace scope for tenant isolation.
     namespace_id: Option<String>,
     /// Estimated group-key cardinality from segment stats.
-    estimated_cardinality: Option<usize>,
     /// See [`QueryBuilder::present`].
     presence: Vec<String>,
 }
@@ -172,7 +166,6 @@ impl QueryBuilder {
             window_partition_by: Vec::new(),
             window_value_column: None,
             namespace_id: None,
-            estimated_cardinality: None,
             presence: Vec::new(),
         }
     }
@@ -284,17 +277,6 @@ impl QueryBuilder {
     #[must_use]
     pub fn group_by(mut self, columns: &[&str]) -> Self {
         self.group_by = columns.iter().map(|s| (*s).to_string()).collect();
-        self
-    }
-
-    /// Set the estimated group-key cardinality.
-    ///
-    /// When set, the query engine selects between hash-based and sort-based
-    /// aggregation strategies. Low cardinality (≤ 1024) uses sort-based
-    /// grouping for better cache locality and sorted output.
-    #[must_use]
-    pub fn estimated_cardinality(mut self, cardinality: usize) -> Self {
-        self.estimated_cardinality = Some(cardinality);
         self
     }
 
@@ -447,7 +429,6 @@ impl QueryBuilder {
                 source: Box::new(scan),
                 functions: self.aggregate_fns,
                 group_by: self.group_by,
-                estimated_cardinality: self.estimated_cardinality,
             }
         } else {
             scan
@@ -507,48 +488,6 @@ pub fn extract_scan(plan: &QueryPlan) -> Option<(&str, &[TagFilter], &[String], 
         | QueryPlan::Downsample { source, .. }
         | QueryPlan::Limit { source, .. }
         | QueryPlan::Window { source, .. } => extract_scan(source),
-    }
-}
-
-/// Extract the namespace scope from the underlying `Scan` plan.
-///
-/// Returns `Some(&str)` if the query was built with `.namespace()`,
-/// `None` otherwise. Used for defense-in-depth validation at the
-/// execution layer.
-#[must_use]
-pub fn extract_namespace(plan: &QueryPlan) -> Option<&str> {
-    match plan {
-        QueryPlan::Scan { namespace_id, .. } => namespace_id.as_deref(),
-        QueryPlan::Aggregate { source, .. }
-        | QueryPlan::Downsample { source, .. }
-        | QueryPlan::Limit { source, .. }
-        | QueryPlan::Window { source, .. } => extract_namespace(source),
-    }
-}
-
-/// The presence-only fields of the underlying `Scan` plan.
-#[must_use]
-pub fn extract_presence(plan: &QueryPlan) -> &[String] {
-    match plan {
-        QueryPlan::Scan { presence, .. } => presence,
-        QueryPlan::Aggregate { source, .. }
-        | QueryPlan::Downsample { source, .. }
-        | QueryPlan::Limit { source, .. }
-        | QueryPlan::Window { source, .. } => extract_presence(source),
-    }
-}
-
-/// Extract zone-map field predicates from the underlying `Scan` plan.
-#[must_use]
-pub fn extract_field_predicates(plan: &QueryPlan) -> &[FieldPredicate] {
-    match plan {
-        QueryPlan::Scan {
-            field_predicates, ..
-        } => field_predicates,
-        QueryPlan::Aggregate { source, .. }
-        | QueryPlan::Downsample { source, .. }
-        | QueryPlan::Limit { source, .. }
-        | QueryPlan::Window { source, .. } => extract_field_predicates(source),
     }
 }
 
@@ -858,9 +797,6 @@ mod tests {
             .build()
             .unwrap();
 
-        // Structural namespace_id is set
-        assert_eq!(extract_namespace(&plan), Some("tenant-a"));
-
         // __namespace__ tag filter is injected
         match &plan {
             QueryPlan::Scan {
@@ -877,30 +813,5 @@ mod tests {
             }
             _ => panic!("expected Scan"),
         }
-    }
-
-    #[test]
-    fn namespace_none_by_default() {
-        let plan = QueryBuilder::new()
-            .measurement("cpu")
-            .range(0, 100)
-            .build()
-            .unwrap();
-
-        assert_eq!(extract_namespace(&plan), None);
-    }
-
-    #[test]
-    fn namespace_through_aggregate() {
-        let plan = QueryBuilder::new()
-            .measurement("cpu")
-            .range(0, 100)
-            .namespace("ns-x")
-            .aggregate(AggFn::Sum)
-            .group_by(&["host"])
-            .build()
-            .unwrap();
-
-        assert_eq!(extract_namespace(&plan), Some("ns-x"));
     }
 }

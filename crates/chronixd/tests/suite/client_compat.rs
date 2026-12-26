@@ -21,6 +21,12 @@ use chronixd::http::{AppState, SharedState};
 use chronixd::server::build_router;
 
 async fn server() -> (String, TempDir, Arc<Chronix>) {
+    server_with(chronixd::config::ServerSettings::default()).await
+}
+
+async fn server_with(
+    settings: chronixd::config::ServerSettings,
+) -> (String, TempDir, Arc<Chronix>) {
     let tmp = TempDir::new().expect("tempdir");
     let config = ChronixConfigBuilder::default()
         .data_dir(tmp.path().to_path_buf())
@@ -35,12 +41,12 @@ async fn server() -> (String, TempDir, Arc<Chronix>) {
         sql_contexts,
         auth_state: None,
         namespace_registry: std::sync::Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
-        config: chronixd::config::ServerConfig::default(),
+        config: chronixd::config::ServerConfig {
+            server: settings,
+            ..Default::default()
+        },
         namespace_rate_limiter: chronixd::rate_limit::NamespaceRateLimiter::new(),
         namespace_ingest_limiter: chronixd::rate_limit::NamespaceIngestLimiter::new(),
         sql_plan_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -409,4 +415,30 @@ async fn remote_read_reads_one_field_per_metric() {
             .collect();
     names.sort();
     assert_eq!(names, ["disk_read", "disk_write"]);
+}
+
+/// Remote read is bounded like a PromQL query, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_read_names_the_limit_it_exceeds() {
+    let settings = chronixd::config::ServerSettings {
+        prom_max_result_bytes: 64,
+        ..Default::default()
+    };
+    let (base, _dir, db) = server_with(settings).await;
+    let key = SeriesKey::new("up", chronix::tags! { "job" => "a" }).unwrap();
+    for i in 0..100_i64 {
+        let fields = chronix::fields! { "value" => i as f64 };
+        let point = Point::new(key.clone(), fields, i * 1_000_000).unwrap();
+        db.insert(&point).unwrap();
+    }
+    let answer = client()
+        .post(format!("{base}/api/v1/prom/read"))
+        .body(read_request(vec![matcher(0, "__name__", "up")]))
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status();
+    let text = answer.text().await.unwrap();
+    assert!(status.is_client_error(), "{status}");
+    assert!(text.contains("prom_max_result_bytes"), "{text}");
 }

@@ -1,16 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
-//! End-to-end compression on the shape of data the design partner stores.
+//! End-to-end compression on the shape of data a gateway stores.
 //!
-//! The codec-level ratios in `chronix-encoding` prove ALP works on a column;
-//! this proves the win survives the segment writer — headers, row groups,
-//! zone maps, blooms and all — which is what actually lands on a gateway's
-//! flash.
+//! `chronix-encoding` measures a column on its own; this measures the file,
+//! with its headers, checksums and row-group metadata, which is what lands on a
+//! gateway's flash.
 
 use chronix::prelude::*;
 use chronix::{Chronix, fields, tags};
 
 /// A day of 1 Hz meter readings for a handful of series, two decimal places —
-/// the hems workload in miniature.
+/// a gateway's workload in miniature.
 #[test]
 fn decimal_metrics_reach_the_documented_compression_on_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,9 +65,6 @@ fn decimal_metrics_reach_the_documented_compression_on_disk() {
     let ratio = raw as f64 / segment_bytes as f64;
     println!("{rows} rows, {segment_bytes} bytes on disk, {ratio:.1}x vs {raw} raw");
 
-    // Two things have to hold for this number: ALP has to win the codec
-    // competition on the values, and segment metadata has to stay
-    // proportional to the data. Before either, this measured 1.8x.
     assert!(
         ratio >= 5.0,
         "on-disk compression regressed to {ratio:.1}x ({segment_bytes} bytes for {rows} rows)"
@@ -87,6 +83,56 @@ fn decimal_metrics_reach_the_documented_compression_on_disk() {
         .map(|b| b.unwrap().num_rows())
         .sum();
     assert_eq!(total as u64, rows);
+}
+
+/// A merge writes with the configured codec, like the flushes it merges.
+#[test]
+fn a_merged_segment_is_compressed_as_configured() {
+    use chronix::chronix_engine::segment::SegmentReader;
+
+    for (codec, zstd) in [
+        (CompressionCodec::Zstd, Some(true)),
+        (CompressionCodec::Lz4, Some(false)),
+        (CompressionCodec::None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(dir.path())
+            .compression(codec)
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let key = SeriesKey::new("log", tags! { "host" => "a" }).unwrap();
+        for flush in 0..8_i64 {
+            let points: Vec<Point> = (0..200)
+                .map(|i| {
+                    let ts = (flush * 200 + i) * 1_000_000;
+                    let line = format!("request {ts} handled without an error");
+                    Point::new(key.clone(), fields! { "line" => line }, ts).unwrap()
+                })
+                .collect();
+            db.insert_batch(&points).unwrap().into_complete().unwrap();
+            db.flush().unwrap();
+        }
+        assert!(db.compact().unwrap() > 0);
+        let merged = walk(dir.path())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "csx"))
+            .map(|p| SegmentReader::open(&p).unwrap())
+            .max_by_key(|segment| segment.header().row_count)
+            .unwrap();
+        assert!(merged.header().row_count > 200, "nothing was merged");
+        let line = merged
+            .column_metadata()
+            .iter()
+            .position(|c| c.name == "line")
+            .unwrap();
+        for group in merged.row_groups() {
+            let column = group.columns.iter().find(|c| usize::from(c.column) == line);
+            let compressed = column.unwrap().block.compressed;
+            assert_eq!(compressed.map(|c| c.zstd), zstd, "{codec}");
+        }
+    }
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

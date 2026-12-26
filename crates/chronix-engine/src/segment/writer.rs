@@ -1,144 +1,62 @@
 //! Segment writer — builds `.csx` segment files.
 //!
-//! The writer accepts rows (as [`Point`]s), sorts them by series key and
-//! timestamp, splits them into row groups, encodes each column with
-//! `chronix-encoding`, optionally compresses with LZ4, and writes
-//! the segment file using **streaming I/O with incremental CRC-32c**.
+//! [`SegmentWriter`] takes a measurement's rows as Arrow batches, sorted by
+//! series and time, and writes one row group whenever it has enough of them.
+//! It holds at most one row group, the encoded form of one column and the
+//! segment's series, however many rows the segment gets.
 //!
-//! # Streaming Write Architecture
+//! The file is written under a temporary name, synced, renamed, and its
+//! directory synced, so a segment is either complete or not there. A writer
+//! that is dropped unfinished removes its file.
 //!
-//! Row groups are encoded one at a time and flushed directly to a temp
-//! file via `BufWriter`. An incremental CRC-32c checksum (`crc32c_append`)
-//! is updated as each chunk is written. Peak memory is bounded by
-//! `O(row_group_size)` — typically 1-10 MiB — rather than `O(segment_size)`.
-//!
-//! The write path uses temp-file → `fsync` → `rename` → dir-fsync for
-//! crash-safe atomic visibility.
-//!
-//! # Zstd dictionary compression
-//!
-//! When `zstd_dict_training` is enabled and the compression codec is `Zstd`,
-//! the writer collects encoded column blocks from the first row group as
-//! training samples, trains a dictionary via `zstd::dict::from_samples`,
-//! and compresses subsequent row groups with the trained dictionary.
-//! The dictionary is embedded in the segment metadata for the reader.
-//!
-//! This improves compression ratio by 20–40% on small blocks (< 64 KiB)
-//! where column values have repeating structure (e.g. string tags, enum fields).
-//!
-//! # Usage
-//!
-//! ```no_run
-//! # use chronix_engine::segment::writer::{SegmentWriter, SegmentWriterConfig};
-//! let config = SegmentWriterConfig::default();
-//! let mut writer = SegmentWriter::new("/tmp/segment.csx", config).unwrap();
-//! // writer.write_rows(&points).unwrap();
-//! // let meta = writer.finalize().unwrap();
-//! ```
+//! Tags are stored once for each series rather than once for each row; see
+//! [`metadata`](crate::segment::metadata).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufWriter, Write};
+use std::collections::HashSet;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use chronix_core::config::{CompressionCodec, FloatEncoding};
-use chronix_core::types::{FieldValue, Point};
-use chronix_encoding::{ColumnEncoder, EncodedBlock};
-
-use arrow::array::{
-    Array, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray, UInt64Array,
+use arrow::array::{Array, ArrayRef, BinaryArray, BooleanArray, PrimitiveArray, StringArray};
+use arrow::buffer::NullBuffer;
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Decimal128Type, Float64Type, Int64Type, Schema, SchemaRef,
+    UInt64Type,
 };
-use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
+use chronix_core::SeriesKey;
+use chronix_core::config::CompressionCodec;
+use chronix_encoding::{Block, Encoding, encode_decimals, encode_numbers, encode_strings};
 
-use crate::segment::compression::{
-    compress_block_with_codec, compress_block_zstd_dict, should_skip_compression,
-    train_zstd_dictionary,
-};
+use crate::segment::compression::compress;
 use crate::segment::error::{Result, SegmentError};
-use crate::segment::header::{SegmentFooter, SegmentHeader, VERSION};
-use crate::segment::metadata::{ColumnBlockMeta, ColumnMeta, SegmentMetadata, data_types, roles};
+use crate::segment::header::{HEADER_SIZE, SegmentFooter, SegmentHeader, VERSION};
+use crate::segment::metadata::{
+    BlockMeta, ColumnBlock, ColumnMeta, RowGroup, SegmentMetadata, data_types, roles,
+};
+use crate::segment::runs::{SeriesRun, series_runs, timestamps};
 use crate::segment::stats::ColumnStats;
-use crate::segment::validity::ValidityBuilder;
+use crate::segment::validity::{packed_bits, stored_bitmap};
 
-/// Output of a row-group write pass:
-/// (column metas, per-row-group block metas, rows written, optional trained zstd dictionary).
-type RowGroupWriteOutput = (
-    Vec<ColumnMeta>,
-    Vec<Vec<ColumnBlockMeta>>,
-    u64,
-    Option<Vec<u8>>,
-);
-
-/// Default maximum rows per row group.
+/// Default rows per row group.
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 65_536;
-
-/// Default target segment file size (256 MiB).
-pub const DEFAULT_TARGET_SEGMENT_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuration for the segment writer.
 #[derive(Debug, Clone)]
 pub struct SegmentWriterConfig {
-    /// Maximum rows per row group.
+    /// Rows per row group.
+    ///
+    /// A row group is the unit a reader skips or decodes and a merge holds in
+    /// memory. Fewer rows cost more metadata.
     pub row_group_size: usize,
-    /// Maximum rows per row group for memory-limiting purposes.
-    ///
-    /// When set, the writer will split row groups to ensure that no single
-    /// row group exceeds this number of rows. This bounds peak memory usage
-    /// during encoding: only `max_row_group_size` rows worth of encoded
-    /// column buffers are held in memory at any time.
-    ///
-    /// Defaults to [`DEFAULT_ROW_GROUP_SIZE`] (65 536 rows). Reducing this
-    /// trades write throughput (more row groups, more metadata) for lower
-    /// peak memory consumption.
-    pub max_row_group_size: usize,
-    /// Whether to apply compression after encoding.
-    pub compress: bool,
-    /// Float encoding strategy.
-    pub float_encoding: FloatEncoding,
-    /// Compression codec (LZ4, Zstd, or None).
+    /// What compresses text, histograms and flags. Numbers have a codec of
+    /// their own and are not compressed again.
     pub compression_codec: CompressionCodec,
-    /// Zstd compression level (1–22). Only used when `compression_codec` is Zstd.
+    /// Zstd level (1–22); other codecs ignore it.
     pub zstd_level: i32,
-    /// Per-column codec overrides. Keys are column names; values override
-    /// the default `compression_codec` for that column.
-    pub column_codec_overrides: HashMap<String, CompressionCodec>,
-    /// Advisory maximum segment file size in bytes (default: 256 MiB).
+    /// Columns to encrypt with AES-256-GCM.
     ///
-    /// When the estimated segment size exceeds this threshold, the flush
-    /// logic in the database layer should split the data into multiple
-    /// segments. This keeps individual segment files manageable for
-    /// compaction, object-store upload, and cache eviction.
-    ///
-    /// **Note:** This is an advisory limit — the writer itself produces a
-    /// single segment file. Size-based splitting is enforced by the flush
-    /// layer (`chronix-memtable::flush::flush_frozen`), which estimates
-    /// the compressed row size and splits large measurement batches into
-    /// multiple `SegmentWriter` instances.
-    pub target_segment_size_bytes: usize,
-    /// Bloom filter false-positive rate (default: 0.01 = 1%).
-    ///
-    /// Lower values improve query pruning at the cost of larger bloom
-    /// filter bitmaps.  Recommended values:
-    /// Low cardinality (<100 unique): 0.001
-    /// Default workloads: 0.01
-    /// High cardinality (>100K unique): 0.05
-    pub bloom_fpr: f64,
-    /// Enable Zstd dictionary training.
-    ///
-    /// When `true` **and** `compression_codec` is `Zstd`, the writer
-    /// collects encoded column blocks from the first row group as
-    /// training samples, trains a dictionary via `zstd::dict::from_samples`,
-    /// and compresses subsequent row groups with the trained dictionary.
-    /// The dictionary is embedded in the segment metadata for the reader.
-    ///
-    /// Most beneficial when row groups are small (< 64 KiB) and values
-    /// contain repeating structure (e.g. string tags, enum fields).
-    pub zstd_dict_training: bool,
-    /// Per-column field-level encryption configuration.
-    ///
-    /// Only columns listed here are encrypted with AES-256-GCM.
-    /// Encrypted columns have their statistics (min/max/sum/distinct)
-    /// zeroed to prevent information leakage through zone maps.
+    /// Their statistics are left empty, so that a zone map cannot tell what
+    /// the values are.
     #[cfg(feature = "field-encryption")]
     pub field_encryption: crate::segment::field_encryption::FieldEncryptionConfig,
 }
@@ -147,22 +65,15 @@ impl Default for SegmentWriterConfig {
     fn default() -> Self {
         Self {
             row_group_size: DEFAULT_ROW_GROUP_SIZE,
-            max_row_group_size: DEFAULT_ROW_GROUP_SIZE,
-            compress: true,
-            float_encoding: FloatEncoding::Chimp,
             compression_codec: CompressionCodec::Lz4,
             zstd_level: 3,
-            column_codec_overrides: HashMap::new(),
-            target_segment_size_bytes: DEFAULT_TARGET_SEGMENT_SIZE_BYTES,
-            bloom_fpr: 0.01,
-            zstd_dict_training: false,
             #[cfg(feature = "field-encryption")]
             field_encryption: crate::segment::field_encryption::FieldEncryptionConfig::default(),
         }
     }
 }
 
-/// Metadata returned after a segment is finalized.
+/// What a finished segment holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SegmentMeta {
     /// Path to the segment file.
@@ -181,1875 +92,607 @@ pub struct SegmentMeta {
     pub row_group_count: u32,
     /// Number of columns.
     pub column_count: u16,
-    /// Total uncompressed payload bytes (before LZ4/Zstd), for compression ratio tracking.
+    /// What the rows take in memory, as Arrow arrays.
     pub uncompressed_bytes: u64,
-    /// Segment header (available from the write path, avoids re-reading the file).
-    pub header: crate::segment::header::SegmentHeader,
-    /// Per-column metadata with stats (available from the write path).
-    pub column_metas: Vec<crate::segment::metadata::ColumnMeta>,
-    /// The distinct series the segment holds, in series-major order — the
-    /// writer knows them, so nothing has to decode the segment to learn them.
-    pub series_keys: Vec<chronix_core::SeriesKey>,
+    /// The segment's header.
+    pub header: SegmentHeader,
+    /// Per-column metadata and statistics.
+    pub column_metas: Vec<ColumnMeta>,
+    /// The series the segment holds, in the order it stores them.
+    pub series_keys: Vec<SeriesKey>,
 }
 
-/// Builds a `.csx` segment file from time-series data points.
-///
-/// Points are accumulated across multiple [`write_rows`](Self::write_rows)
-/// calls and encoded during [`finalize`](Self::finalize).
+/// Writes one `.csx` segment file. See the module documentation.
 pub struct SegmentWriter {
     path: PathBuf,
     config: SegmentWriterConfig,
-    /// Accumulated points from all `write_rows` calls.
-    points: Vec<Point>,
-    finalized: bool,
+    measurement: String,
+    schema: SchemaRef,
+    /// Position of each stored column in `schema`.
+    order: Vec<usize>,
+    columns: Vec<ColumnMeta>,
+    out: Output,
+    created_at: i64,
+    row_groups: Vec<RowGroup>,
+    uncompressed_bytes: u64,
+    /// Rows that do not fill a row group yet.
+    pending: Vec<RecordBatch>,
+    pending_rows: usize,
+    rows: u64,
+    time_bounds: (i64, i64),
+    series: Vec<SeriesKey>,
+    /// How many rows each of `series` has.
+    series_rows: Vec<u64>,
+    last_timestamp: i64,
 }
 
 impl SegmentWriter {
-    /// Create a new segment writer that will write to `path`.
+    /// Start a segment for `measurement` at `path`.
+    ///
+    /// `schema` is that of every batch to come. Its fields carry their column
+    /// role as metadata ([`roles::arrow_metadata`]); the columns are stored
+    /// time first, then the tags by name, then the fields as given.
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the directory cannot be determined.
-    pub fn new(path: impl AsRef<Path>, config: SegmentWriterConfig) -> Result<Self> {
+    /// Returns an error if a column has no role or a type the format cannot
+    /// store, a tag is declared encrypted, or the file cannot be created.
+    pub fn create(
+        path: impl AsRef<Path>,
+        config: SegmentWriterConfig,
+        measurement: &str,
+        schema: &Schema,
+    ) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let mut stored = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| Ok((i, column_meta(field, &config)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // Stable, so fields keep the order they came in.
+        stored.sort_by(|(_, a), (_, b)| {
+            a.role.cmp(&b.role).then_with(|| {
+                if a.role == roles::TAG {
+                    a.name.cmp(&b.name)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+        });
+        if stored
+            .first()
+            .is_none_or(|(_, c)| c.role != roles::TIMESTAMP)
+        {
+            return Err(corrupt("a segment needs a time column"));
+        }
+        if u16::try_from(stored.len()).is_err() {
+            return Err(corrupt(format!(
+                "{} columns exceed the format",
+                stored.len()
+            )));
+        }
+        let (order, columns) = stored.into_iter().unzip();
         Ok(Self {
-            path: path.as_ref().to_path_buf(),
+            out: Output::create(&path)?,
+            path,
             config,
-            points: Vec::new(),
-            finalized: false,
+            measurement: measurement.to_owned(),
+            schema: SchemaRef::new(schema.clone()),
+            order,
+            columns,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)),
+            row_groups: Vec::new(),
+            uncompressed_bytes: 0,
+            pending: Vec::new(),
+            pending_rows: 0,
+            rows: 0,
+            time_bounds: (i64::MAX, i64::MIN),
+            series: Vec::new(),
+            series_rows: Vec::new(),
+            last_timestamp: i64::MIN,
         })
     }
 
-    /// Write a batch of rows to the segment.
-    ///
-    /// Can be called multiple times — all rows are accumulated and encoded
-    /// together during [`finalize`](Self::finalize).
+    /// Append rows. Each must sort after the one before it, by series
+    /// (canonical form) and then time.
     ///
     /// # Errors
     ///
-    /// Returns [`SegmentError::AlreadyFinalized`] if the segment has been
-    /// finalized.
-    pub fn write_rows(&mut self, points: &[Point]) -> Result<()> {
-        if self.finalized {
-            return Err(SegmentError::AlreadyFinalized);
+    /// Returns [`SegmentError::OutOfOrder`] for a row that does not, and an
+    /// error if the batch has another schema or cannot be encoded or written.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        let same = batch.num_columns() == self.schema.fields().len()
+            && batch
+                .schema_ref()
+                .fields()
+                .iter()
+                .zip(self.schema.fields())
+                .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
+        if !same {
+            return Err(corrupt("a batch does not match the segment's schema"));
         }
-
-        self.points.extend_from_slice(points);
+        let size = self.config.row_group_size.max(1);
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = (size - self.pending_rows).min(batch.num_rows() - offset);
+            self.pending.push(batch.slice(offset, len));
+            self.pending_rows += len;
+            offset += len;
+            if self.pending_rows == size {
+                self.write_row_group()?;
+            }
+        }
         Ok(())
     }
 
-    /// Returns the number of points accumulated so far.
-    #[must_use]
-    pub fn buffered_point_count(&self) -> usize {
-        self.points.len()
-    }
-
-    /// Finalize the segment: sort, encode, and stream to disk with
-    /// incremental CRC-32c.
-    ///
-    /// # Streaming Write Architecture
-    ///
-    /// Row groups are encoded one at a time and written directly to a
-    /// temp file via `BufWriter<File>`. An incremental CRC-32c checksum
-    /// is updated as each chunk is written. Peak memory is bounded by
-    /// `O(row_group_size)` — typically 1-10 MiB — not `O(segment_size)`.
-    ///
-    /// The write path uses temp-file → `fsync` → `rename` → dir-fsync
-    /// for crash-safe atomic visibility.
+    /// Write the last row group and the metadata, and put the file in place.
     ///
     /// # Errors
     ///
-    /// Returns an error if the segment is empty or already finalized.
-    pub fn finalize(&mut self) -> Result<SegmentMeta> {
-        if self.finalized {
-            return Err(SegmentError::AlreadyFinalized);
-        }
-
-        if self.points.is_empty() {
+    /// Returns [`SegmentError::EmptySegment`] if no row was written, and an
+    /// error if the file cannot be written or synced.
+    pub fn finish(mut self) -> Result<SegmentMeta> {
+        self.write_row_group()?;
+        if self.rows == 0 {
             return Err(SegmentError::EmptySegment);
         }
-
-        let points = &self.points;
-
-        // Discover the column schema from the data. The schema already has
-        // tag columns sorted by ascending cardinality from discover_schema().
-        let schema = discover_schema(points);
-
-        // Extract the cardinality-ordered tag names directly from the
-        // schema — discover_schema() already sorted tags by cardinality,
-        // so we avoid recomputing distinct values.
-        let tag_cardinality_order: Vec<&str> = schema
-            .iter()
-            .filter(|c| c.role == roles::TAG)
-            .map(|c| c.name.as_str())
-            .collect();
-
-        // Sort rows by (measurement, lowest-cardinality tag first … , timestamp).
-        // Uses a borrow-based comparator to avoid per-row String allocations.
-        let mut sorted_indices: Vec<usize> = (0..points.len()).collect();
-        sorted_indices.sort_unstable_by(|&a, &b| {
-            let pa = &points[a];
-            let pb = &points[b];
-            // Compare measurement
-            let cmp = pa
-                .series_key()
-                .measurement()
-                .cmp(pb.series_key().measurement());
-            if cmp != std::cmp::Ordering::Equal {
-                return cmp;
-            }
-            // Compare tags in cardinality order
-            for tag_name in &tag_cardinality_order {
-                let va = pa.series_key().tag(tag_name).unwrap_or("");
-                let vb = pb.series_key().tag(tag_name).unwrap_or("");
-                let cmp = va.cmp(vb);
-                if cmp != std::cmp::Ordering::Equal {
-                    return cmp;
-                }
-            }
-            // Finally compare timestamps
-            pa.timestamp().cmp(&pb.timestamp())
-        });
-
-        // Compute global stats
-        let (min_ts, max_ts, series_keys) = compute_global_stats(points, &sorted_indices);
-        let series_count = u32::try_from(series_keys.len()).unwrap_or(u32::MAX);
-
-        let total_rows = sorted_indices.len();
-
-        let column_count = u16::try_from(schema.len()).map_err(|_| SegmentError::CorruptFile {
-            detail: format!("column count {} exceeds u16::MAX", schema.len()),
-        })?;
-
-        // Build header
+        let series = self.write_series()?;
+        let metadata = SegmentMetadata {
+            columns: std::mem::take(&mut self.columns),
+            series,
+            row_groups: std::mem::take(&mut self.row_groups),
+        };
+        let series_count = to_u32(self.series.len(), "series count")?;
+        let row_group_count = to_u32(metadata.row_groups.len(), "row group count")?;
         let header = SegmentHeader {
             version: VERSION,
-            flags: 0,
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-                .unwrap_or(0),
-            min_timestamp: min_ts,
-            max_timestamp: max_ts,
-            row_count: total_rows as u64,
-            column_count,
+            created_at: self.created_at,
+            min_timestamp: self.time_bounds.0,
+            max_timestamp: self.time_bounds.1,
+            row_count: self.rows,
+            column_count: metadata.columns.len() as u16,
             series_count,
-            compression: match self.config.compression_codec {
-                CompressionCodec::Lz4 => 0,
-                CompressionCodec::Zstd => 1,
-                CompressionCodec::None => 2,
-            },
-            sort_order: 1,
         };
-
-        // ── Streaming write path ───────────────────────────────────
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let temp_path = {
-            let mut p = self.path.clone().into_os_string();
-            p.push(".tmp");
-            PathBuf::from(p)
-        };
-
-        let result = (|| -> Result<(SegmentMeta, u64)> {
-            let file = std::fs::File::create(&temp_path)?;
-            let mut writer = BufWriter::new(file);
-            let mut crc: u32 = 0;
-            let mut pos: u64 = 0;
-
-            // Write header
-            let header_bytes = header.to_bytes();
-            writer.write_all(&header_bytes)?;
-            crc = crc32c::crc32c_append(crc, &header_bytes);
-            pos += header_bytes.len() as u64;
-
-            // Encode and stream row groups one at a time
-            let (column_metas, row_group_blocks, uncompressed_bytes, zstd_dictionary) =
-                encode_row_groups_streaming(
-                    &schema,
-                    &sorted_indices,
-                    points,
-                    &self.config,
-                    header.created_at,
-                    &mut writer,
-                    &mut crc,
-                    &mut pos,
-                )?;
-
-            let metadata = SegmentMetadata {
-                columns: column_metas,
-                row_group_blocks,
-                zstd_dictionary,
-            };
-
-            // Write metadata
-            let metadata_offset = pos;
-            let metadata_bytes = metadata.to_bytes()?;
-            let metadata_checksum = crc32c::crc32c(&metadata_bytes);
-            writer.write_all(&metadata_bytes)?;
-            crc = crc32c::crc32c_append(crc, &metadata_bytes);
-            pos += metadata_bytes.len() as u64;
-
-            // Write footer with accumulated CRC
-            let footer = SegmentFooter {
-                metadata_offset,
-                row_group_count: metadata.row_group_blocks.len() as u32,
-                checksum: crc,
-                metadata_checksum,
-            };
-            let footer_bytes = footer.to_bytes();
-            writer.write_all(&footer_bytes)?;
-            pos += footer_bytes.len() as u64;
-
-            // Flush and fsync
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            drop(writer);
-
-            // Atomic rename
-            std::fs::rename(&temp_path, &self.path)?;
-
-            Ok((
-                SegmentMeta {
-                    path: self.path.clone(),
-                    min_timestamp: header.min_timestamp,
-                    max_timestamp: header.max_timestamp,
-                    row_count: header.row_count,
-                    series_count: header.series_count,
-                    byte_size: pos,
-                    row_group_count: footer.row_group_count,
-                    column_count: header.column_count,
-                    uncompressed_bytes,
-                    header,
-                    column_metas: metadata.columns,
-                    series_keys,
-                },
-                pos,
-            ))
-        })();
-
-        match result {
-            Ok((meta, _)) => {
-                self.finalized = true;
-
-                // Fsync parent directory for rename durability.
-                // Failure here means the rename may not survive a power
-                // loss, so propagate the error to the caller.
-                if let Some(parent) = self.path.parent() {
-                    let dir = std::fs::File::open(parent).map_err(|e| {
-                        SegmentError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!("failed to open parent dir for fsync: {e}"),
-                        ))
-                    })?;
-                    dir.sync_all().map_err(|e| {
-                        SegmentError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!("parent directory fsync failed: {e}"),
-                        ))
-                    })?;
-                }
-
-                Ok(meta)
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Err(e)
-            }
-        }
-    }
-
-    /// Finalize from a **pre-sorted, pre-deduped** `RecordBatch`.
-    ///
-    /// This is the zero-copy write path used by the compaction executor.
-    /// Because the caller has already sorted and deduped the data, this
-    /// method skips schema discovery, sorting, and — most importantly —
-    /// avoids the `batch_to_points` round-trip that would allocate a
-    /// `BTreeMap` per row.
-    ///
-    /// Column data is extracted directly from Arrow arrays and passed
-    /// to the column encoders. Uses streaming I/O with incremental
-    /// CRC-32c.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the batch is empty, the writer was already
-    /// finalized, or encoding/I/O fails.
-    pub fn finalize_batch(
-        &mut self,
-        batch: &RecordBatch,
-        measurement: &str,
-        tag_columns: &[String],
-    ) -> Result<SegmentMeta> {
-        if self.finalized {
-            return Err(SegmentError::AlreadyFinalized);
-        }
-        if batch.num_rows() == 0 {
-            return Err(SegmentError::EmptySegment);
-        }
-
-        let total_rows = batch.num_rows();
-        let tag_set: std::collections::HashSet<&str> =
-            tag_columns.iter().map(String::as_str).collect();
-
-        // Build schema from Arrow schema + tag metadata
-        let schema = discover_schema_from_batch(batch, &tag_set)?;
-
-        // Compute global stats directly from Arrow arrays
-        let ts_col = batch
-            .column_by_name(chronix_core::TIME_COLUMN)
-            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .ok_or_else(|| SegmentError::CorruptFile {
-                detail: "missing or non-Int64 timestamp column".into(),
-            })?;
-
-        let mut min_ts = i64::MAX;
-        let mut max_ts = i64::MIN;
-        for i in 0..ts_col.len() {
-            if ts_col.is_null(i) {
-                return Err(SegmentError::CorruptFile {
-                    detail: format!("null timestamp at row {i}"),
-                });
-            }
-            let t = ts_col.value(i);
-            min_ts = min_ts.min(t);
-            max_ts = max_ts.max(t);
-        }
-
-        let series_keys = series_keys_from_batch(batch, measurement, tag_columns);
-        let series_count = u32::try_from(series_keys.len()).unwrap_or(u32::MAX);
-
-        let column_count = u16::try_from(schema.len()).map_err(|_| SegmentError::CorruptFile {
-            detail: format!("column count {} exceeds u16::MAX", schema.len()),
-        })?;
-
-        let header = SegmentHeader {
-            version: VERSION,
-            flags: 0,
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-                .unwrap_or(0),
-            min_timestamp: min_ts,
-            max_timestamp: max_ts,
-            row_count: total_rows as u64,
-            column_count,
+        let metadata_bytes = metadata.to_bytes()?;
+        let byte_size = self
+            .out
+            .finish(&header, &metadata_bytes, row_group_count, &self.path)?;
+        Ok(SegmentMeta {
+            path: self.path,
+            min_timestamp: header.min_timestamp,
+            max_timestamp: header.max_timestamp,
+            row_count: header.row_count,
             series_count,
-            compression: match self.config.compression_codec {
-                CompressionCodec::Lz4 => 0,
-                CompressionCodec::Zstd => 1,
-                CompressionCodec::None => 2,
-            },
-            sort_order: 1,
-        };
-
-        // ── Streaming write path ───────────────────────────────────
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let temp_path = {
-            let mut p = self.path.clone().into_os_string();
-            p.push(".tmp");
-            PathBuf::from(p)
-        };
-
-        let result = (|| -> Result<(SegmentMeta, u64)> {
-            let file = std::fs::File::create(&temp_path)?;
-            let mut writer = BufWriter::new(file);
-            let mut crc: u32 = 0;
-            let mut pos: u64 = 0;
-
-            // Write header
-            let header_bytes = header.to_bytes();
-            writer.write_all(&header_bytes)?;
-            crc = crc32c::crc32c_append(crc, &header_bytes);
-            pos += header_bytes.len() as u64;
-
-            // Encode and stream row groups one at a time
-            let (column_metas, row_group_blocks, uncompressed_bytes, zstd_dictionary) =
-                encode_row_groups_from_batch_streaming(
-                    &schema,
-                    batch,
-                    &self.config,
-                    header.created_at,
-                    &mut writer,
-                    &mut crc,
-                    &mut pos,
-                )?;
-
-            let metadata = SegmentMetadata {
-                columns: column_metas,
-                row_group_blocks,
-                zstd_dictionary,
-            };
-
-            // Write metadata
-            let metadata_offset = pos;
-            let metadata_bytes = metadata.to_bytes()?;
-            let metadata_checksum = crc32c::crc32c(&metadata_bytes);
-            writer.write_all(&metadata_bytes)?;
-            crc = crc32c::crc32c_append(crc, &metadata_bytes);
-            pos += metadata_bytes.len() as u64;
-
-            // Write footer with accumulated CRC
-            let footer = SegmentFooter {
-                metadata_offset,
-                row_group_count: metadata.row_group_blocks.len() as u32,
-                checksum: crc,
-                metadata_checksum,
-            };
-            let footer_bytes = footer.to_bytes();
-            writer.write_all(&footer_bytes)?;
-            pos += footer_bytes.len() as u64;
-
-            // Flush and fsync
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            drop(writer);
-
-            // Atomic rename
-            std::fs::rename(&temp_path, &self.path)?;
-
-            Ok((
-                SegmentMeta {
-                    path: self.path.clone(),
-                    min_timestamp: min_ts,
-                    max_timestamp: max_ts,
-                    row_count: total_rows as u64,
-                    series_count,
-                    byte_size: pos,
-                    row_group_count: footer.row_group_count,
-                    column_count,
-                    uncompressed_bytes,
-                    header,
-                    column_metas: metadata.columns,
-                    series_keys,
-                },
-                pos,
-            ))
-        })();
-
-        match result {
-            Ok((meta, _)) => {
-                self.finalized = true;
-
-                // Fsync parent directory for rename durability.
-                if let Some(parent) = self.path.parent() {
-                    let dir = std::fs::File::open(parent).map_err(|e| {
-                        SegmentError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!("failed to open parent dir for fsync: {e}"),
-                        ))
-                    })?;
-                    dir.sync_all().map_err(|e| {
-                        SegmentError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!("parent directory fsync failed: {e}"),
-                        ))
-                    })?;
-                }
-
-                Ok(meta)
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Err(e)
-            }
-        }
-    }
-
-    /// Finalize a segment from pre-chunked `RecordBatch` slices.
-    ///
-    /// Unlike [`finalize_batch`](Self::finalize_batch), this avoids
-    /// `concat_batches` by iterating over the chunks directly. Each chunk
-    /// is encoded as one or more row groups and streamed to disk, bounding
-    /// peak memory to `O(chunk_size × columns)`.
-    pub fn finalize_batches(
-        &mut self,
-        batches: &[RecordBatch],
-        measurement: &str,
-        tag_columns: &[String],
-    ) -> Result<SegmentMeta> {
-        if self.finalized {
-            return Err(SegmentError::AlreadyFinalized);
-        }
-        if batches.is_empty() {
-            return Err(SegmentError::EmptySegment);
-        }
-
-        // Concatenate for now — this is the fallback. The streaming
-        // architecture benefit is that the compaction executor no longer
-        // needs to concat first, saving one full copy. We can concat
-        // here since the chunks are already small (row_group_size each).
-        let schema = batches[0].schema();
-        let batch = arrow::compute::concat_batches(&schema, batches).map_err(|e| {
-            SegmentError::CorruptFile {
-                detail: format!("concat batches failed: {e}"),
-            }
-        })?;
-        self.finalize_batch(&batch, measurement, tag_columns)
-    }
-}
-
-// ── Row Group Encoding ─────────────────────────────────────────────────
-
-/// Encode all row groups from sorted point data, streaming each encoded
-/// column block directly to `writer` instead of buffering in memory.
-///
-/// The file position (`pos`) and incremental CRC (`crc`) are updated in-place
-/// as each block is written. Peak memory is bounded by `O(row_group_size)`
-/// instead of `O(segment_size)`.
-fn encode_row_groups_streaming<W: Write>(
-    schema: &[ColumnDef],
-    sorted_indices: &[usize],
-    points: &[Point],
-    config: &SegmentWriterConfig,
-    // Only the encryption path reads it: it is half of the AEAD nonce's
-    // associated data, so a block cannot be replayed into another segment.
-    #[cfg_attr(not(feature = "field-encryption"), allow(unused_variables))] segment_created_at: i64,
-    writer: &mut W,
-    crc: &mut u32,
-    pos: &mut u64,
-) -> Result<RowGroupWriteOutput> {
-    let total_rows = sorted_indices.len();
-
-    let mut column_metas: Vec<ColumnMeta> = schema
-        .iter()
-        .map(|col| -> Result<ColumnMeta> {
-            #[cfg(feature = "field-encryption")]
-            let (encrypted, key_id) = if let Some(k) = config.field_encryption.key_for(&col.name) {
-                // Only a **field** can honestly be encrypted. A tag's value
-                // is part of the series key, and the series key is written
-                // in plaintext right beside this segment — in its `.series`
-                // sidecar, in the inverted tag index and in the bloom filter
-                // — so an "encrypted" tag column would publish the value it
-                // claims to hide, a foot away. The timestamp cannot be
-                // encrypted either: every scan ranges on it.
-                if col.role != crate::segment::metadata::roles::FIELD {
-                    return Err(SegmentError::InvalidConfiguration {
-                        detail: format!(
-                            "column '{}' is declared encrypted but is a {} — only a field can \
-                             be encrypted, because a tag's value is also written in plaintext \
-                             to the segment's series sidecar, the inverted tag index and its \
-                             bloom filter, and the time column is what every scan ranges on",
-                            col.name,
-                            if col.role == crate::segment::metadata::roles::TAG {
-                                "tag"
-                            } else {
-                                "timestamp"
-                            }
-                        ),
-                    });
-                }
-                (true, Some(k.key_id.clone()))
-            } else {
-                (false, None)
-            };
-            #[cfg(not(feature = "field-encryption"))]
-            let (encrypted, key_id) = (false, None);
-
-            Ok(ColumnMeta {
-                name: col.name.clone(),
-                data_type: col.data_type,
-                role: col.role,
-                default_encoding: col.default_encoding,
-                stats: ColumnStats::empty(),
-                bloom_filter: None,
-                encrypted,
-                key_id,
-                decimal_scale: col.decimal_scale,
-                row_group_blooms: None,
-            })
+            byte_size,
+            row_group_count,
+            column_count: header.column_count,
+            uncompressed_bytes: self.uncompressed_bytes,
+            header,
+            column_metas: metadata.columns,
+            series_keys: self.series,
         })
-        .collect::<Result<Vec<_>>>()?;
+    }
 
-    let mut row_group_blocks: Vec<Vec<ColumnBlockMeta>> = Vec::new();
-    let mut total_uncompressed: u64 = 0;
+    fn write_row_group(&mut self) -> Result<()> {
+        let batch = match self.pending.as_slice() {
+            [] => return Ok(()),
+            [one] => one.clone(),
+            many => arrow::compute::concat_batches(&self.schema, many)
+                .map_err(|e| corrupt(format!("cannot join batches: {e}")))?,
+        };
+        self.pending.clear();
+        self.pending_rows = 0;
+        let runs = series_runs(&batch, &self.measurement)?;
+        self.check_order(&batch, &runs)?;
 
-    // Zstd dictionary training state.
-    let use_dict =
-        config.zstd_dict_training && matches!(config.compression_codec, CompressionCodec::Zstd);
-    let mut dict_samples: Vec<Vec<u8>> = Vec::new();
-    let mut trained_dict: Option<Vec<u8>> = None;
-    let mut rg_index: usize = 0;
+        // The first series may have begun in the row group before.
+        let continues = self.series.last() == runs.first().map(|run| &run.key);
+        let first_series = self.series.len() - usize::from(continues);
+        let lengths: Vec<u64> = runs.iter().map(|run| run.rows.len() as u64).collect();
+        let block = encode_numbers(&lengths)?;
+        let runs_block = self.write_block(&block, false, None, None)?;
 
-    #[allow(clippy::explicit_counter_loop)]
-    // rg_index also names files/metadata, not just iterations
-    for chunk_start in (0..total_rows).step_by(config.row_group_size) {
-        let chunk_end = (chunk_start + config.row_group_size).min(total_rows);
-        let chunk_indices = &sorted_indices[chunk_start..chunk_end];
-        let chunk_size = chunk_end - chunk_start;
-
-        let mut rg_blocks = Vec::with_capacity(schema.len());
-
-        for (col_idx, col) in schema.iter().enumerate() {
-            let EncodedColumn {
+        let mut columns = Vec::with_capacity(self.order.len());
+        for index in 0..self.order.len() {
+            let column = batch.column(self.order[index]);
+            self.uncompressed_bytes += column.to_data().get_slice_memory_size().unwrap_or(0) as u64;
+            let meta = &self.columns[index];
+            if meta.role == roles::TAG {
+                continue;
+            }
+            let (block, mut stats) = encode_column(meta, column)?;
+            let numeric = !matches!(
+                meta.data_type,
+                data_types::STRING | data_types::HISTOGRAM | data_types::BOOL
+            );
+            if meta.key_id.is_some() {
+                stats = ColumnStats::empty();
+            }
+            let block = self.write_block(&block, !numeric, column.nulls(), Some(index))?;
+            merge_stats(&mut self.columns[index].stats, &stats);
+            columns.push(ColumnBlock {
+                column: index as u16,
                 block,
                 stats,
-                validity,
-            } = encode_column(col, chunk_indices, points, config.float_encoding)?;
-
-            let raw_encoded = block.to_bytes();
-            let raw_size = chunk_size * 8;
-            total_uncompressed += raw_encoded.len() as u64;
-
-            // Collect training samples from the first row group.
-            if use_dict && rg_index == 0 {
-                dict_samples.push(raw_encoded.clone());
-            }
-
-            let codec = config
-                .column_codec_overrides
-                .get(&col.name)
-                .copied()
-                .unwrap_or(config.compression_codec);
-            let (final_data, compressed) =
-                if config.compress && !should_skip_compression(raw_encoded.len(), raw_size) {
-                    // Use dictionary compression when available.
-                    if let Some(ref dict) = trained_dict {
-                        if matches!(codec, CompressionCodec::Zstd) {
-                            let compressed_data =
-                                compress_block_zstd_dict(&raw_encoded, config.zstd_level, dict)?;
-                            if compressed_data.len() < raw_encoded.len() {
-                                (compressed_data, true)
-                            } else {
-                                (raw_encoded, false)
-                            }
-                        } else {
-                            let compressed_data = compress_block_with_codec(&raw_encoded, codec)?;
-                            if compressed_data.len() < raw_encoded.len() {
-                                (compressed_data, true)
-                            } else {
-                                (raw_encoded, false)
-                            }
-                        }
-                    } else {
-                        let compressed_data = compress_block_with_codec(&raw_encoded, codec)?;
-                        if compressed_data.len() < raw_encoded.len() {
-                            (compressed_data, true)
-                        } else {
-                            (raw_encoded, false)
-                        }
-                    }
-                } else {
-                    (raw_encoded, false)
-                };
-
-            // Field-level encryption: encrypt after encode+compress.
-            #[cfg(feature = "field-encryption")]
-            let (final_data, block_encrypted) =
-                if let Some(enc_key) = config.field_encryption.key_for(&col.name) {
-                    let encrypted = crate::segment::field_encryption::encrypt_block(
-                        &final_data,
-                        enc_key.key_bytes(),
-                        crate::segment::field_encryption::BlockContext {
-                            column: &col.name,
-                            segment_created_at,
-                        },
-                    )?;
-                    (encrypted, true)
-                } else {
-                    (final_data, false)
-                };
-            #[cfg(not(feature = "field-encryption"))]
-            let block_encrypted = false;
-
-            let offset = *pos;
-            writer.write_all(&final_data)?;
-            *crc = crc32c::crc32c_append(*crc, &final_data);
-            *pos += final_data.len() as u64;
-
-            let block_crc = crc32c::crc32c(&final_data);
-
-            // Suppress statistics for encrypted columns to prevent
-            // information leakage through zone-map predicates.
-            let final_stats = if block_encrypted {
-                ColumnStats::empty()
-            } else {
-                stats
-            };
-
-            merge_stats(&mut column_metas[col_idx].stats, &final_stats);
-
-            // D-NULL: the validity bitmap follows the block payload. It is
-            // stored uncompressed and unencrypted — it reveals only which
-            // rows have values, never what they are — so the reader can turn
-            // it straight into an Arrow NullBuffer.
-            let (validity_offset, validity_length) =
-                write_validity(writer, validity.as_deref(), pos, crc)?;
-
-            rg_blocks.push(ColumnBlockMeta {
-                column_index: col_idx as u16,
-                encoding: block.encoding,
-                compressed,
-                offset,
-                length: u32::try_from(final_data.len()).map_err(|_| SegmentError::CorruptFile {
-                    detail: format!("block length {} exceeds u32::MAX", final_data.len()),
-                })?,
-                value_count: u32::try_from(chunk_size).map_err(|_| SegmentError::CorruptFile {
-                    detail: format!("value_count {chunk_size} exceeds u32::MAX"),
-                })?,
-                block_crc,
-                encrypted: block_encrypted,
-                validity_offset,
-                validity_length,
-                stats: final_stats,
             });
         }
-
-        row_group_blocks.push(rg_blocks);
-
-        // Build per-row-group bloom filters for tag columns.
-        for (col_idx, col) in schema.iter().enumerate() {
-            if col.role == roles::TAG && !column_metas[col_idx].encrypted {
-                let mut distinct: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
-                for &idx in chunk_indices {
-                    let val = points[idx].series_key().tag(&col.name).unwrap_or("");
-                    if !val.is_empty() {
-                        distinct.insert(val);
-                    }
-                }
-                let bloom = if distinct.is_empty() {
-                    Vec::new()
-                } else {
-                    let vals: Vec<&str> = distinct.into_iter().collect();
-                    crate::segment::bloom::bloom_filter_build(&vals, config.bloom_fpr)
-                };
-                column_metas[col_idx]
-                    .row_group_blooms
-                    .get_or_insert_with(Vec::new)
-                    .push(bloom);
-            }
-        }
-
-        // Train dictionary after the first row group.
-        if use_dict && rg_index == 0 && !dict_samples.is_empty() {
-            let sample_refs: Vec<&[u8]> =
-                dict_samples.iter().map(std::vec::Vec::as_slice).collect();
-            if let Ok(Some(dict)) = train_zstd_dictionary(&sample_refs) {
-                tracing::debug!(
-                    dict_size = dict.len(),
-                    samples = dict_samples.len(),
-                    "trained Zstd dictionary from first row group"
-                );
-                trained_dict = Some(dict);
-            }
-            dict_samples.clear();
-        }
-        rg_index += 1;
-    }
-
-    // Build bloom filters for tag columns.
-    // Skip bloom filter for encrypted columns to prevent information leakage.
-    for (col_idx, col) in schema.iter().enumerate() {
-        if col.role == roles::TAG && !column_metas[col_idx].encrypted {
-            let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for &idx in sorted_indices {
-                let val = points[idx].series_key().tag(&col.name).unwrap_or("");
-                if !val.is_empty() {
-                    distinct.insert(val);
+        self.row_groups.push(RowGroup {
+            rows: to_u32(batch.num_rows(), "row count")?,
+            first_series: to_u32(first_series, "series count")?,
+            series: to_u32(runs.len(), "series count")?,
+            runs: runs_block,
+            columns,
+        });
+        self.rows += batch.num_rows() as u64;
+        for (i, run) in runs.into_iter().enumerate() {
+            let rows = run.rows.len() as u64;
+            match self.series_rows.last_mut() {
+                Some(last) if i == 0 && continues => *last += rows,
+                _ => {
+                    self.series.push(run.key);
+                    self.series_rows.push(rows);
                 }
             }
-            if !distinct.is_empty() {
-                let values: Vec<&str> = distinct.into_iter().collect();
-                column_metas[col_idx].bloom_filter = Some(
-                    crate::segment::bloom::bloom_filter_build(&values, config.bloom_fpr),
-                );
-            }
         }
+        Ok(())
     }
 
-    Ok((
-        column_metas,
-        row_group_blocks,
-        total_uncompressed,
-        trained_dict,
-    ))
-}
-
-// ── Schema Discovery ───────────────────────────────────────────────────
-
-/// Discovered column definition from point data.
-#[derive(Debug, Clone)]
-struct ColumnDef {
-    name: String,
-    data_type: u8,
-    role: u8,
-    default_encoding: u8,
-    /// Digits after the decimal point, for a decimal column; `None` otherwise.
-    decimal_scale: Option<u8>,
-}
-
-/// Discover the column schema by scanning all points.
-///
-/// Tag columns are ordered by ascending cardinality (fewest distinct
-/// values first) so that the physical column layout is optimal for
-/// run-length and dictionary encoding.
-fn discover_schema(points: &[Point]) -> Vec<ColumnDef> {
-    let mut columns: Vec<ColumnDef> = Vec::new();
-
-    // Timestamp column is always first
-    columns.push(ColumnDef {
-        name: chronix_core::TIME_COLUMN.to_string(),
-        data_type: data_types::TIMESTAMP,
-        role: roles::TIMESTAMP,
-        default_encoding: chronix_encoding::EncodingType::DeltaOfDelta.tag(),
-        decimal_scale: None,
-    });
-
-    // Discover tag columns and compute cardinality
-    let mut tag_names = BTreeSet::new();
-    for p in points {
-        for key in p.series_key().tag_keys() {
-            tag_names.insert(key.to_string());
+    /// Write a block and its validity bitmap. `column` is the one whose key
+    /// encrypts it.
+    fn write_block(
+        &mut self,
+        block: &Block,
+        text: bool,
+        nulls: Option<&NullBuffer>,
+        column: Option<usize>,
+    ) -> Result<BlockMeta> {
+        let mut data = std::borrow::Cow::Borrowed(&block.bytes);
+        let mut compressed = None;
+        if text
+            && let Some((bytes, how)) =
+                compress(&data, self.config.compression_codec, self.config.zstd_level)?
+        {
+            data = std::borrow::Cow::Owned(bytes);
+            compressed = Some(how);
         }
-    }
-
-    // Sort tags by cardinality (lowest first) for optimal compression
-    let mut tag_with_card: Vec<(String, usize)> = tag_names
-        .into_iter()
-        .map(|name: String| {
-            let distinct: std::collections::HashSet<&str> = points
-                .iter()
-                .filter_map(|p| p.series_key().tag(&name))
-                .collect();
-            (name, distinct.len())
+        #[cfg(feature = "field-encryption")]
+        if let Some(meta) = column.map(|index| &self.columns[index])
+            && let Some(key) = self.config.field_encryption.key_for(&meta.name)
+        {
+            data = std::borrow::Cow::Owned(crate::segment::field_encryption::encrypt_block(
+                &data,
+                key.key_bytes(),
+                crate::segment::field_encryption::BlockContext {
+                    column: &meta.name,
+                    segment_created_at: self.created_at,
+                },
+            )?);
+        }
+        #[cfg(not(feature = "field-encryption"))]
+        let _ = column;
+        let offset = self.out.write(&data)?;
+        let validity_crc = stored_bitmap(nulls)
+            .map(|bitmap| {
+                self.out.write(&bitmap)?;
+                Ok::<_, SegmentError>(crc32c::crc32c(&bitmap))
+            })
+            .transpose()?;
+        Ok(BlockMeta {
+            offset,
+            length: to_u32(data.len(), "block length")?,
+            crc: crc32c::crc32c(&data),
+            encoding: block.encoding,
+            compressed,
+            validity_crc,
         })
-        .collect();
-    tag_with_card.sort_by_key(|(_, card)| *card);
-
-    for (name, _) in tag_with_card {
-        columns.push(ColumnDef {
-            name,
-            data_type: data_types::STRING,
-            role: roles::TAG,
-            default_encoding: chronix_encoding::EncodingType::Dictionary.tag(),
-            decimal_scale: None,
-        });
     }
 
-    // Discover field columns.
-    //
-    // A decimal field also carries its scale, and the *widest* scale in the
-    // batch wins rather than whichever point happened to come first. The
-    // write path has already normalised every value to the column's declared
-    // scale, so in practice they all agree; taking the maximum means a
-    // segment written from points that had not been through that path — a
-    // test, a tool, a future caller — still produces one scale for the
-    // column instead of silently truncating to the first one seen.
-    let mut field_defs: BTreeMap<String, (u8, Option<u8>)> = BTreeMap::new();
-    for p in points {
-        for (key, val) in p.fields() {
-            let entry = field_defs.entry(key.to_string()).or_insert_with(|| {
-                let dt = match val {
-                    FieldValue::F64(_) => data_types::F64,
-                    FieldValue::I64(_) => data_types::I64,
-                    FieldValue::U64(_) => data_types::U64,
-                    FieldValue::Bool(_) => data_types::BOOL,
-                    FieldValue::String(_) => data_types::STRING,
-                    FieldValue::Decimal(_) => data_types::DECIMAL,
-                    FieldValue::Histogram(_) => data_types::HISTOGRAM,
-                };
-                (dt, None)
-            });
-            if let FieldValue::Decimal(d) = val
-                && entry.0 == data_types::DECIMAL
-            {
-                entry.1 = Some(entry.1.unwrap_or(0).max(d.scale()));
+    /// Write each tag's value for every series, and take the tag columns'
+    /// statistics.
+    fn write_series(&mut self) -> Result<Vec<BlockMeta>> {
+        let mut blocks = Vec::new();
+        for index in 0..self.columns.len() {
+            if self.columns[index].role != roles::TAG {
+                continue;
             }
+            let name = &self.columns[index].name;
+            let values: StringArray = self.series.iter().map(|key| key.tag(name)).collect();
+            let mut stats = ColumnStats::empty();
+            for (value, rows) in values.iter().zip(&self.series_rows) {
+                match value {
+                    Some(_) => stats.value_count += rows,
+                    None => stats.null_count += rows,
+                }
+            }
+            let distinct = values.iter().flatten().collect::<HashSet<_>>().len();
+            stats.distinct_count = to_u32(distinct, "distinct tag values")?;
+            let block = encode_text(values.iter().map(|v| v.map(str::as_bytes)))?;
+            self.columns[index].stats = stats;
+            blocks.push(self.write_block(&block, true, values.nulls(), None)?);
         }
+        Ok(blocks)
     }
-    for (name, (dt, scale)) in field_defs {
-        let enc = match dt {
-            data_types::F64 => chronix_encoding::EncodingType::Chimp.tag(),
-            data_types::I64 => chronix_encoding::EncodingType::IntegerI64.tag(),
-            data_types::U64 => chronix_encoding::EncodingType::IntegerU64.tag(),
-            data_types::BOOL => chronix_encoding::EncodingType::Bitmap.tag(),
-            data_types::DECIMAL => chronix_encoding::EncodingType::DecimalI128.tag(),
-            _ => chronix_encoding::EncodingType::Dictionary.tag(),
+
+    /// Refuse rows out of order, and take the row group's time bounds.
+    fn check_order(&mut self, batch: &RecordBatch, runs: &[SeriesRun]) -> Result<()> {
+        let times = timestamps(batch)?.values();
+        let mut previous = self.series.last();
+        let mut last = self.last_timestamp;
+        for run in runs {
+            let continues = previous == Some(&run.key);
+            let sorted =
+                continues || previous.is_none_or(|p| p.canonical_form() < run.key.canonical_form());
+            for (i, &time) in times[run.rows.clone()].iter().enumerate() {
+                let first = i == 0 && !continues;
+                if !sorted || !first && time <= last {
+                    return Err(SegmentError::OutOfOrder {
+                        series: run.key.to_string(),
+                        timestamp: time,
+                    });
+                }
+                last = time;
+            }
+            self.time_bounds.0 = self.time_bounds.0.min(times[run.rows.start]);
+            self.time_bounds.1 = self.time_bounds.1.max(last);
+            previous = Some(&run.key);
+        }
+        self.last_timestamp = last;
+        Ok(())
+    }
+}
+
+/// The file being written.
+struct Output {
+    file: BufWriter<std::fs::File>,
+    /// Bytes written, the header's included.
+    len: u64,
+    temp: PathBuf,
+    done: bool,
+}
+
+impl Output {
+    fn create(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        let mut out = Self {
+            file: BufWriter::new(std::fs::File::create(&temp)?),
+            len: HEADER_SIZE as u64,
+            temp,
+            done: false,
         };
-        columns.push(ColumnDef {
-            name,
-            data_type: dt,
-            role: roles::FIELD,
-            default_encoding: enc,
-            decimal_scale: scale,
+        // The header describes the whole segment, so it is written last.
+        out.file.write_all(&[0; HEADER_SIZE])?;
+        Ok(out)
+    }
+
+    /// Append `bytes`; the offset they start at.
+    fn write(&mut self, bytes: &[u8]) -> Result<u64> {
+        let offset = self.len;
+        self.file.write_all(bytes)?;
+        self.len += bytes.len() as u64;
+        Ok(offset)
+    }
+
+    /// Complete the file and move it to `path`; its size.
+    fn finish(
+        &mut self,
+        header: &SegmentHeader,
+        metadata: &[u8],
+        row_group_count: u32,
+        path: &Path,
+    ) -> Result<u64> {
+        let header = header.to_bytes();
+        let metadata_offset = self.write(metadata)?;
+        let footer = SegmentFooter {
+            metadata_offset,
+            row_group_count,
+            checksum: SegmentFooter::checksum(metadata_offset, row_group_count, &header, metadata),
+        }
+        .to_bytes();
+        self.file.write_all(&footer)?;
+        self.len += footer.len() as u64;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header)?;
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        std::fs::rename(&self.temp, path)?;
+        self.done = true;
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(self.len)
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// What the format records about a column, from its Arrow field.
+fn column_meta(
+    field: &arrow::datatypes::Field,
+    config: &SegmentWriterConfig,
+) -> Result<ColumnMeta> {
+    let name = field.name();
+    let role =
+        roles::of(field).ok_or_else(|| corrupt(format!("column '{name}' carries no role")))?;
+    let data_type = match (role, field.data_type()) {
+        (roles::TIMESTAMP, DataType::Int64) => data_types::TIMESTAMP,
+        (roles::TAG | roles::FIELD, DataType::Utf8) => data_types::STRING,
+        (roles::FIELD, DataType::Float64) => data_types::F64,
+        (roles::FIELD, DataType::Int64) => data_types::I64,
+        (roles::FIELD, DataType::UInt64) => data_types::U64,
+        (roles::FIELD, DataType::Boolean) => data_types::BOOL,
+        (roles::FIELD, DataType::Decimal128(..)) => data_types::DECIMAL,
+        // A native histogram, carried as its own encoding.
+        (roles::FIELD, DataType::Binary) => data_types::HISTOGRAM,
+        (_, other) => {
+            return Err(corrupt(format!(
+                "column '{name}' cannot be stored as {other}"
+            )));
+        }
+    };
+    let decimal_scale = match field.data_type() {
+        DataType::Decimal128(_, scale) => Some(
+            u8::try_from(*scale)
+                .map_err(|_| corrupt(format!("negative decimal scale for column '{name}'")))?,
+        ),
+        _ => None,
+    };
+    #[cfg(feature = "field-encryption")]
+    let key_id = config
+        .field_encryption
+        .key_for(name)
+        .map(|key| key.key_id.clone());
+    #[cfg(not(feature = "field-encryption"))]
+    let key_id = {
+        let _ = config;
+        None
+    };
+    // A tag's value is part of the series key, which stands in plaintext in
+    // the segment's sidecar and the tag index; every scan
+    // ranges on the time. Encrypting either column would hide nothing.
+    if key_id.is_some() && role != roles::FIELD {
+        return Err(SegmentError::InvalidConfiguration {
+            detail: format!(
+                "column '{name}' is declared encrypted but is a {} — only a field can be \
+                 encrypted, because a tag's value is also written in plaintext to the \
+                 segment's series sidecar and the inverted tag index, and the time column is what every scan ranges on",
+                if role == roles::TAG {
+                    "tag"
+                } else {
+                    "timestamp"
+                }
+            ),
         });
     }
-
-    columns
+    Ok(ColumnMeta {
+        name: name.clone(),
+        data_type,
+        role,
+        stats: ColumnStats::empty(),
+        key_id,
+        decimal_scale,
+    })
 }
 
-/// Append a block's validity bitmap to the segment file.
-///
-/// Returns the `(offset, length)` pair recorded in
-/// [`ColumnBlockMeta::validity_offset`] / `validity_length`. A `None` bitmap
-/// (a block with no nulls) writes nothing and yields `(0, 0)`.
-fn write_validity<W: Write>(
-    writer: &mut W,
-    validity: Option<&[u8]>,
-    pos: &mut u64,
-    crc: &mut u32,
-) -> Result<(u64, u32)> {
-    let Some(bytes) = validity else {
-        return Ok((0, 0));
+/// Encode a time or field column of a row group.
+fn encode_column(meta: &ColumnMeta, column: &ArrayRef) -> Result<(Block, ColumnStats)> {
+    let mut stats = ColumnStats::empty();
+    stats.null_count = column.null_count() as u64;
+    let block = match meta.data_type {
+        data_types::TIMESTAMP | data_types::I64 => encode_numbers(&numbers::<Int64Type>(
+            column,
+            &mut stats,
+            ColumnStats::update_i64,
+        )?)?,
+        data_types::U64 => encode_numbers(&numbers::<UInt64Type>(
+            column,
+            &mut stats,
+            ColumnStats::update_u64,
+        )?)?,
+        data_types::F64 => encode_numbers(&numbers::<Float64Type>(
+            column,
+            &mut stats,
+            ColumnStats::update_f64,
+        )?)?,
+        data_types::DECIMAL => encode_decimals(&numbers::<Decimal128Type>(
+            column,
+            &mut stats,
+            ColumnStats::update_decimal,
+        )?)?,
+        data_types::BOOL => {
+            let array: &BooleanArray = typed(column)?;
+            array.iter().flatten().for_each(|v| stats.update_bool(v));
+            Block {
+                encoding: Encoding::Plain,
+                bytes: packed_bits(array.values()),
+            }
+        }
+        data_types::HISTOGRAM => {
+            let array: &BinaryArray = typed(column)?;
+            stats.value_count = (array.len() - array.null_count()) as u64;
+            encode_text(array.iter())?
+        }
+        _ => {
+            let array: &StringArray = typed(column)?;
+            stats.value_count = (array.len() - array.null_count()) as u64;
+            encode_text(array.iter().map(|v| v.map(str::as_bytes)))?
+        }
     };
-    let offset = *pos;
-    writer.write_all(bytes)?;
-    *crc = crc32c::crc32c_append(*crc, bytes);
-    *pos += bytes.len() as u64;
-    let length = u32::try_from(bytes.len()).map_err(|_| SegmentError::CorruptFile {
-        detail: format!("validity bitmap length {} exceeds u32::MAX", bytes.len()),
-    })?;
-    Ok((offset, length))
-}
-
-/// An encoded column block together with its statistics and, when the block
-/// contains nulls, its validity bitmap (`.csx` v2, D-NULL).
-struct EncodedColumn {
-    block: EncodedBlock,
-    stats: ColumnStats,
-    /// `None` when every row in the block holds a real value.
-    validity: Option<Vec<u8>>,
-}
-
-impl EncodedColumn {
-    fn new(block: EncodedBlock, stats: ColumnStats, validity: ValidityBuilder) -> Self {
-        Self {
-            block,
-            stats,
-            validity: validity.finish(),
-        }
-    }
-
-    /// Wrap a column that cannot contain nulls (timestamps, tags).
-    fn dense((block, stats): (EncodedBlock, ColumnStats)) -> Self {
-        Self {
-            block,
-            stats,
-            validity: None,
-        }
-    }
-}
-
-/// Encode a single column for a chunk of rows.
-fn encode_column(
-    col: &ColumnDef,
-    indices: &[usize],
-    points: &[Point],
-    float_encoding: FloatEncoding,
-) -> Result<EncodedColumn> {
-    let mut stats = ColumnStats::empty();
-    // D-NULL: record which rows actually carry a value so the reader can
-    // distinguish an absent field from a stored zero.
-    let mut validity = ValidityBuilder::with_capacity(indices.len());
-
-    match (col.role, col.data_type) {
-        // Timestamps are never null; tags are materialised as "" by design
-        // (an absent tag is not part of the series key).
-        (roles::TIMESTAMP, _) => encode_timestamp_column(indices, points).map(EncodedColumn::dense),
-        (roles::TAG, _) => encode_tag_column(col, indices, points).map(EncodedColumn::dense),
-        (_, data_types::F64) => {
-            let mut values = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                if let Some(FieldValue::F64(v)) = points[idx].field(&col.name) {
-                    values.push(*v);
-                    stats.update_f64(*v);
-                    validity.push(true);
-                } else {
-                    values.push(0.0);
-                    stats.record_null();
-                    validity.push(false);
-                }
-            }
-            let block = ColumnEncoder::encode_f64(&values, float_encoding)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::I64) => {
-            let mut values = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                if let Some(FieldValue::I64(v)) = points[idx].field(&col.name) {
-                    values.push(*v);
-                    stats.update_i64(*v);
-                    validity.push(true);
-                } else {
-                    values.push(0);
-                    stats.record_null();
-                    validity.push(false);
-                }
-            }
-            let block = ColumnEncoder::encode_i64(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::U64) => {
-            let mut values = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                if let Some(FieldValue::U64(v)) = points[idx].field(&col.name) {
-                    values.push(*v);
-                    stats.update_u64(*v);
-                    validity.push(true);
-                } else {
-                    values.push(0);
-                    stats.record_null();
-                    validity.push(false);
-                }
-            }
-            let block = ColumnEncoder::encode_u64(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::BOOL) => {
-            let mut values = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                if let Some(FieldValue::Bool(v)) = points[idx].field(&col.name) {
-                    values.push(*v);
-                    stats.update_bool(*v);
-                    validity.push(true);
-                } else {
-                    values.push(false);
-                    stats.record_null();
-                    validity.push(false);
-                }
-            }
-            let block = ColumnEncoder::encode_bool(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::DECIMAL) => {
-            // The scale is the column's, recorded once in its metadata; what
-            // is encoded is the mantissa column. A value that arrived at a
-            // different scale is widened losslessly rather than dropped — the
-            // write path normalises, so this only catches a caller that
-            // bypassed it.
-            let scale = col.decimal_scale.unwrap_or(0);
-            let mut values = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                match points[idx].field(&col.name) {
-                    Some(FieldValue::Decimal(d)) => match d.rescale(scale) {
-                        Ok(v) => {
-                            values.push(v.mantissa());
-                            stats.update_decimal(v.mantissa());
-                            validity.push(true);
-                        }
-                        Err(e) => {
-                            return Err(SegmentError::CorruptFile {
-                                detail: format!(
-                                    "decimal field '{}' at scale {} cannot be stored in a \
-                                     scale-{scale} column: {e}",
-                                    col.name,
-                                    d.scale()
-                                ),
-                            });
-                        }
-                    },
-                    _ => {
-                        values.push(0);
-                        stats.record_null();
-                        validity.push(false);
-                    }
-                }
-            }
-            let block = ColumnEncoder::encode_decimal(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::STRING) => {
-            // Collect owned strings, then borrow as &str for encoding
-            let mut owned: Vec<String> = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                if let Some(FieldValue::String(v)) = points[idx].field(&col.name) {
-                    owned.push(v.clone());
-                    validity.push(true);
-                } else {
-                    owned.push(String::new());
-                    stats.record_null();
-                    validity.push(false);
-                }
-            }
-            let values: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let distinct: std::collections::HashSet<&str> = values.iter().copied().collect();
-            stats.distinct_count = distinct.len() as u32;
-            // value_count should reflect non-null entries (null_count already tracked).
-            stats.value_count = (values.len() as u64).saturating_sub(stats.null_count);
-            let block = ColumnEncoder::encode_string(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::HISTOGRAM) => {
-            // The value is already encoded — `postcard`, by the histogram
-            // itself — so this path frames the blobs and records presence.
-            // No statistics: min/max of a distribution is not a number, and a
-            // zone map over one would be a comparison nothing can make.
-            let mut owned: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
-            for &idx in indices {
-                match points[idx].field(&col.name) {
-                    Some(FieldValue::Histogram(h)) => match postcard::to_allocvec(h.as_ref()) {
-                        Ok(bytes) => {
-                            owned.push(bytes);
-                            validity.push(true);
-                        }
-                        Err(e) => {
-                            return Err(SegmentError::CorruptFile {
-                                detail: format!(
-                                    "histogram column '{}' could not be encoded: {e}",
-                                    col.name
-                                ),
-                            });
-                        }
-                    },
-                    _ => {
-                        owned.push(Vec::new());
-                        stats.record_null();
-                        validity.push(false);
-                    }
-                }
-            }
-            stats.value_count = (owned.len() as u64).saturating_sub(stats.null_count);
-            let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-            let block = chronix_encoding::EncodedBlock {
-                encoding: chronix_encoding::EncodingType::Bytes,
-                payload: chronix_encoding::PlainEncoder::encode_bytes(&refs)?,
-            };
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        _ => Err(SegmentError::CorruptFile {
-            detail: format!("unknown column type: {}", col.data_type),
-        }),
-    }
-}
-
-/// Compute min/max timestamps and unique series count from sorted indices.
-///
-/// Since the indices are already sorted by `(canonical_form, timestamp)`,
-/// we count distinct series by checking when the canonical form changes.
-fn compute_global_stats(
-    points: &[Point],
-    sorted_indices: &[usize],
-) -> (i64, i64, Vec<chronix_core::SeriesKey>) {
-    let mut min_ts = i64::MAX;
-    let mut max_ts = i64::MIN;
-    let mut series_keys: Vec<chronix_core::SeriesKey> = Vec::new();
-
-    for &idx in sorted_indices {
-        let p = &points[idx];
-        let ts = p.timestamp();
-        min_ts = min_ts.min(ts);
-        max_ts = max_ts.max(ts);
-        // Series-major order: a new series starts wherever the canonical form
-        // changes. Comparing the form rather than the hash means a hash
-        // collision between adjacent series is counted as two, not one.
-        let is_new = series_keys
-            .last()
-            .is_none_or(|prev| prev.canonical_form() != p.series_key().canonical_form());
-        if is_new {
-            series_keys.push(p.series_key().clone());
-        }
-    }
-    (min_ts, max_ts, series_keys)
-}
-
-/// Encode a timestamp column from a set of points at the given indices.
-fn encode_timestamp_column(
-    indices: &[usize],
-    points: &[Point],
-) -> Result<(EncodedBlock, ColumnStats)> {
-    let mut stats = ColumnStats::empty();
-    let mut timestamps = Vec::with_capacity(indices.len());
-    for &idx in indices {
-        let ts = points[idx].timestamp();
-        timestamps.push(ts);
-        stats.update_i64(ts);
-    }
-    let block = ColumnEncoder::encode_timestamps(&timestamps)?;
     Ok((block, stats))
 }
 
-/// Encode a tag column by looking up each tag value from the series key.
-fn encode_tag_column(
-    col: &ColumnDef,
-    indices: &[usize],
-    points: &[Point],
-) -> Result<(EncodedBlock, ColumnStats)> {
-    let mut stats = ColumnStats::empty();
-    let mut values = Vec::with_capacity(indices.len());
-    for &idx in indices {
-        let val = points[idx].series_key().tag(&col.name).unwrap_or("");
-        values.push(val);
-    }
-    let distinct: std::collections::HashSet<&str> = values.iter().copied().collect();
-    stats.distinct_count = distinct.len() as u32;
-    stats.value_count = values.len() as u64;
-    let block = ColumnEncoder::encode_string(&values)?;
-    Ok((block, stats))
+fn encode_text<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<Block> {
+    let values = filled(values);
+    Ok(encode_strings(values.iter().copied())?)
 }
 
-/// Merge source stats into destination.
+/// A numeric column's values, recorded in `stats`.
+fn numbers<'a, T: ArrowPrimitiveType>(
+    column: &'a ArrayRef,
+    stats: &mut ColumnStats,
+    update: fn(&mut ColumnStats, T::Native),
+) -> Result<std::borrow::Cow<'a, [T::Native]>> {
+    let array: &PrimitiveArray<T> = typed(column)?;
+    if array.null_count() == 0 {
+        array.values().iter().for_each(|&v| update(stats, v));
+        return Ok(array.values().as_ref().into());
+    }
+    array.iter().flatten().for_each(|v| update(stats, v));
+    Ok(filled(array.iter()).into())
+}
+
+/// Values with each null replaced by the value before it.
 ///
-/// **Note:** `distinct_count` uses `max()` when merging across row groups —
-/// a lower bound on the true segment cardinality, and a tighter estimate than
-/// summing. The segment-level per-column `distinct_count` computed over all
-/// rows is the exact figure; this merge only applies to the row-group rollup.
+/// A reader takes nulls from the validity bitmap and never sees these, so
+/// they are whatever encodes smallest.
+fn filled<T: Copy + Default>(values: impl Iterator<Item = Option<T>>) -> Vec<T> {
+    values
+        .scan(T::default(), |last, value| {
+            *last = value.unwrap_or(*last);
+            Some(*last)
+        })
+        .collect()
+}
+
+fn typed<A: Array + 'static>(column: &ArrayRef) -> Result<&A> {
+    column
+        .as_any()
+        .downcast_ref()
+        .ok_or_else(|| corrupt(format!("unexpected column type {}", column.data_type())))
+}
+
+/// Add a row group's statistics to its column's.
 fn merge_stats(dest: &mut ColumnStats, src: &ColumnStats) {
     dest.min_value = dest.min_value.min(src.min_value);
     dest.max_value = dest.max_value.max(src.max_value);
-    // u64 bounds too: predicate pushdown on u64 columns reads them.
     dest.min_value_u64 = dest.min_value_u64.min(src.min_value_u64);
     dest.max_value_u64 = dest.max_value_u64.max(src.max_value_u64);
     dest.null_count += src.null_count;
     dest.value_count += src.value_count;
     dest.sum += src.sum;
-    dest.sum_i128 += src.sum_i128;
-    // Use max() instead of saturating_add for a tighter bound.
-    // Row groups may share values, so summing grossly over-counts.
-    dest.distinct_count = dest.distinct_count.max(src.distinct_count);
+    dest.sum_i128 = dest.sum_i128.saturating_add(src.sum_i128);
 }
 
-// ── Batch-based encoding (zero-copy compaction path) ───────────────────
-
-/// Discover column schema from an Arrow `RecordBatch`.
-///
-/// Uses `tag_columns` to distinguish tags from fields (since Arrow
-/// schema alone doesn't carry Chronix role information).
-fn discover_schema_from_batch(
-    batch: &RecordBatch,
-    tag_columns: &std::collections::HashSet<&str>,
-) -> Result<Vec<ColumnDef>> {
-    let mut columns = Vec::new();
-
-    // Timestamp first
-    columns.push(ColumnDef {
-        name: chronix_core::TIME_COLUMN.to_string(),
-        data_type: data_types::TIMESTAMP,
-        role: roles::TIMESTAMP,
-        default_encoding: chronix_encoding::EncodingType::DeltaOfDelta.tag(),
-        decimal_scale: None,
-    });
-
-    // Tags (sorted for consistency)
-    let mut tags: Vec<&str> = tag_columns.iter().copied().collect();
-    tags.sort_unstable();
-    for tag in tags {
-        if batch.column_by_name(tag).is_some() {
-            columns.push(ColumnDef {
-                name: tag.to_string(),
-                data_type: data_types::STRING,
-                role: roles::TAG,
-                default_encoding: chronix_encoding::EncodingType::Dictionary.tag(),
-                decimal_scale: None,
-            });
-        }
-    }
-
-    // Fields (everything else except timestamp and tags)
-    for field in batch.schema().fields() {
-        let name = field.name().as_str();
-        if name == chronix_core::TIME_COLUMN || tag_columns.contains(name) {
-            continue;
-        }
-        let (dt, enc) = match field.data_type() {
-            DataType::Float64 => (data_types::F64, chronix_encoding::EncodingType::Chimp.tag()),
-            DataType::Int64 => (
-                data_types::I64,
-                chronix_encoding::EncodingType::IntegerI64.tag(),
-            ),
-            DataType::UInt64 => (
-                data_types::U64,
-                chronix_encoding::EncodingType::IntegerU64.tag(),
-            ),
-            DataType::Boolean => (
-                data_types::BOOL,
-                chronix_encoding::EncodingType::Bitmap.tag(),
-            ),
-            DataType::Utf8 | DataType::LargeUtf8 => (
-                data_types::STRING,
-                chronix_encoding::EncodingType::Dictionary.tag(),
-            ),
-            DataType::Decimal128(_, _) => (
-                data_types::DECIMAL,
-                chronix_encoding::EncodingType::DecimalI128.tag(),
-            ),
-            // A native histogram: a composite value carried as its own
-            // encoding. There is nothing numeric to zone-map or delta, so
-            // the framing is a length prefix and the block compression
-            // underneath does the rest.
-            DataType::Binary | DataType::LargeBinary => (
-                data_types::HISTOGRAM,
-                chronix_encoding::EncodingType::Bytes.tag(),
-            ),
-            other => {
-                return Err(SegmentError::CorruptFile {
-                    detail: format!(
-                        "unsupported Arrow data type {:?} for field '{}'",
-                        other, name
-                    ),
-                });
-            }
-        };
-        // The Arrow scale is authoritative on this path: the batch came out
-        // of a segment or a memtable, both of which already fixed it.
-        let decimal_scale = match field.data_type() {
-            DataType::Decimal128(_, scale) => {
-                Some(u8::try_from(*scale).map_err(|_| SegmentError::CorruptFile {
-                    detail: format!("negative decimal scale {scale} for field '{name}'"),
-                })?)
-            }
-            _ => None,
-        };
-        columns.push(ColumnDef {
-            name: name.to_string(),
-            data_type: dt,
-            role: roles::FIELD,
-            default_encoding: enc,
-            decimal_scale,
-        });
-    }
-
-    Ok(columns)
+fn to_u32(value: usize, what: &str) -> Result<u32> {
+    u32::try_from(value).map_err(|_| corrupt(format!("{what} {value} exceeds u32::MAX")))
 }
 
-/// Count distinct series in a RecordBatch by canonical series key form.
-///
-/// Uses the full canonical form (not just hash) to avoid undercounting
-/// in the extremely rare case of FNV hash collisions.
-fn series_keys_from_batch(
-    batch: &RecordBatch,
-    measurement: &str,
-    tag_columns: &[String],
-) -> Vec<chronix_core::SeriesKey> {
-    let mut seen = std::collections::HashSet::new();
-    let mut keys = Vec::new();
-    let num_rows = batch.num_rows();
-
-    let tag_arrays: Vec<Option<&StringArray>> = tag_columns
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        })
-        .collect();
-
-    for row in 0..num_rows {
-        let mut tags = BTreeMap::new();
-        for (i, tag_name) in tag_columns.iter().enumerate() {
-            if let Some(arr) = tag_arrays[i]
-                && !arr.is_null(row)
-            {
-                tags.insert(tag_name.clone(), arr.value(row).to_string());
-            }
-        }
-        if let Ok(key) = chronix_core::SeriesKey::new(measurement, tags)
-            && seen.insert(key.canonical_form().to_string())
-        {
-            keys.push(key);
-        }
-    }
-    keys
-}
-
-/// Encode all row groups from a pre-sorted `RecordBatch`, streaming each
-/// encoded column block directly to `writer` instead of buffering in memory.
-///
-/// This is the batch-based counterpart of [`encode_row_groups_streaming`].
-fn encode_row_groups_from_batch_streaming<W: Write>(
-    schema: &[ColumnDef],
-    batch: &RecordBatch,
-    config: &SegmentWriterConfig,
-    // Only the encryption path reads it: it is half of the AEAD nonce's
-    // associated data, so a block cannot be replayed into another segment.
-    #[cfg_attr(not(feature = "field-encryption"), allow(unused_variables))] segment_created_at: i64,
-    writer: &mut W,
-    crc: &mut u32,
-    pos: &mut u64,
-) -> Result<RowGroupWriteOutput> {
-    let total_rows = batch.num_rows();
-
-    let mut column_metas: Vec<ColumnMeta> = schema
-        .iter()
-        .map(|col| -> Result<ColumnMeta> {
-            #[cfg(feature = "field-encryption")]
-            let (encrypted, key_id) = if let Some(k) = config.field_encryption.key_for(&col.name) {
-                // Only a **field** can honestly be encrypted. A tag's value
-                // is part of the series key, and the series key is written
-                // in plaintext right beside this segment — in its `.series`
-                // sidecar, in the inverted tag index and in the bloom filter
-                // — so an "encrypted" tag column would publish the value it
-                // claims to hide, a foot away. The timestamp cannot be
-                // encrypted either: every scan ranges on it.
-                if col.role != crate::segment::metadata::roles::FIELD {
-                    return Err(SegmentError::InvalidConfiguration {
-                        detail: format!(
-                            "column '{}' is declared encrypted but is a {} — only a field can \
-                             be encrypted, because a tag's value is also written in plaintext \
-                             to the segment's series sidecar, the inverted tag index and its \
-                             bloom filter, and the time column is what every scan ranges on",
-                            col.name,
-                            if col.role == crate::segment::metadata::roles::TAG {
-                                "tag"
-                            } else {
-                                "timestamp"
-                            }
-                        ),
-                    });
-                }
-                (true, Some(k.key_id.clone()))
-            } else {
-                (false, None)
-            };
-            #[cfg(not(feature = "field-encryption"))]
-            let (encrypted, key_id) = (false, None);
-
-            Ok(ColumnMeta {
-                name: col.name.clone(),
-                data_type: col.data_type,
-                role: col.role,
-                default_encoding: col.default_encoding,
-                stats: ColumnStats::empty(),
-                bloom_filter: None,
-                encrypted,
-                key_id,
-                decimal_scale: col.decimal_scale,
-                row_group_blooms: None,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut row_group_blocks: Vec<Vec<ColumnBlockMeta>> = Vec::new();
-    let mut total_uncompressed: u64 = 0;
-
-    // Zstd dictionary training state.
-    let use_dict =
-        config.zstd_dict_training && matches!(config.compression_codec, CompressionCodec::Zstd);
-    let mut dict_samples: Vec<Vec<u8>> = Vec::new();
-    let mut trained_dict: Option<Vec<u8>> = None;
-    let mut rg_index: usize = 0;
-
-    #[allow(clippy::explicit_counter_loop)]
-    // rg_index also names files/metadata, not just iterations
-    for chunk_start in (0..total_rows).step_by(config.row_group_size) {
-        let chunk_end = (chunk_start + config.row_group_size).min(total_rows);
-        let chunk_size = chunk_end - chunk_start;
-
-        let mut rg_blocks = Vec::with_capacity(schema.len());
-
-        for (col_idx, col) in schema.iter().enumerate() {
-            let EncodedColumn {
-                block,
-                stats,
-                validity,
-            } = encode_column_from_batch(
-                col,
-                batch,
-                chunk_start,
-                chunk_end,
-                config.float_encoding,
-            )?;
-
-            let raw_encoded = block.to_bytes();
-            let raw_size = chunk_size * 8;
-            total_uncompressed += raw_encoded.len() as u64;
-
-            // Collect training samples from the first row group.
-            if use_dict && rg_index == 0 {
-                dict_samples.push(raw_encoded.clone());
-            }
-
-            let codec = config
-                .column_codec_overrides
-                .get(&col.name)
-                .copied()
-                .unwrap_or(config.compression_codec);
-            let (final_data, compressed) =
-                if config.compress && !should_skip_compression(raw_encoded.len(), raw_size) {
-                    // Use dictionary compression when available.
-                    if let Some(ref dict) = trained_dict {
-                        if matches!(codec, CompressionCodec::Zstd) {
-                            let compressed_data =
-                                compress_block_zstd_dict(&raw_encoded, config.zstd_level, dict)?;
-                            if compressed_data.len() < raw_encoded.len() {
-                                (compressed_data, true)
-                            } else {
-                                (raw_encoded, false)
-                            }
-                        } else {
-                            let compressed_data = compress_block_with_codec(&raw_encoded, codec)?;
-                            if compressed_data.len() < raw_encoded.len() {
-                                (compressed_data, true)
-                            } else {
-                                (raw_encoded, false)
-                            }
-                        }
-                    } else {
-                        let compressed_data = compress_block_with_codec(&raw_encoded, codec)?;
-                        if compressed_data.len() < raw_encoded.len() {
-                            (compressed_data, true)
-                        } else {
-                            (raw_encoded, false)
-                        }
-                    }
-                } else {
-                    (raw_encoded, false)
-                };
-
-            // Field-level encryption: encrypt after encode+compress.
-            #[cfg(feature = "field-encryption")]
-            let (final_data, block_encrypted) =
-                if let Some(enc_key) = config.field_encryption.key_for(&col.name) {
-                    let encrypted = crate::segment::field_encryption::encrypt_block(
-                        &final_data,
-                        enc_key.key_bytes(),
-                        crate::segment::field_encryption::BlockContext {
-                            column: &col.name,
-                            segment_created_at,
-                        },
-                    )?;
-                    (encrypted, true)
-                } else {
-                    (final_data, false)
-                };
-            #[cfg(not(feature = "field-encryption"))]
-            let block_encrypted = false;
-
-            let offset = *pos;
-            writer.write_all(&final_data)?;
-            *crc = crc32c::crc32c_append(*crc, &final_data);
-            *pos += final_data.len() as u64;
-
-            let block_crc = crc32c::crc32c(&final_data);
-
-            // Suppress statistics for encrypted columns to prevent
-            // information leakage through zone-map predicates.
-            let final_stats = if block_encrypted {
-                ColumnStats::empty()
-            } else {
-                stats
-            };
-
-            merge_stats(&mut column_metas[col_idx].stats, &final_stats);
-
-            // D-NULL: validity bitmap follows the block payload.
-            let (validity_offset, validity_length) =
-                write_validity(writer, validity.as_deref(), pos, crc)?;
-
-            rg_blocks.push(ColumnBlockMeta {
-                column_index: col_idx as u16,
-                encoding: block.encoding,
-                compressed,
-                offset,
-                length: u32::try_from(final_data.len()).map_err(|_| SegmentError::CorruptFile {
-                    detail: format!("block length {} exceeds u32::MAX", final_data.len()),
-                })?,
-                value_count: u32::try_from(chunk_size).map_err(|_| SegmentError::CorruptFile {
-                    detail: format!("value_count {chunk_size} exceeds u32::MAX"),
-                })?,
-                block_crc,
-                encrypted: block_encrypted,
-                validity_offset,
-                validity_length,
-                stats: final_stats,
-            });
-        }
-
-        row_group_blocks.push(rg_blocks);
-
-        // Build per-row-group bloom filters for tag columns (batch path).
-        for (col_idx, col) in schema.iter().enumerate() {
-            if col.role == roles::TAG
-                && !column_metas[col_idx].encrypted
-                && let Some(arr) = batch
-                    .column_by_name(&col.name)
-                    .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            {
-                let mut distinct: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
-                for i in chunk_start..chunk_end {
-                    if !arr.is_null(i) {
-                        let val = arr.value(i);
-                        if !val.is_empty() {
-                            distinct.insert(val);
-                        }
-                    }
-                }
-                let bloom = if distinct.is_empty() {
-                    Vec::new()
-                } else {
-                    let vals: Vec<&str> = distinct.into_iter().collect();
-                    crate::segment::bloom::bloom_filter_build(&vals, config.bloom_fpr)
-                };
-                column_metas[col_idx]
-                    .row_group_blooms
-                    .get_or_insert_with(Vec::new)
-                    .push(bloom);
-            }
-        }
-
-        // Train dictionary after the first row group.
-        if use_dict && rg_index == 0 && !dict_samples.is_empty() {
-            let sample_refs: Vec<&[u8]> =
-                dict_samples.iter().map(std::vec::Vec::as_slice).collect();
-            if let Ok(Some(dict)) = train_zstd_dictionary(&sample_refs) {
-                tracing::debug!(
-                    dict_size = dict.len(),
-                    samples = dict_samples.len(),
-                    "trained Zstd dictionary from first row group (batch path)"
-                );
-                trained_dict = Some(dict);
-            }
-            dict_samples.clear();
-        }
-        rg_index += 1;
-    }
-
-    // Build bloom filters for tag columns from Arrow arrays.
-    // Skip bloom filter for encrypted columns to prevent information leakage.
-    for (col_idx, col) in schema.iter().enumerate() {
-        if col.role == roles::TAG
-            && !column_metas[col_idx].encrypted
-            && let Some(arr) = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        {
-            let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for i in 0..arr.len() {
-                if !arr.is_null(i) {
-                    let val = arr.value(i);
-                    if !val.is_empty() {
-                        distinct.insert(val);
-                    }
-                }
-            }
-            if !distinct.is_empty() {
-                let values: Vec<&str> = distinct.into_iter().collect();
-                column_metas[col_idx].bloom_filter = Some(
-                    crate::segment::bloom::bloom_filter_build(&values, config.bloom_fpr),
-                );
-            }
-        }
-    }
-
-    Ok((
-        column_metas,
-        row_group_blocks,
-        total_uncompressed,
-        trained_dict,
-    ))
-}
-
-/// Encode a single column from a RecordBatch slice [start..end).
-fn encode_column_from_batch(
-    col: &ColumnDef,
-    batch: &RecordBatch,
-    start: usize,
-    end: usize,
-    float_encoding: FloatEncoding,
-) -> Result<EncodedColumn> {
-    let mut stats = ColumnStats::empty();
-    // D-NULL: track per-row presence alongside the encoded values.
-    let mut validity = ValidityBuilder::with_capacity(end.saturating_sub(start));
-
-    match (col.role, col.data_type) {
-        (roles::TIMESTAMP, _) => {
-            let arr = batch
-                .column_by_name(chronix_core::TIME_COLUMN)
-                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: "missing timestamp".into(),
-                })?;
-            let mut timestamps = Vec::with_capacity(end - start);
-            for i in start..end {
-                let t = arr.value(i);
-                timestamps.push(t);
-                stats.update_i64(t);
-            }
-            let block = ColumnEncoder::encode_timestamps(&timestamps)?;
-            // Timestamps are never null.
-            Ok(EncodedColumn::dense((block, stats)))
-        }
-        (roles::TAG, _) | (_, data_types::STRING) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing string column '{}'", col.name),
-                })?;
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push("");
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    values.push(arr.value(i));
-                    validity.push(true);
-                }
-            }
-            let distinct: std::collections::HashSet<&str> = values.iter().copied().collect();
-            stats.distinct_count = distinct.len() as u32;
-            stats.value_count = (values.len() as u64).saturating_sub(stats.null_count);
-            let block = ColumnEncoder::encode_string(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::F64) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing f64 column '{}'", col.name),
-                })?;
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push(0.0);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    let v = arr.value(i);
-                    values.push(v);
-                    stats.update_f64(v);
-                    validity.push(true);
-                }
-            }
-            let block = ColumnEncoder::encode_f64(&values, float_encoding)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::I64) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing i64 column '{}'", col.name),
-                })?;
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push(0);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    let v = arr.value(i);
-                    values.push(v);
-                    stats.update_i64(v);
-                    validity.push(true);
-                }
-            }
-            let block = ColumnEncoder::encode_i64(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::U64) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing u64 column '{}'", col.name),
-                })?;
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push(0);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    let v = arr.value(i);
-                    values.push(v);
-                    stats.update_u64(v);
-                    validity.push(true);
-                }
-            }
-            let block = ColumnEncoder::encode_u64(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::DECIMAL) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<Decimal128Array>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing decimal column '{}'", col.name),
-                })?;
-            // The column's scale and the array's must agree: the mantissas
-            // are stored raw, so writing a scale-2 array into a scale-4
-            // column would multiply every value by a hundred.
-            let column_scale = col.decimal_scale.unwrap_or(0);
-            let array_scale = u8::try_from(arr.scale()).map_err(|_| SegmentError::CorruptFile {
-                detail: format!("negative decimal scale for column '{}'", col.name),
-            })?;
-            if array_scale != column_scale {
-                return Err(SegmentError::CorruptFile {
-                    detail: format!(
-                        "decimal column '{}' is scale {column_scale} but the batch is scale \
-                         {array_scale}",
-                        col.name
-                    ),
-                });
-            }
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push(0);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    let v = arr.value(i);
-                    values.push(v);
-                    stats.update_decimal(v);
-                    validity.push(true);
-                }
-            }
-            let block = ColumnEncoder::encode_decimal(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::BOOL) => {
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<BooleanArray>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing bool column '{}'", col.name),
-                })?;
-            let mut values = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    values.push(false);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    let v = arr.value(i);
-                    values.push(v);
-                    stats.update_bool(v);
-                    validity.push(true);
-                }
-            }
-            let block = ColumnEncoder::encode_bool(&values)?;
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        (_, data_types::HISTOGRAM) => {
-            // The batch path — what a flush and a compaction take. The values
-            // arrive already encoded, because a histogram column is `Binary`
-            // in Arrow and the memtable put the `postcard` bytes there.
-            let arr = batch
-                .column_by_name(&col.name)
-                .and_then(|c| c.as_any().downcast_ref::<arrow::array::BinaryArray>())
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!("missing histogram column '{}'", col.name),
-                })?;
-            let mut owned: Vec<&[u8]> = Vec::with_capacity(end - start);
-            for i in start..end {
-                if arr.is_null(i) {
-                    owned.push(&[]);
-                    stats.record_null();
-                    validity.push(false);
-                } else {
-                    owned.push(arr.value(i));
-                    validity.push(true);
-                }
-            }
-            stats.value_count = (owned.len() as u64).saturating_sub(stats.null_count);
-            let block = chronix_encoding::EncodedBlock {
-                encoding: chronix_encoding::EncodingType::Bytes,
-                payload: chronix_encoding::PlainEncoder::encode_bytes(&owned)?,
-            };
-            Ok(EncodedColumn::new(block, stats, validity))
-        }
-        _ => Err(SegmentError::CorruptFile {
-            detail: format!("unknown column type: {}", col.data_type),
-        }),
+fn corrupt(detail: impl Into<String>) -> SegmentError {
+    SegmentError::CorruptFile {
+        detail: detail.into(),
     }
 }
 
@@ -2057,9 +700,8 @@ fn encode_column_from_batch(
 mod tests {
     use super::*;
     use crate::segment::reader::SegmentReader;
-    use chronix_core::config::{CompressionCodec, FloatEncoding};
-    use chronix_core::types::{FieldValue, Point, SeriesKey};
-    use std::collections::{BTreeMap, HashMap};
+    use chronix_core::types::{FieldValue, Point};
+    use std::collections::BTreeMap;
 
     fn make_point(host: &str, cpu: f64, ts: i64) -> Point {
         let tags = BTreeMap::from([("host".to_string(), host.to_string())]);
@@ -2068,105 +710,71 @@ mod tests {
         Point::new(key, fields, ts).unwrap()
     }
 
+    /// A merge streams whatever chunks it has; the file must not depend on them.
     #[test]
-    fn per_column_codec_mixed_lz4_zstd() {
+    fn row_groups_do_not_depend_on_how_the_rows_arrive() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixed_codec.csx");
-
-        let points: Vec<Point> = (0..200)
-            .map(|i| make_point("server-1", 50.0 + i as f64, 1_000_000 + i * 10_000))
+        let points: Vec<Point> = (0..1_000)
+            .map(|i| make_point(&format!("h{}", i / 300), f64::from(i), i64::from(i)))
             .collect();
-
-        // Override the "cpu" column to use Zstd while default is Lz4
-        let mut overrides = HashMap::new();
-        overrides.insert("cpu".to_string(), CompressionCodec::Zstd);
-
+        let memtable = crate::memtable::Memtable::new();
+        memtable.insert_batch(&points).unwrap();
+        let rows = memtable.to_record_batches().unwrap().remove(0);
         let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: true,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: overrides,
+            row_group_size: 256,
             ..Default::default()
         };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        let meta = writer.finalize().unwrap();
-
-        assert_eq!(meta.row_count, 200);
-
-        // Read back and verify data integrity
-        let reader = SegmentReader::open(&path).unwrap();
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 200);
-
-        // Verify cpu values
-        let cpu_col = batch
-            .column_by_name("cpu")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<arrow::array::Float64Array>()
-            .unwrap();
-        for i in 0..200 {
-            assert!(
-                (cpu_col.value(i) - (50.0 + i as f64)).abs() < 1e-9,
-                "cpu mismatch at row {i}"
-            );
+        let mut sizes = Vec::new();
+        for chunk in [1, 7, 256, 300, 1_000] {
+            let path = dir.path().join(format!("{chunk}.csx"));
+            let mut writer =
+                SegmentWriter::create(&path, config.clone(), "cpu_usage", &rows.batch.schema())
+                    .unwrap();
+            for offset in (0..1_000).step_by(chunk) {
+                writer
+                    .write(&rows.batch.slice(offset, chunk.min(1_000 - offset)))
+                    .unwrap();
+            }
+            let meta = writer.finish().unwrap();
+            assert_eq!((meta.row_group_count, meta.series_count), (4, 4));
+            assert_eq!((meta.min_timestamp, meta.max_timestamp), (0, 999));
+            let read = SegmentReader::open(&path).unwrap().read_all().unwrap();
+            assert_eq!(read.num_rows(), 1_000);
+            sizes.push(meta.byte_size);
         }
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
     }
 
     #[test]
-    fn p09_zstd_dict_training_roundtrip() {
+    fn rows_out_of_order_are_refused_and_leave_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dict_trained.csx");
-
-        // Generate enough data for 3+ row groups so dictionary training
-        // kicks in on the first and is used on subsequent groups.
-        let points: Vec<Point> = (0..600)
-            .map(|i| {
-                let host = format!("host-{}", i % 5);
-                make_point(&host, 10.0 + (i as f64) * 0.1, 1_000_000 + i * 10_000)
-            })
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: true,
-            compression_codec: CompressionCodec::Zstd,
-            zstd_level: 3,
-            zstd_dict_training: true,
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        let meta = writer.finalize().unwrap();
-
-        assert_eq!(meta.row_count, 600);
-        assert!(meta.row_group_count >= 3);
-
-        // Verify the dictionary was trained and embedded
-        let reader = SegmentReader::open(&path).unwrap();
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 600);
-
-        // Verify data integrity
-        let cpu_col = batch
-            .column_by_name("cpu")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<arrow::array::Float64Array>()
-            .unwrap();
-        assert_eq!(cpu_col.len(), 600);
+        let points = [
+            make_point("a", 1.0, 1),
+            make_point("a", 2.0, 2),
+            make_point("b", 3.0, 1),
+        ];
+        let memtable = crate::memtable::Memtable::new();
+        memtable.insert_batch(&points).unwrap();
+        let batch = memtable.to_record_batches().unwrap().remove(0).batch;
+        for (first, second) in [(1, 0), (0, 0), (2, 0)] {
+            let path = dir.path().join("s.csx");
+            let config = SegmentWriterConfig {
+                row_group_size: 1,
+                ..Default::default()
+            };
+            let mut writer =
+                SegmentWriter::create(&path, config, "cpu_usage", &batch.schema()).unwrap();
+            writer.write(&batch.slice(first, 1)).unwrap();
+            let err = writer.write(&batch.slice(second, 1)).unwrap_err();
+            assert!(matches!(err, SegmentError::OutOfOrder { .. }), "{err}");
+            drop(writer);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
     }
 
     /// Segment metadata must stay proportional to the data, not fixed.
     ///
-    /// No per-column sketches: the statistics provider uses the catalog's
-    /// exact `distinct_count`, and fixed overhead per segment would dwarf a
-    /// gateway's small segments.
+    /// Fixed overhead per segment would dwarf a gateway's small segments.
     #[test]
     fn segment_metadata_overhead_stays_proportional_to_data() {
         let dir = tempfile::tempdir().unwrap();
@@ -2194,23 +802,21 @@ mod tests {
             })
             .collect();
 
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
+        crate::segment::write_points(&path, SegmentWriterConfig::default(), &points);
 
         let file_size = std::fs::metadata(&path).unwrap().len();
         let block_bytes: u64 = {
             let reader = SegmentReader::open(&path).unwrap();
-            (0..reader.row_group_count())
-                .filter_map(|rg| reader.row_group_blocks(rg))
-                .flatten()
-                .map(|b| u64::from(b.length))
+            let groups = reader.row_groups().iter();
+            groups
+                .flat_map(|g| &g.columns)
+                .map(|c| u64::from(c.block.length))
                 .sum()
         };
         let overhead = file_size - block_bytes;
 
         assert!(
-            overhead < 8 * 1024,
+            overhead < 1024,
             "segment carries {overhead} bytes of non-block overhead for {block_bytes} bytes of \
              data — fixed-size metadata has crept back in"
         );

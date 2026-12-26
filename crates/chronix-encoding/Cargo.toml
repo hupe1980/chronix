@@ -1,13 +1,13 @@
 [package]
 name = "chronix-encoding"
-description = "Column-oriented encoding and compression for the Chronix time-series database"
+description = "Lossless column codecs of the Chronix time-series segment format"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-keywords = ["compression", "encoding", "timeseries", "alp", "gorilla"]
+keywords = ["compression", "encoding", "timeseries", "pco", "columnar"]
 categories = ["compression", "encoding", "algorithms"]
 documentation.workspace = true
 readme.workspace = true
@@ -20,17 +20,15 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
-doctest = false
+doctest = true
 
 [dependencies]
-chronix-core = { workspace = true }
 pco = "1"
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
-rand = { workspace = true }
 
 [[bench]]
 name = "encoding_bench"

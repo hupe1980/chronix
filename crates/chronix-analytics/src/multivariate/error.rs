@@ -23,10 +23,6 @@ pub enum MultivariateError {
         got: usize,
     },
 
-    /// The derived-series dependency graph contains a cycle.
-    #[error("cycle detected in derived series dependency graph")]
-    CycleDetected,
-
     /// The requested series name was not found.
     #[error("series not found: {0}")]
     SeriesNotFound(String),

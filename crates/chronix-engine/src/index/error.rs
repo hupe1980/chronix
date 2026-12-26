@@ -20,10 +20,10 @@ pub enum IndexError {
         detail: String,
     },
 
-    /// The on-disk data belongs to a different format generation.
+    /// The on-disk data belongs to a different format version.
     ///
     /// Deliberately distinct from [`Corrupt`](Self::Corrupt): the bytes are
-    /// intact and the reader is from another generation, so the remedy is to
+    /// intact and the reader is for another version, so the remedy is to
     /// match the versions up rather than to restore from a backup.
     #[error("{detail}")]
     UnsupportedVersion {

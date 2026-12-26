@@ -105,9 +105,7 @@ fn main() {
 
     // `process_event_collect` hands the signals back instead of pushing them
     // into the engine's sink, so the caller owns delivery. Accumulate them
-    // here — asking the sink afterwards would report zero no matter how many
-    // fired, which is what this example used to print one line after showing
-    // a signal firing.
+    // here; the engine's sink never sees them.
     let mut all_signals = Vec::new();
     for (i, event) in events.iter().enumerate() {
         let signals = engine.process_event_collect(event);

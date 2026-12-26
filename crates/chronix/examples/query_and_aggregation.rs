@@ -102,8 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 4. Pruning stats ───────────────────────────────────────
     //
     // Pruning happens over *segments*, so a database whose data is still in
-    // the memtable prunes nothing and reports zeros — which is what this
-    // section used to print, making the whole pipeline look inert.
+    // the memtable prunes nothing and reports zeros.
     //
     // Flush what we have, then write a second batch a day later and flush
     // again: two segments in different time windows is the smallest shape in

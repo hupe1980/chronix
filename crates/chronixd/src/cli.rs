@@ -231,10 +231,6 @@ pub const DASHBOARDS: &[(&str, &str)] = &[
         include_str!("../dashboards/analytics.json"),
     ),
     (
-        "cluster-overview.json",
-        include_str!("../dashboards/cluster-overview.json"),
-    ),
-    (
         "ingestion.json",
         include_str!("../dashboards/ingestion.json"),
     ),

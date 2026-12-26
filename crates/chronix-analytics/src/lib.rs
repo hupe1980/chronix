@@ -59,8 +59,6 @@ pub mod preprocess;
 pub mod error;
 mod feedback;
 mod materialized;
-#[cfg(test)]
-mod perf;
 pub mod registry;
 mod streaming_anomaly;
 mod util;

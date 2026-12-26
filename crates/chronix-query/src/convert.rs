@@ -1,8 +1,7 @@
 //! Conversion from [`Point`] collections to Arrow [`RecordBatch`].
 //!
 //! This module bridges the chronix-core `Point` type and Apache Arrow
-//! columnar format, enabling zero-copy interop between the memtable
-//! (row-oriented) and the query engine (columnar).
+//! columnar format.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

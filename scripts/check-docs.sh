@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 # The documentation must describe *this* tree.
 #
-# Every check here exists because the claim it makes failed silently. The site
-# documented three different sets of listen ports and none of them matched the
-# server; it linked to 25 examples at a path that had not existed since the
-# crate layout changed; it named a dozen crates that were merged away; and it
-# documented a GPU backend that had been deleted. None of that is visible to a
-# compiler, a test, or a link checker — the links were syntactically fine and
-# resolved to real pages. Only comparing the prose to the code finds it.
+# Ports, paths, crate names, settings and method names in prose are invisible to
+# the compiler and to a link checker. These checks compare them with the code.
 #
 # `zola check` covers link and anchor integrity; this covers factual drift.
 set -euo pipefail
@@ -17,25 +12,15 @@ fail=0
 note() { printf '  %s\n' "$1"; fail=1; }
 
 # ── Scope: everything a reader can reach ────────────────────────────────
-# Every check below used to scan `site/content` and the top-level README,
-# which is not the same set as "the documentation". `sdks/python/README.md`
-# is on PyPI, is the first page a Python user sees, and sat outside all of
-# it — so it went on showing `localhost:5555` and Flight SQL `5557` long
-# after check 2 was written *for that exact drift*, and the ports were
-# corrected on the site alone. A guard's question is as narrow as its scope.
+# The site, and the READMEs that GitHub, crates.io and PyPI show.
 #
 # `CHANGELOG.md` is deliberately not here: a changelog's job is to name the
 # ports, crates and subsystems that were removed. `concepts/reference/` holds
 # third-party protocol documents, which are not ours to keep current.
 PUBLISHED="site/content README.md CONTRIBUTING.md dashboards/README.md sdks/python/README.md"
 
-# `CHANGELOG.md` is published too — the README and the facade's rustdoc link
-# it — but it is **not** in `PUBLISHED`, and the distinction is
-# the point. Most checks here ask "is this still true?", and a changelog
-# exists to record states that are deliberately no longer true: adding it
-# to `PUBLISHED` immediately flagged a 2024 entry describing the release
-# that *fixed* a wrong port, for naming the wrong port. A check that fails
-# for a benign reason is a check whose failures mean nothing.
+# `CHANGELOG.md` is published too, but it names what was removed, so "is this still
+# true?" does not apply to it.
 #
 # What does apply to it is **reachability** — a reader with the tarball and
 # no repository cannot open a gitignored note — so it joins those checks
@@ -99,9 +84,7 @@ fi
 
 # ── 2b. The published crate must point at the changelog ─────────────────
 # `cargo package` includes nothing from outside a package directory, so the
-# root `CHANGELOG.md` is invisible on crates.io and docs.rs — which is what
-# the design partner reported: they had to diff the repository to discover
-# that `default = ["sql"]` was new in 0.3. There is exactly one changelog and
+# root `CHANGELOG.md` is invisible on crates.io and docs.rs. There is exactly one changelog and
 # it stays at the root; what travels with the crate is the README (cargo
 # resolves `readme.workspace` against the workspace root and embeds it), so
 # the README has to carry the link.
@@ -113,10 +96,7 @@ link resolves on GitHub and 404s on crates.io and docs.rs, which is where a \
 consumer of the published crate reads it"
 # The README is the **crates.io** front page. docs.rs renders the crate's own
 # rustdoc, and that is where a reader lands after `cargo update` moved them a
-# minor version — so the link has to be in `lib.rs` too. The design partner
-# asked for the changelog in the published tarball; the answer is one
-# changelog at the repository root, reached by link. A guard's scope is part
-# of its question.
+# minor version — so the link has to be in `lib.rs` too.
 grep -qF 'blob/main/CHANGELOG.md' crates/chronix/src/lib.rs \
   || note "crates/chronix/src/lib.rs must link CHANGELOG.md by absolute URL — \
 docs.rs renders this file, not the README"
@@ -135,13 +115,8 @@ grep -rhoE 'crates/chronix/examples/[a-z_0-9]+\.rs' site/content 2>/dev/null \
 
 # ── 4. Published artifacts must not cite internal planning notes ────────
 # The architecture notes are not published with the crates, so a reference to
-# one is a dead end for every reader who is not the author. That includes doc
-# comments, which docs.rs renders verbatim: `(D41)` on docs.rs points at a
-# document nobody outside this checkout can open, and `concepts/QUERY.md` is a
-# path that does not exist in the published source.
-#
-# Both halves are checked, because both have leaked: a path, and a bare `D<n>`
-# or `R<n>` identifier.
+# one is a dead end for the reader, also in the doc comments docs.rs renders.
+# Both a path and a bare `D<n>` or `R<n>` identifier are checked.
 # A document that has gone missing fails silently everywhere else: the grep
 # below simply finds nothing in a file that is not there.
 for f in README.md CONTRIBUTING.md; do
@@ -237,16 +212,12 @@ fi
 if grep -rnE '\b[DR][0-9]{1,3}\b' --include='*.rs' crates 2>/dev/null; then
   note "a doc comment cites a D/R identifier, which resolves only in concepts/"
 fi
-# A manifest ships in the tarball too, and a `##` line in `[features]` is
-# rendered on docs.rs by `document-features` — `(D6)` there reached the crate
-# page. Same rule, the scope `*.rs` did not cover.
+# A manifest ships in the tarball too, and docs.rs renders its `##` lines.
 if grep -rnE '\b[DR][0-9]{1,3}\b' --include='Cargo.toml' crates 2>/dev/null; then
   note "a manifest cites a D/R identifier, which resolves only in concepts/"
 fi
-# The same citation in prose is the same defect: `concepts/` is not published,
-# so "see D41" sends a reader nowhere. Scanned separately because the cluster
-# pages legitimately draw R1/R2/R3 as *region* names in ASCII diagrams, which
-# a bare identifier scan cannot tell apart from a citation.
+# Prose is scanned for `(D…)` and `see D…` only: the cluster pages draw R1, R2
+# and R3 as region names.
 if grep -rnE '\((D[0-9]{1,3}(, ?[DR][0-9]{1,3})*)\)|\bsee [DR][0-9]{1,3}\b' \
      README.md CONTRIBUTING.md site/content 2>/dev/null; then
   note "a published document cites a D/R identifier, which resolves only in concepts/"
@@ -307,17 +278,14 @@ if grep -rniE '\b(wgpu|WGSL|wasmtime|GPU acceleration|GPU compute)\b' $PUBLISHED
   note "documentation describes a subsystem that was removed"
 fi
 
-# The warm tier was cut (D77). The pages may explain that it is gone; they may
+# The warm tier was cut. The pages may explain that it is gone; they may
 # not describe it as something an operator can configure or call.
 if grep -rniE 'warm_tier_migrate|WarmTierConfig|warm_after|shards_to_warm' \
      $PUBLISHED 2>/dev/null; then
   note "documentation describes the warm tier, which was removed"
 fi
 
-# Every public facade method the docs name in prose must exist. The docs have
-# outlived an API twice: `warm_tier_migrate` survived its own deletion in three
-# pages, and a `rollup_registry.json` that is no longer written was still
-# documented as where the watermark lives.
+# Every public facade method the docs name in prose must exist.
 echo "checking documented facade methods…"
 facade_methods=$(
   grep -rhoE '^\s*pub (async )?fn [a-z_0-9]+' crates/chronix/src/db/*.rs crates/chronix/src/*.rs \
@@ -392,12 +360,8 @@ for page in $(find site/content -name '*.md' | sort); do
     leaf=${key##*.}
     # Where is it named, other than in the `src/config.rs` that declares it?
     #
-    # The exclusion is anchored on `src/` deliberately. It used to be a bare
-    # `config\.rs$`, which also threw away `tests/documented_config.rs` — the
-    # one file whose whole purpose is to prove that a documented key reaches
-    # the engine. So a key that is *only* translated into an engine setting
-    # inside the config module, and proved by that test, was reported as read
-    # by nothing. A guard's question is as narrow as its wording.
+    # The exclusion is anchored on `src/`, so that `tests/documented_config.rs`,
+    # which proves that a key reaches the engine, still counts.
     #
     # No `head` on this pipeline: it closes the pipe while `grep -r` is still
     # writing, and the SIGPIPE that follows fails the script under
@@ -418,16 +382,6 @@ done
 # side, and the two are not the same set — a field can be absent from the
 # documentation and still be **accepted from a file**, because
 # `deny_unknown_fields` is what an operator reads as "this key works".
-#
-# `[analytics]` carried four of those: `default_forecast_model`,
-# `default_anomaly_method`, `default_confidence_level` and
-# `default_anomaly_threshold` each had a `#[serde(default)]`, a validated
-# type and no reader anywhere. A file could set
-# `default_confidence_level = 0.99`, be accepted, and get 0.95 for ever.
-# D132 had already decided to delete them and deleted seven of the eleven
-# settings it named — the four that survived are the four the compiler could
-# not miss, because an unused *struct field with a serde default* is no more
-# visible than an unused dependency (R53).
 #
 # The discriminator is **field access**, not mention. A field read only
 # inside its own config module — `self.database.shard_duration_secs`

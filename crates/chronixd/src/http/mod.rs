@@ -27,7 +27,8 @@ mod write;
 
 // Re-export shared types used by other modules in the crate.
 pub use types::{
-    AppState, DEFAULT_LIST_LIMIT, PaginatedResponse, PaginationParams, SharedState, WriteDedupCache,
+    AppState, Claim, DEFAULT_LIST_LIMIT, PaginatedResponse, PaginationParams, SharedState,
+    WriteClaim, WriteDedupCache,
 };
 
 // Re-export all handler functions so server.rs can reference them as `http::handler_name`.
@@ -50,8 +51,9 @@ pub use prom::{
     prom_status_tsdb_handler, status_tsdb_body,
 };
 pub use prom_params::{PromParams, parse_duration_ns, parse_time_ns};
+pub(crate) use query::sql_execution_error;
 pub use query::{SqlRequest, query_explain_handler, query_handler, sql_handler};
-pub use streaming::{annotations_handler, annotations_stream_handler, cdc_stream_handler};
+pub use streaming::cdc_stream_handler;
 pub use triggers::{
     SignalView, TriggerResponse, TriggerSqlRequest, TriggerView, drop_trigger_handler,
     get_trigger_handler, list_signals_handler, list_triggers_handler, trigger_sql_handler,

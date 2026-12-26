@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // examples favour brevity
 //! # Gateway footprint
 //!
-//! Opens the small preset, writes the design partner's workload — 50 series
+//! Opens the small preset, writes a gateway's workload — 50 series
 //! at 1 s for an hour, a 1 s → 1 min → 15 min rollup cascade — runs the SQL
 //! and PromQL a dashboard would run, and prints the process's resident set
 //! at each step. "≈48 MB" is the sum of the configured budgets; this is the
@@ -29,10 +29,12 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
         PEAK.fetch_max(live, Ordering::Relaxed);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract; `layout` is forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` came from `System.alloc` above with this same `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -67,8 +69,8 @@ fn rss_mib() -> f64 {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     println!(
-        "{:<40} {:>7} {:>8} {:>9} {:>8} {:>6} {:>8}",
-        "step", "RSS", "heap", "memtable", "interner", "WAL", "catalog"
+        "{:<40} {:>7} {:>8} {:>9} {:>6} {:>8}",
+        "step", "RSS", "heap", "memtable", "WAL", "catalog"
     );
     let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
     let row = |step: &str, db: Option<&Chronix>| {
@@ -76,12 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let get =
             |f: fn(&chronix::DatabaseStatistics) -> usize| s.as_ref().map_or(0.0, |s| mib(f(s)));
         println!(
-            "{:<40} {:>7.1} {:>8.1} {:>9.1} {:>8.2} {:>6.2} {:>8.2}",
+            "{:<40} {:>7.1} {:>8.1} {:>9.1} {:>6.2} {:>8.2}",
             step,
             rss_mib(),
             heap_mib(),
             get(|s| s.memtable_memory_bytes),
-            get(|s| s.interner_memory_bytes),
             get(|s| s.wal_buffer_bytes),
             get(|s| s.catalog_memory_bytes),
         );
@@ -185,10 +186,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         PEAK.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0)
     );
     println!(
-        "engine resident {:.1} MiB = memtable {:.1} + interner {:.2} + WAL {:.2} + catalog {:.2}",
+        "engine resident {:.1} MiB = memtable {:.1} + WAL {:.2} + catalog {:.2}",
         mib(stats.resident_memory_bytes()),
         mib(stats.memtable_memory_bytes),
-        mib(stats.interner_memory_bytes),
         mib(stats.wal_buffer_bytes),
         mib(stats.catalog_memory_bytes),
     );

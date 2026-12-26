@@ -4,24 +4,12 @@
 //! aggregation function per bucket. This enables efficient data reduction
 //! for dashboards, alerting queries, and long-term storage.
 //!
-//! # Two entry points
-//!
-//! [`downsample`] takes a whole `RecordBatch` and returns every bucket in it.
-//! It is correct only when the batch contains *all* the rows for the buckets
-//! it covers.
-//!
-//! [`StreamingDownsampler`] is the one to use over a chunked scan. Bucket
-//! boundaries do not line up with batch boundaries, so downsampling each
-//! batch independently emits the straddling interval twice — once per side —
-//! which a caller then sums, averages or plots as two points. The
-//! streaming form keeps one open bucket across batches and closes it only
-//! when a row from a later bucket arrives, so a bucket is emitted exactly
-//! once no matter how the input was chunked. Peak memory is one bucket's
-//! accumulator, not one batch's worth of rows.
+//! Bucket boundaries do not line up with batch boundaries, so
+//! [`StreamingDownsampler`] keeps one open bucket across batches and closes
+//! it when a row from a later bucket arrives. Each bucket is emitted exactly
+//! once however the input was chunked, and peak memory is one accumulator.
 
 use std::sync::Arc;
-
-use fnv::FnvHashMap;
 
 use arrow::array::{Array, ArrayRef, Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -36,173 +24,6 @@ use crate::error::{QueryError, Result};
 #[allow(clippy::cast_precision_loss)]
 fn extract_f64(col: &dyn Array, index: usize) -> Option<f64> {
     crate::extract_f64(col, index)
-}
-
-/// Downsample a `RecordBatch` into time buckets.
-///
-/// For each bucket `[bucket.start_of(ts), bucket.next(start))`, the
-/// aggregation function is applied to the values in the `value_column`.
-/// The bucket may be a fixed span or a calendar one — it is the same type
-/// SQL's `time_bucket()` and a rollup tier use, so the three agree.
-///
-/// Returns a new `RecordBatch` with two columns: `_time` (bucket start)
-/// and the aggregated value column.
-///
-/// # Arguments
-///
-/// * `batch` – input data (must have a `_time` Int64 column)
-/// * `value_column` – name of the column to aggregate
-/// * `bucket` – the bucket width and the calendar it is read against
-/// * `function` – aggregation function to apply per bucket
-///
-/// # Errors
-///
-/// Returns an error if columns are missing or have unexpected types.
-#[allow(clippy::cast_precision_loss)]
-pub fn downsample(
-    batch: &RecordBatch,
-    value_column: &str,
-    bucket: &chronix_core::TimeBucket,
-    function: &AggFn,
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<RecordBatch> {
-    let schema = batch.schema();
-
-    let time_idx = schema
-        .index_of(chronix_core::TIME_COLUMN)
-        .map_err(|_| QueryError::Validation("'timestamp' column not found".into()))?;
-    let val_idx = schema
-        .index_of(value_column)
-        .map_err(|_| QueryError::FieldNotFound {
-            measurement: String::new(),
-            field: value_column.to_string(),
-        })?;
-
-    let timestamps = batch
-        .column(time_idx)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or_else(|| QueryError::Validation("'timestamp' column is not Int64".into()))?;
-
-    let value_col = batch.column(val_idx).as_ref();
-
-    // Validate the value column is a supported numeric type
-    match value_col.data_type() {
-        DataType::Float64 | DataType::Int64 | DataType::UInt64 | DataType::Decimal128(_, _) => {}
-        dt => {
-            return Err(QueryError::Validation(format!(
-                "'{value_column}' column has unsupported type {dt} \
-                 (expected Float64, Int64, UInt64, or Decimal128)"
-            )));
-        }
-    }
-
-    // Group indices by bucket – use a hash map for O(1) inserts,
-    // then sort the keys once at the end to restore time order.
-    let mut buckets: FnvHashMap<i64, Vec<usize>> = FnvHashMap::default();
-    for i in 0..timestamps.len() {
-        if timestamps.is_null(i) {
-            continue;
-        }
-        let ts = timestamps.value(i);
-        // The bucket knows its own calendar: a fixed width aligns on the
-        // epoch, a `1d` in a zone on local midnight, a `1mo` on the first of
-        // the month. Doing the arithmetic here is what made this surface
-        // disagree with SQL's `time_bucket()`.
-        let bucket_start = bucket.start_of(ts);
-        buckets.entry(bucket_start).or_default().push(i);
-    }
-
-    // Sort bucket keys so the output is ordered by time.
-    let mut sorted_keys: Vec<i64> = buckets.keys().copied().collect();
-    sorted_keys.sort_unstable();
-
-    // Compute aggregate per bucket
-    let mut out_times = Vec::with_capacity(buckets.len());
-    let mut out_values = Vec::with_capacity(buckets.len());
-
-    for bucket_start in &sorted_keys {
-        let indices = &buckets[bucket_start];
-        // Collect (timestamp, value) pairs for this bucket.
-        // Timestamps are needed for First/Last semantics.
-        let raw_pairs: Vec<(i64, f64)> = indices
-            .iter()
-            .filter_map(|&i| {
-                let val = extract_f64(value_col, i)?;
-                Some((timestamps.value(i), val))
-            })
-            .collect();
-
-        if raw_pairs.is_empty() {
-            continue;
-        }
-
-        let agg_value = match function {
-            // Count counts all non-null, non-NaN rows for consistency
-            // with the other aggregation functions.
-            AggFn::Count => raw_pairs.iter().filter(|(_, v)| !v.is_nan()).count() as f64,
-            _ => {
-                // For numeric aggregations, filter out NaN
-                let clean: Vec<(i64, f64)> =
-                    raw_pairs.into_iter().filter(|(_, v)| !v.is_nan()).collect();
-                if clean.is_empty() {
-                    continue;
-                }
-                match function {
-                    AggFn::Sum => clean.iter().map(|(_, v)| v).sum(),
-                    AggFn::Min => clean.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min),
-                    AggFn::Max => clean
-                        .iter()
-                        .map(|(_, v)| *v)
-                        .fold(f64::NEG_INFINITY, f64::max),
-                    AggFn::Avg => {
-                        let sum: f64 = clean.iter().map(|(_, v)| v).sum();
-                        sum / clean.len() as f64
-                    }
-                    // First: value with the smallest timestamp in the bucket
-                    AggFn::First => clean
-                        .iter()
-                        .min_by_key(|(ts, _)| *ts)
-                        .map(|(_, v)| *v)
-                        .expect("clean is non-empty"),
-                    // Last: value with the largest timestamp in the bucket
-                    AggFn::Last => clean
-                        .iter()
-                        .max_by_key(|(ts, _)| *ts)
-                        .map(|(_, v)| *v)
-                        .expect("clean is non-empty"),
-                    AggFn::Count => {
-                        // Count is handled in the outer branch; defensive error.
-                        return Err(QueryError::Validation(
-                            "Count aggregation reached inner branch unexpectedly".into(),
-                        ));
-                    }
-                }
-            }
-        };
-
-        out_times.push(*bucket_start);
-        out_values.push(agg_value);
-    }
-
-    let out_schema = Arc::new(Schema::new(vec![
-        Field::new(chronix_core::TIME_COLUMN, DataType::Int64, false),
-        Field::new(value_column, DataType::Float64, false),
-    ]));
-
-    let result = RecordBatch::try_new(
-        out_schema,
-        vec![
-            Arc::new(Int64Array::from(out_times)) as ArrayRef,
-            Arc::new(Float64Array::from(out_values)) as ArrayRef,
-        ],
-    )?;
-
-    if let Some(tracker) = memory_tracker {
-        tracker.try_allocate(result.get_array_memory_size())?;
-    }
-
-    Ok(result)
 }
 
 /// Boundary-safe downsampling over a sequence of time-ordered batches.
@@ -271,7 +92,7 @@ impl BucketAcc {
     }
 
     fn update(&mut self, ts: i64, v: f64) {
-        // NaN is excluded, matching `downsample`'s per-bucket filtering.
+        // NaN is not a reading: it is left out of every function.
         if v.is_nan() {
             return;
         }
@@ -297,8 +118,7 @@ impl BucketAcc {
     #[allow(clippy::cast_precision_loss)]
     fn finalize(&self, function: AggFn) -> Option<f64> {
         if self.count == 0 {
-            // `Count` still reports a bucket that had only NaN rows as absent,
-            // matching `downsample`, which skips such buckets entirely.
+            // A bucket that held only NaN is absent, for `Count` too.
             return None;
         }
         Some(match function {
@@ -468,6 +288,21 @@ fn build_batch(value_column: &str, rows: &[(i64, f64)]) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn downsample(
+        batch: &RecordBatch,
+        value_column: &str,
+        bucket: &chronix_core::TimeBucket,
+        function: AggFn,
+    ) -> Result<RecordBatch> {
+        let mut ds = StreamingDownsampler::new(value_column, bucket.clone(), function)?;
+        let mut out = ds.push(batch)?;
+        out.extend(ds.finish()?);
+        Ok(match out.first() {
+            Some(first) => arrow::compute::concat_batches(&first.schema(), &out)?,
+            None => RecordBatch::new_empty(batch.schema()),
+        })
+    }
     use arrow::array::UInt64Array;
     use chronix_core::TimeBucket;
 
@@ -494,14 +329,7 @@ mod tests {
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         );
 
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Avg).unwrap();
         assert_eq!(result.num_rows(), 3);
 
         let times = result
@@ -532,14 +360,7 @@ mod tests {
     fn downsample_sum() {
         let batch = make_batch(vec![0, 5, 10, 15], vec![10.0, 20.0, 30.0, 40.0]);
 
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Sum,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Sum).unwrap();
         assert_eq!(result.num_rows(), 2);
 
         let values = result
@@ -556,14 +377,7 @@ mod tests {
     fn downsample_count() {
         let batch = make_batch(vec![0, 1, 2, 10, 20, 21, 22, 23], vec![1.0; 8]);
 
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Count,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Count).unwrap();
         assert_eq!(result.num_rows(), 3);
 
         let values = result
@@ -581,22 +395,10 @@ mod tests {
     fn downsample_min_max() {
         let batch = make_batch(vec![0, 5, 10, 15], vec![3.0, 1.0, 4.0, 2.0]);
 
-        let min_result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Min,
-            None,
-        )
-        .unwrap();
-        let max_result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Max,
-            None,
-        )
-        .unwrap();
+        let min_result =
+            downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Min).unwrap();
+        let max_result =
+            downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Max).unwrap();
 
         let min_vals = min_result
             .column(1)
@@ -619,22 +421,8 @@ mod tests {
     fn downsample_first_last() {
         let batch = make_batch(vec![0, 5, 10, 15], vec![10.0, 20.0, 30.0, 40.0]);
 
-        let first = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::First,
-            None,
-        )
-        .unwrap();
-        let last = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Last,
-            None,
-        )
-        .unwrap();
+        let first = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::First).unwrap();
+        let last = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Last).unwrap();
 
         let first_vals = first
             .column(1)
@@ -656,14 +444,7 @@ mod tests {
     #[test]
     fn empty_batch() {
         let batch = make_batch(vec![], vec![]);
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Avg).unwrap();
         assert_eq!(result.num_rows(), 0);
     }
 
@@ -682,14 +463,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Sum,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Sum).unwrap();
         assert_eq!(result.num_rows(), 2);
 
         let values = result
@@ -716,14 +490,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            None,
-        )
-        .unwrap();
+        let result = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Avg).unwrap();
         assert_eq!(result.num_rows(), 2);
 
         let values = result
@@ -750,52 +517,11 @@ mod tests {
         )
         .unwrap();
 
-        let err = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            None,
-        )
-        .unwrap_err();
+        let err = downsample(&batch, "value", &TimeBucket::fixed_ns(10), AggFn::Avg).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("unsupported"),
             "expected unsupported type error, got: {msg}"
         );
-    }
-
-    #[test]
-    fn downsample_respects_memory_tracker() {
-        let batch = make_batch(vec![0, 5, 10, 15], vec![1.0, 2.0, 3.0, 4.0]);
-        let tracker = crate::memory::MemoryTracker::new(1_000_000);
-        let result = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            Some(&tracker),
-        )
-        .unwrap();
-        assert!(tracker.allocated() > 0);
-        assert_eq!(result.num_rows(), 2);
-    }
-
-    #[test]
-    fn downsample_exceeds_memory_budget() {
-        let batch = make_batch(vec![0, 5, 10, 15], vec![1.0, 2.0, 3.0, 4.0]);
-        let tracker = crate::memory::MemoryTracker::new(1);
-        let err = downsample(
-            &batch,
-            "value",
-            &TimeBucket::fixed_ns(10),
-            &AggFn::Avg,
-            Some(&tracker),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            crate::error::QueryError::QueryMemoryExceeded { .. }
-        ));
     }
 }

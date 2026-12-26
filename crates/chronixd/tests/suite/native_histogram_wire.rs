@@ -41,9 +41,6 @@ async fn server() -> (String, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: std::sync::Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),
@@ -200,6 +197,26 @@ async fn remote_write_v1_histogram_is_stored_and_queryable() {
         resp.status(),
         reqwest::StatusCode::NO_CONTENT,
         "a 1.0 write carrying only histograms must be accepted"
+    );
+
+    // The histogram itself, in the Prometheus JSON format.
+    let bare = promql(&base, "request_latency").await;
+    assert_eq!(
+        bare["result"][0]["histogram"][1],
+        serde_json::json!({
+            "count": "12",
+            "sum": "54",
+            "buckets": [[0, "1", "2", "2"], [0, "2", "4", "4"], [0, "4", "8", "6"]],
+        }),
+        "{bare}"
+    );
+    assert!(bare["result"][0].get("value").is_none(), "{bare}");
+
+    let scalar = promql(&base, "1 / 0").await;
+    assert_eq!(scalar["result"][1], "+Inf");
+    assert!(
+        scalar["result"][0].as_f64().unwrap() > 1.7e9,
+        "a scalar is stamped with the evaluation time: {scalar}"
     );
 
     // The metric keeps its own name — `request_latency`, not
@@ -614,6 +631,7 @@ async fn otlp_explicit_buckets_answer_histogram_quantile() {
                             // (-inf,1] (1,2] (2,5] (5,inf)
                             bucket_counts: vec![1, 2, 3, 4],
                             explicit_bounds: vec![1.0, 2.0, 5.0],
+                            flags: 0,
                         }],
                         aggregation_temporality: 2,
                     })),
@@ -1009,6 +1027,7 @@ async fn otlp_start_times_are_stored_over_protobuf_and_json() {
                             start_time_unix_nano: start,
                             time_unix_nano: ts,
                             value: Some(otlp::number_data_point::Value::AsDouble(3.0)),
+                            flags: 0,
                         }],
                         aggregation_temporality: 2,
                         is_monotonic: true,

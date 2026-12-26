@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 use crate::promql::ast::{Expr, MatchOp, PromQLValue, Sample, Series};
 
 use super::aggregation::compute_quantile;
+use chronix_core::histogram::Histogram;
+
+use super::rate::Change;
+use super::value::{Value, without_name};
 use super::{EvalError, HistogramBuckets, PromQLEvaluator, QueryParams};
 
 // ── PromQLEvaluator method ─────────────────────────────────────────────
@@ -124,73 +128,26 @@ impl PromQLEvaluator {
             return self.eval_extended(func, args, modifier, params);
         }
         match func {
-            "rate" => {
-                if args.len() != 1 {
-                    return Err(EvalError("rate() requires exactly 1 argument".into()));
-                }
-                let range_ns = extract_range_ns(&args[0]);
-                let offset_ns = extract_offset_ns(&args[0]);
-                let matrix = self.eval(&args[0], params)?;
-                let window_end = params.time - offset_ns;
-                match matrix {
-                    PromQLValue::Matrix(series) => Ok(PromQLValue::Vector(compute_rate(
-                        &series,
-                        false,
-                        range_ns,
-                        window_end,
-                        params.time,
-                    ))),
-                    _ => Err(EvalError("rate() requires a range vector".into())),
-                }
+            "rate" | "increase" | "delta" => {
+                let change = match func {
+                    "rate" => Change::Rate,
+                    "increase" => Change::Increase,
+                    _ => Change::Delta,
+                };
+                let window = self.eval_window(func, args, params)?;
+                Ok(PromQLValue::Vector(super::rate::extrapolated(
+                    &window,
+                    change,
+                    params.time,
+                )))
             }
-            "irate" => {
-                if args.len() != 1 {
-                    return Err(EvalError("irate() requires exactly 1 argument".into()));
-                }
-                let matrix = self.eval(&args[0], params)?;
-                match matrix {
-                    PromQLValue::Matrix(series) => {
-                        Ok(PromQLValue::Vector(compute_irate(&series, params.time)))
-                    }
-                    _ => Err(EvalError("irate() requires a range vector".into())),
-                }
-            }
-            "increase" => {
-                if args.len() != 1 {
-                    return Err(EvalError("increase() requires exactly 1 argument".into()));
-                }
-                let range_ns = extract_range_ns(&args[0]);
-                let offset_ns = extract_offset_ns(&args[0]);
-                let matrix = self.eval(&args[0], params)?;
-                let window_end = params.time - offset_ns;
-                match matrix {
-                    PromQLValue::Matrix(series) => Ok(PromQLValue::Vector(compute_rate(
-                        &series,
-                        true,
-                        range_ns,
-                        window_end,
-                        params.time,
-                    ))),
-                    _ => Err(EvalError("increase() requires a range vector".into())),
-                }
-            }
-            "delta" => {
-                if args.len() != 1 {
-                    return Err(EvalError("delta() requires exactly 1 argument".into()));
-                }
-                let range_ns = extract_range_ns(&args[0]);
-                let offset_ns = extract_offset_ns(&args[0]);
-                let matrix = self.eval(&args[0], params)?;
-                let window_end = params.time - offset_ns;
-                match matrix {
-                    PromQLValue::Matrix(series) => Ok(PromQLValue::Vector(compute_delta(
-                        &series,
-                        range_ns,
-                        window_end,
-                        params.time,
-                    ))),
-                    _ => Err(EvalError("delta() requires a range vector".into())),
-                }
+            "irate" | "idelta" => {
+                let window = self.eval_window(func, args, params)?;
+                Ok(PromQLValue::Vector(super::rate::instant(
+                    &window.series,
+                    func == "irate",
+                    params.time,
+                )))
             }
             "abs" => {
                 if args.len() != 1 {
@@ -376,30 +333,34 @@ impl PromQLEvaluator {
             }
             // ── *_over_time family ──────────────────────────────────
             "avg_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     vals.iter().sum::<f64>() / vals.len() as f64
                 })
             }
             "sum_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     vals.iter().sum()
                 })
             }
-            "min_over_time" => eval_over_time_fn(self, args, params, NanPolicy::Skip, |vals| {
-                vals.iter().copied().reduce(f64::min).unwrap_or(f64::NAN)
-            }),
-            "max_over_time" => eval_over_time_fn(self, args, params, NanPolicy::Skip, |vals| {
-                vals.iter().copied().reduce(f64::max).unwrap_or(f64::NAN)
-            }),
+            "min_over_time" => {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Skip, |vals| {
+                    vals.iter().copied().reduce(f64::min).unwrap_or(f64::NAN)
+                })
+            }
+            "max_over_time" => {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Skip, |vals| {
+                    vals.iter().copied().reduce(f64::max).unwrap_or(f64::NAN)
+                })
+            }
             // Counts samples, including NaN ones: the question is how many
             // samples were in the window, not how many were numbers.
             "count_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     vals.len() as f64
                 })
             }
             "stddev_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     let mean = vals.iter().sum::<f64>() / vals.len() as f64;
                     let var =
                         vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
@@ -407,7 +368,7 @@ impl PromQLEvaluator {
                 })
             }
             "stdvar_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     let mean = vals.iter().sum::<f64>() / vals.len() as f64;
                     vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64
                 })
@@ -463,7 +424,7 @@ impl PromQLEvaluator {
             // an actual sample of the original series rather than an aggregate
             // about it.
             "last_over_time" => {
-                eval_over_time_fn_opt(self, args, params, MetricName::Keep, |samples| {
+                eval_over_time_fn_opt(self, func, args, params, MetricName::Keep, |samples| {
                     samples.last().map(|s| s.value)
                 })
             }
@@ -471,14 +432,14 @@ impl PromQLEvaluator {
             // returns a sample of the series rather than a value computed
             // from it, so it keeps `__name__`.
             "first_over_time" => {
-                eval_over_time_fn_opt(self, args, params, MetricName::Keep, |samples| {
+                eval_over_time_fn_opt(self, func, args, params, MetricName::Keep, |samples| {
                     samples.first().map(|s| s.value)
                 })
             }
             // Presence, not numerosity: a window holding only NaN samples
             // still held samples.
             "present_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |_vals| 1.0)
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |_vals| 1.0)
             }
             // ── absent / absent_over_time ───────────────────────────
             "absent" => {
@@ -512,7 +473,8 @@ impl PromQLEvaluator {
                 let val = self.eval(&args[0], params)?;
                 match val {
                     PromQLValue::Matrix(m)
-                        if m.is_empty() || m.iter().all(|s| s.samples.is_empty()) =>
+                        if m.iter()
+                            .all(|s| s.samples.is_empty() && s.histograms.is_empty()) =>
                     {
                         Ok(PromQLValue::Vector(vec![Series {
                             labels: absent_labels,
@@ -527,7 +489,7 @@ impl PromQLEvaluator {
                 }
             }
             // ── changes / resets / deriv ────────────────────────────
-            "changes" => eval_over_time_fn_full(self, args, params, |samples| {
+            "changes" => eval_over_time_fn_full(self, func, args, params, |samples| {
                 // Use != for exact comparison (no epsilon).
                 // NaN != NaN is true in IEEE 754, but Prometheus explicitly
                 // excludes NaN→NaN transitions from the change count.
@@ -538,46 +500,48 @@ impl PromQLEvaluator {
                     })
                     .count() as f64
             }),
-            "resets" => eval_over_time_fn_full(self, args, params, |samples| {
+            "resets" => eval_over_time_fn_full(self, func, args, params, |samples| {
                 samples
                     .windows(2)
                     .filter(|w| w[1].value < w[0].value)
                     .count() as f64
             }),
-            "deriv" => eval_over_time_fn_opt(self, args, params, MetricName::Drop, |samples| {
-                if samples.len() < 2 {
-                    // Fewer than two points is no slope, and Prometheus leaves
-                    // the series out rather than reporting NaN.
-                    return None;
-                }
-                // Linear regression using relative timestamps to avoid
-                // catastrophic cancellation with nanosecond-scale values.
-                let base_ts = samples[0].timestamp as f64;
-                let n = samples.len() as f64;
-                let sum_x: f64 = samples.iter().map(|s| s.timestamp as f64 - base_ts).sum();
-                let sum_y: f64 = samples.iter().map(|s| s.value).sum();
-                let sum_xy: f64 = samples
-                    .iter()
-                    .map(|s| (s.timestamp as f64 - base_ts) * s.value)
-                    .sum();
-                let sum_x2: f64 = samples
-                    .iter()
-                    .map(|s| {
-                        let x = s.timestamp as f64 - base_ts;
-                        x * x
-                    })
-                    .sum();
-                let denom = n * sum_x2 - sum_x * sum_x;
-                if denom.abs() < f64::EPSILON {
-                    // Every sample at the same instant: the slope is genuinely
-                    // undefined rather than uncomputable, and Prometheus's
-                    // `linearRegression` yields NaN here too. Only the
-                    // fewer-than-two case drops the series.
-                    return Some(f64::NAN);
-                }
-                // Convert from per-nanosecond to per-second.
-                Some((n * sum_xy - sum_x * sum_y) / denom * 1_000_000_000.0)
-            }),
+            "deriv" => {
+                eval_over_time_fn_opt(self, func, args, params, MetricName::Drop, |samples| {
+                    if samples.len() < 2 {
+                        // Fewer than two points is no slope, and Prometheus leaves
+                        // the series out rather than reporting NaN.
+                        return None;
+                    }
+                    // Linear regression using relative timestamps to avoid
+                    // catastrophic cancellation with nanosecond-scale values.
+                    let base_ts = samples[0].timestamp as f64;
+                    let n = samples.len() as f64;
+                    let sum_x: f64 = samples.iter().map(|s| s.timestamp as f64 - base_ts).sum();
+                    let sum_y: f64 = samples.iter().map(|s| s.value).sum();
+                    let sum_xy: f64 = samples
+                        .iter()
+                        .map(|s| (s.timestamp as f64 - base_ts) * s.value)
+                        .sum();
+                    let sum_x2: f64 = samples
+                        .iter()
+                        .map(|s| {
+                            let x = s.timestamp as f64 - base_ts;
+                            x * x
+                        })
+                        .sum();
+                    let denom = n * sum_x2 - sum_x * sum_x;
+                    if denom.abs() < f64::EPSILON {
+                        // Every sample at the same instant: the slope is genuinely
+                        // undefined rather than uncomputable, and Prometheus's
+                        // `linearRegression` yields NaN here too. Only the
+                        // fewer-than-two case drops the series.
+                        return Some(f64::NAN);
+                    }
+                    // Convert from per-nanosecond to per-second.
+                    Some((n * sum_xy - sum_x * sum_y) / denom * 1_000_000_000.0)
+                })
+            }
             "predict_linear" => {
                 if args.len() != 2 {
                     return Err(EvalError("predict_linear() requires 2 arguments".into()));
@@ -830,7 +794,7 @@ impl PromQLEvaluator {
             // not defined — so this is `NanPolicy::Propagate` with an
             // explicit early return, not a `Skip`.
             "mad_over_time" => {
-                eval_over_time_fn(self, args, params, NanPolicy::Propagate, |vals| {
+                eval_over_time_fn(self, func, args, params, NanPolicy::Propagate, |vals| {
                     if vals.is_empty() || vals.iter().any(|v| v.is_nan()) {
                         return f64::NAN;
                     }
@@ -1224,6 +1188,11 @@ impl PromQLEvaluator {
                 if args.len() != 1 {
                     return Err(EvalError("timestamp() requires exactly 1 argument".into()));
                 }
+                let mut arg = &args[0];
+                while let Expr::Paren(inner) = arg {
+                    arg = inner;
+                }
+                let selector = matches!(arg, Expr::VectorSelector { .. });
                 let val = self.eval(&args[0], params)?;
                 match val {
                     PromQLValue::Vector(series) => {
@@ -1237,10 +1206,14 @@ impl PromQLEvaluator {
                                 // each other in a binary operation, which
                                 // compares a clock reading against a value.
                                 s.labels.retain(|(k, _)| k != "__name__");
-                                for sample in &mut s.samples {
-                                    sample.value = sample.timestamp as f64 / 1_000_000_000.0;
-                                }
-                                s
+                                // Only a selector's samples carry a scrape
+                                // time; a computed one is computed now.
+                                let at =
+                                    |scraped: i64| if selector { scraped } else { params.time };
+                                let first = s.samples.first().map(|s| s.timestamp);
+                                let scraped = first.or(s.histograms.first().map(|h| h.timestamp));
+                                Value::Float(at(scraped.unwrap_or(params.time)) as f64 / 1e9)
+                                    .into_series(s.labels, params.time)
                             })
                             .collect();
                         Ok(PromQLValue::Vector(result))
@@ -1248,13 +1221,6 @@ impl PromQLEvaluator {
                     _ => Err(EvalError("timestamp() requires instant vector".into())),
                 }
             }
-            "idelta" => eval_over_time_fn_opt(self, args, params, MetricName::Drop, |samples| {
-                if samples.len() < 2 {
-                    return None;
-                }
-                let n = samples.len();
-                Some(samples[n - 1].value - samples[n - 2].value)
-            }),
             "sgn" => {
                 if args.len() != 1 {
                     return Err(EvalError("sgn() requires exactly 1 argument".into()));
@@ -1440,6 +1406,7 @@ fn eval_date_fn(
     Ok(PromQLValue::Vector(
         series
             .into_iter()
+            .filter(|s| !s.is_histogram())
             .map(|s| Series {
                 labels: s
                     .labels
@@ -1496,12 +1463,13 @@ enum NanPolicy {
 /// Helper for `*_over_time` functions that work on sample values.
 fn eval_over_time_fn(
     evaluator: &PromQLEvaluator,
+    func: &str,
     args: &[Expr],
     params: &QueryParams,
     nan: NanPolicy,
     f: impl Fn(&[f64]) -> f64,
 ) -> Result<PromQLValue, EvalError> {
-    eval_over_time_fn_full(evaluator, args, params, |samples| {
+    eval_over_time_fn_full(evaluator, func, args, params, |samples| {
         match nan {
             NanPolicy::Propagate => {
                 let vals: Vec<f64> = samples.iter().map(|sm| sm.value).collect();
@@ -1536,11 +1504,14 @@ fn eval_over_time_fn(
 /// samples that no longer share a timestamp.
 fn eval_over_time_fn_full(
     evaluator: &PromQLEvaluator,
+    func: &str,
     args: &[Expr],
     params: &QueryParams,
     f: impl Fn(&[Sample]) -> f64,
 ) -> Result<PromQLValue, EvalError> {
-    eval_over_time_fn_opt(evaluator, args, params, MetricName::Drop, |s| Some(f(s)))
+    eval_over_time_fn_opt(evaluator, func, args, params, MetricName::Drop, |s| {
+        Some(f(s))
+    })
 }
 
 /// Whether a range function keeps the input series' `__name__`.
@@ -1568,43 +1539,66 @@ enum MetricName {
 /// turns a whole expression NaN.
 fn eval_over_time_fn_opt(
     evaluator: &PromQLEvaluator,
+    func: &str,
     args: &[Expr],
     params: &QueryParams,
     name: MetricName,
     f: impl Fn(&[Sample]) -> Option<f64>,
 ) -> Result<PromQLValue, EvalError> {
-    if args.len() != 1 {
-        return Err(EvalError("function requires exactly 1 argument".into()));
-    }
-    let matrix = evaluator.eval(&args[0], params)?;
-    match matrix {
-        PromQLValue::Matrix(series) => Ok(PromQLValue::Vector(
-            series
-                .iter()
-                .filter(|s| !s.samples.is_empty())
-                .filter_map(|s| {
-                    let value = f(&s.samples)?;
-                    Some(Series {
-                        labels: s
-                            .labels
-                            .iter()
-                            .filter(|(k, _)| name == MetricName::Keep || k != "__name__")
-                            .cloned()
-                            .collect(),
-                        samples: vec![Sample {
-                            timestamp: params.time,
-                            value,
-                        }],
-                        histograms: Vec::new(),
-                    })
-                })
-                .collect(),
-        )),
-        _ => Err(EvalError("function requires a range vector".into())),
-    }
+    let window = evaluator.eval_window(func, args, params)?;
+    let result = window.series.iter().filter_map(|s| {
+        let value = if s.is_histogram() {
+            over_histograms(func, s)?
+        } else if s.samples.is_empty() {
+            return None;
+        } else {
+            Value::Float(f(&s.samples)?)
+        };
+        let labels = match name {
+            MetricName::Keep => s.labels.clone(),
+            MetricName::Drop => without_name(&s.labels),
+        };
+        Some(value.into_series(labels, params.time))
+    });
+    Ok(PromQLValue::Vector(result.collect()))
 }
 
-/// Extract the range duration (in ns) from a MatrixSelector expression.
+/// A range function over a series that holds distributions.
+///
+/// `None` for a function that is not defined for one — the series is then
+/// absent from the result — and for a sum over floats and histograms, which
+/// is neither.
+fn over_histograms(func: &str, series: &Series) -> Option<Value> {
+    let h = &series.histograms;
+    let (first, last) = (h.first()?, h.last()?);
+    let pairs = |changed: fn(&Histogram, &Histogram) -> bool| {
+        let n = h
+            .windows(2)
+            .filter(|w| changed(&w[0].histogram, &w[1].histogram))
+            .count();
+        Value::Float(n as f64)
+    };
+    Some(match func {
+        "first_over_time" => Value::Histogram(first.histogram.clone()),
+        "last_over_time" => Value::Histogram(last.histogram.clone()),
+        "count_over_time" => Value::Float((h.len() + series.samples.len()) as f64),
+        "present_over_time" => Value::Float(1.0),
+        "changes" => pairs(|a, b| a != b),
+        "resets" => pairs(|a, b| b.is_reset_after(a)),
+        "sum_over_time" | "avg_over_time" if series.samples.is_empty() => {
+            let mut total = (*first.histogram).clone();
+            for sample in &h[1..] {
+                total.merge(&sample.histogram).ok()?;
+            }
+            if func == "avg_over_time" {
+                total.scale(1.0 / h.len() as f64);
+            }
+            Value::Histogram(Box::new(total))
+        }
+        _ => return None,
+    })
+}
+
 /// Whether `name` is a legal Prometheus label name.
 ///
 /// `[a-zA-Z_][a-zA-Z0-9_]*`, which is `model.LabelName.IsValid()` upstream.
@@ -1712,30 +1706,6 @@ impl PromQLEvaluator {
     }
 }
 
-pub(crate) fn extract_range_ns(expr: &Expr) -> Option<i64> {
-    // A subquery is a range vector too, and its `[range:step]` is the range —
-    // so `rate(x[5m:15s])` extrapolates over five minutes exactly as
-    // `rate(x[5m])` does. Matching only `MatrixSelector` meant the two forms
-    // gave different answers for the same data.
-    match expr {
-        Expr::MatrixSelector { range, .. } | Expr::Subquery { range, .. } => Some(range.as_nanos()),
-        _ => None,
-    }
-}
-
-/// Extract the offset duration (in ns) from a MatrixSelector's inner
-/// VectorSelector.  Returns 0 when no offset is present.
-pub(crate) fn extract_offset_ns(expr: &Expr) -> i64 {
-    if let Expr::MatrixSelector { vector, .. } = expr
-        && let Expr::VectorSelector { offset, .. } = vector.as_ref()
-    {
-        return offset
-            .as_ref()
-            .map_or(0, crate::promql::ast::DurationExpr::as_nanos);
-    }
-    0
-}
-
 /// Reconstruct output labels for `absent()`/`absent_over_time()` from
 /// equality matchers of the input selector (excluding `__name__`).
 pub(crate) fn extract_absent_labels(expr: &Expr) -> Vec<(String, String)> {
@@ -1754,205 +1724,6 @@ pub(crate) fn extract_absent_labels(expr: &Expr) -> Vec<(String, String)> {
         .iter()
         .filter(|m| m.op == MatchOp::Equal && m.name != "__name__")
         .map(|m| (m.name.clone(), m.value.clone()))
-        .collect()
-}
-
-pub(crate) fn compute_rate(
-    series: &[Series],
-    return_increase: bool,
-    range_ns: Option<i64>,
-    eval_time: i64,
-    output_ts: i64,
-) -> Vec<Series> {
-    series
-        .iter()
-        .filter_map(|s| {
-            if s.samples.len() < 2 {
-                return None;
-            }
-            let first = s.samples.first()?;
-            let last = s.samples.last()?;
-            let dt = (last.timestamp - first.timestamp) as f64 / 1_000_000_000.0;
-            if dt <= 0.0 {
-                return None;
-            }
-            // Walk all samples to detect multiple counter resets.
-            // This pairwise approach is equivalent to
-            // Prometheus's counterCorrection method.
-            let mut total_increase = 0.0_f64;
-            for w in s.samples.windows(2) {
-                let delta = w[1].value - w[0].value;
-                if delta >= 0.0 {
-                    total_increase += delta;
-                } else {
-                    // Counter reset: value restarted from 0, reached w[1].
-                    total_increase += w[1].value;
-                }
-            }
-
-            // Prometheus `extrapolatedRate` (promql/functions.go).
-            //
-            // The observed increase covers `dt`, which is almost never the whole range:
-            // the first sample lands after the range start and the last before the
-            // evaluation time. The increase is scaled up by `extrapolate_to / dt`, and
-            // `rate` then divides by the range, which recovers the true slope of an
-            // evenly scraped counter.
-            let value = if let Some(rng) = range_ns {
-                let range_secs = rng as f64 / 1_000_000_000.0;
-                let n = s.samples.len() as f64;
-                let avg_interval = dt / (n - 1.0);
-
-                let range_start = eval_time - rng;
-                let mut to_start = (first.timestamp - range_start) as f64 / 1_000_000_000.0;
-                let mut to_end = (eval_time - last.timestamp) as f64 / 1_000_000_000.0;
-
-                // A gap larger than ~1 sample interval means the series
-                // probably did not exist there, so extrapolate only half an
-                // interval rather than across the whole gap.
-                let threshold = avg_interval * 1.1;
-                if to_start >= threshold {
-                    to_start = avg_interval / 2.0;
-                }
-                if to_end >= threshold {
-                    to_end = avg_interval / 2.0;
-                }
-
-                // Counter zero-clamping: a counter cannot have been negative,
-                // so never extrapolate further back than the point at which it
-                // would have been zero.
-                if total_increase > 0.0 && first.value >= 0.0 {
-                    let to_zero = dt * (first.value / total_increase);
-                    if to_zero < to_start {
-                        to_start = to_zero;
-                    }
-                }
-
-                let extrapolate_to = dt + to_start + to_end;
-                let mut factor = extrapolate_to / dt;
-                if !return_increase {
-                    if range_secs <= 0.0 {
-                        return None;
-                    }
-                    factor /= range_secs;
-                }
-                total_increase * factor
-            } else if return_increase {
-                total_increase
-            } else {
-                total_increase / dt
-            };
-            Some(Series {
-                labels: s
-                    .labels
-                    .iter()
-                    .filter(|(k, _)| k != "__name__")
-                    .cloned()
-                    .collect(),
-                samples: vec![Sample {
-                    timestamp: output_ts,
-                    value,
-                }],
-                histograms: Vec::new(),
-            })
-        })
-        .collect()
-}
-
-/// `irate` — the instantaneous rate from the last two samples.
-///
-/// `output_ts` is the evaluation timestamp, for the reason given on
-/// [`eval_over_time_fn_full`]: the result is an instant vector, so every
-/// sample in it belongs to the step being evaluated, not to whichever raw
-/// sample happened to be last in the window.
-pub(crate) fn compute_irate(series: &[Series], output_ts: i64) -> Vec<Series> {
-    series
-        .iter()
-        .filter_map(|s| {
-            if s.samples.len() < 2 {
-                return None;
-            }
-            let n = s.samples.len();
-            let prev = &s.samples[n - 2];
-            let last = &s.samples[n - 1];
-            let dt = (last.timestamp - prev.timestamp) as f64 / 1_000_000_000.0;
-            if dt <= 0.0 {
-                return None;
-            }
-            let mut dv = last.value - prev.value;
-            if dv < 0.0 {
-                dv = last.value;
-            }
-            Some(Series {
-                labels: s
-                    .labels
-                    .iter()
-                    .filter(|(k, _)| k != "__name__")
-                    .cloned()
-                    .collect(),
-                samples: vec![Sample {
-                    timestamp: output_ts,
-                    value: dv / dt,
-                }],
-                histograms: Vec::new(),
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn compute_delta(
-    series: &[Series],
-    range_ns: Option<i64>,
-    eval_time: i64,
-    output_ts: i64,
-) -> Vec<Series> {
-    series
-        .iter()
-        .filter_map(|s| {
-            if s.samples.len() < 2 {
-                return None;
-            }
-            let first = s.samples.first()?;
-            let last = s.samples.last()?;
-            let mut result_val = last.value - first.value;
-
-            // Extrapolate delta to the full range (same logic as
-            // Prometheus extrapolatedRate with isCounter=false).
-            if let Some(rng) = range_ns {
-                let dt = (last.timestamp - first.timestamp) as f64;
-                if dt > 0.0 && s.samples.len() > 1 {
-                    let avg_interval = dt / (s.samples.len() - 1) as f64;
-                    let range_start = eval_time as f64 - rng as f64;
-                    let raw_extra_start = (first.timestamp as f64 - range_start).max(0.0);
-                    let extra_start = if raw_extra_start > avg_interval * 1.1 {
-                        avg_interval / 2.0
-                    } else {
-                        raw_extra_start
-                    };
-                    let raw_extra_end = (eval_time - last.timestamp) as f64;
-                    let extra_end = if raw_extra_end > avg_interval * 1.1 {
-                        avg_interval / 2.0
-                    } else {
-                        raw_extra_end.max(0.0)
-                    };
-                    let extrapolation_to_interval = extra_start + extra_end + dt;
-                    result_val *= extrapolation_to_interval / dt;
-                }
-            }
-
-            Some(Series {
-                labels: s
-                    .labels
-                    .iter()
-                    .filter(|(k, _)| k != "__name__")
-                    .cloned()
-                    .collect(),
-                samples: vec![Sample {
-                    timestamp: output_ts,
-                    value: result_val,
-                }],
-                histograms: Vec::new(),
-            })
-        })
         .collect()
 }
 
@@ -2120,6 +1891,8 @@ pub(crate) fn apply_scalar_fn(
         PromQLValue::Vector(series) => {
             let result = series
                 .into_iter()
+                // A function on numbers has no answer for a distribution.
+                .filter(|s| !s.is_histogram())
                 .map(|mut s| {
                     // Prometheus drops __name__ for transform functions.
                     s.labels.retain(|(k, _)| k != "__name__");
@@ -2207,273 +1980,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::promql::ast::{DurationExpr, LabelMatcher};
-
-    #[test]
-    fn test_compute_rate() {
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 0.0,
-                },
-                Sample {
-                    timestamp: 10_000_000_000,
-                    value: 100.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-        let result = compute_rate(&series, false, None, 10_000_000_000, 10_000_000_000);
-        assert_eq!(result.len(), 1);
-        assert!((result[0].samples[0].value - 10.0).abs() < 1e-9);
-    }
-
-    /// A counter scraped every 15 s over a `[1m]` range.
-    ///
-    /// Prometheus computes `increase = delta × extrapolateToInterval /
-    /// sampledInterval` and `rate = increase / range`, which for an evenly
-    /// scraped counter recovers the true per-second slope. Every existing test
-    /// here passed `range_ns: None`, so the extrapolation branch — the one
-    /// that runs for every real `rate(x[5m])` — was never exercised.
-    #[test]
-    fn rate_over_a_range_recovers_the_true_slope() {
-        const SEC: i64 = 1_000_000_000;
-        // Scrapes at 15, 30, 45, 60 s; counter climbs by 10 each scrape.
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: (1..=4)
-                .map(|i| Sample {
-                    timestamp: i * 15 * SEC,
-                    value: 100.0 + f64::from(i as i32 - 1) * 10.0,
-                })
-                .collect(),
-            histograms: Vec::new(),
-        }];
-
-        let eval_time = 60 * SEC;
-        let range = 60 * SEC;
-
-        let rate = compute_rate(&series, false, Some(range), eval_time, eval_time);
-        assert!(
-            (rate[0].samples[0].value - 10.0 / 15.0).abs() < 1e-9,
-            "rate(m[1m]) = {}, expected the true slope {}",
-            rate[0].samples[0].value,
-            10.0 / 15.0
-        );
-
-        // increase over the same window extrapolates the observed +30 across
-        // the full minute: 30 × 60/45 = 40.
-        let inc = compute_rate(&series, true, Some(range), eval_time, eval_time);
-        assert!(
-            (inc[0].samples[0].value - 40.0).abs() < 1e-9,
-            "increase(m[1m]) = {}, expected 40",
-            inc[0].samples[0].value
-        );
-    }
-
-    /// When the samples already span the whole range there is nothing to
-    /// extrapolate, so rate is exactly the observed slope.
-    #[test]
-    fn rate_needs_no_extrapolation_when_samples_fill_the_range() {
-        const SEC: i64 = 1_000_000_000;
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 0.0,
-                },
-                Sample {
-                    timestamp: 60 * SEC,
-                    value: 60.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-        let r = compute_rate(&series, false, Some(60 * SEC), 60 * SEC, 60 * SEC);
-        assert!(
-            (r[0].samples[0].value - 1.0).abs() < 1e-9,
-            "expected 1.0/s, got {}",
-            r[0].samples[0].value
-        );
-    }
-
-    #[test]
-    fn test_compute_rate_with_counter_reset() {
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 100.0,
-                },
-                Sample {
-                    timestamp: 10_000_000_000,
-                    value: 50.0,
-                }, // reset
-            ],
-            histograms: Vec::new(),
-        }];
-        let result = compute_rate(&series, false, None, 10_000_000_000, 10_000_000_000);
-        assert_eq!(result.len(), 1);
-        // After reset, dv = last.value = 50, dt = 10s, rate = 5.0
-        assert!((result[0].samples[0].value - 5.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_compute_increase() {
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 0.0,
-                },
-                Sample {
-                    timestamp: 10_000_000_000,
-                    value: 100.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-        let result = compute_rate(&series, true, None, 10_000_000_000, 10_000_000_000);
-        assert_eq!(result.len(), 1);
-        assert!((result[0].samples[0].value - 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_compute_irate() {
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 0.0,
-                },
-                Sample {
-                    timestamp: 5_000_000_000,
-                    value: 50.0,
-                },
-                Sample {
-                    timestamp: 10_000_000_000,
-                    value: 100.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-        let eval_time = 12_000_000_000;
-        let result = compute_irate(&series, eval_time);
-        assert_eq!(result.len(), 1);
-        // (100 - 50) / 5 = 10
-        assert!((result[0].samples[0].value - 10.0).abs() < 1e-9);
-        assert_eq!(
-            result[0].samples[0].timestamp, eval_time,
-            "an instant vector is stamped at the evaluation time, not at the last raw sample"
-        );
-    }
-
-    #[test]
-    fn test_compute_delta() {
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 0,
-                    value: 10.0,
-                },
-                Sample {
-                    timestamp: 10_000_000_000,
-                    value: 30.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-        // Without range: simple difference
-        let result = compute_delta(&series, None, 10_000_000_000, 10_000_000_000);
-        assert_eq!(result.len(), 1);
-        assert!((result[0].samples[0].value - 20.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn test_rate_extrapolation_with_range() {
-        // Counter goes from 0 to 100 in 10s, range is 15s
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: 5_000_000_000,
-                    value: 0.0,
-                }, // 5s into 15s range
-                Sample {
-                    timestamp: 15_000_000_000,
-                    value: 100.0,
-                }, // 15s
-            ],
-            histograms: Vec::new(),
-        }];
-        let range_ns = Some(15_000_000_000_i64); // 15s range
-        let result = compute_rate(&series, false, range_ns, 15_000_000_000, 15_000_000_000);
-        assert_eq!(result.len(), 1);
-        let rate_val = result[0].samples[0].value;
-
-        // dt = 10 s, increase = 100. The counter starts at 0, so zero-clamping
-        // pins the backward extrapolation at the point it would have been
-        // zero — which is the first sample itself — giving
-        // extrapolate_to = 10 s and rate = 100 × (10/10) / 15 = 6.667/s.
-        assert!(
-            (rate_val - 100.0 / 15.0).abs() < 1e-9,
-            "rate = {rate_val}, expected {}",
-            100.0 / 15.0
-        );
-    }
-
-    #[test]
-    fn test_deriv_numerical_stability() {
-        // Use nanosecond-scale timestamps that would cause catastrophic
-        // cancellation without base-timestamp subtraction.
-        let ts_base: i64 = 1_700_000_000_000_000_000; // ~2023 in ns
-        let samples = [
-            Sample {
-                timestamp: ts_base,
-                value: 0.0,
-            },
-            Sample {
-                timestamp: ts_base + 1_000_000_000,
-                value: 1.0,
-            },
-            Sample {
-                timestamp: ts_base + 2_000_000_000,
-                value: 2.0,
-            },
-            Sample {
-                timestamp: ts_base + 3_000_000_000,
-                value: 3.0,
-            },
-        ];
-        // Test the linear regression math directly (same as deriv):
-        let base_ts = samples[0].timestamp as f64;
-        let n = samples.len() as f64;
-        let sum_x: f64 = samples.iter().map(|s| s.timestamp as f64 - base_ts).sum();
-        let sum_y: f64 = samples.iter().map(|s| s.value).sum();
-        let sum_xy: f64 = samples
-            .iter()
-            .map(|s| (s.timestamp as f64 - base_ts) * s.value)
-            .sum();
-        let sum_x2: f64 = samples
-            .iter()
-            .map(|s| {
-                let x = s.timestamp as f64 - base_ts;
-                x * x
-            })
-            .sum();
-        let denom = n * sum_x2 - sum_x * sum_x;
-        assert!(denom.abs() > f64::EPSILON, "denominator should be non-zero");
-        let slope = (n * sum_xy - sum_x * sum_y) / denom * 1_000_000_000.0;
-        // Slope should be ~1.0 per second (value increases by 1 each second)
-        assert!((slope - 1.0).abs() < 1e-6, "slope = {slope}, expected ~1.0");
-    }
+    use crate::promql::ast::LabelMatcher;
 
     #[test]
     fn test_histogram_quantile_inf_bucket() {
@@ -2636,146 +2143,5 @@ mod tests {
 
         let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         assert!((max - 30.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_rate_with_offset_extrapolation() {
-        let offset_ns: i64 = 600_000_000_000; // 10 minutes
-        let eval_time: i64 = 0;
-        let range_ns: i64 = 300_000_000_000; // 5 minutes
-        let window_end = eval_time - offset_ns;
-
-        let series = vec![Series {
-            labels: vec![("__name__".into(), "m".into())],
-            samples: vec![
-                Sample {
-                    timestamp: -895_000_000_000,
-                    value: 0.0,
-                },
-                Sample {
-                    timestamp: -880_000_000_000,
-                    value: 150.0,
-                },
-                Sample {
-                    timestamp: -865_000_000_000,
-                    value: 300.0,
-                },
-                Sample {
-                    timestamp: -850_000_000_000,
-                    value: 450.0,
-                },
-                Sample {
-                    timestamp: -835_000_000_000,
-                    value: 600.0,
-                },
-                Sample {
-                    timestamp: -820_000_000_000,
-                    value: 750.0,
-                },
-                Sample {
-                    timestamp: -805_000_000_000,
-                    value: 900.0,
-                },
-                Sample {
-                    timestamp: -790_000_000_000,
-                    value: 1050.0,
-                },
-                Sample {
-                    timestamp: -775_000_000_000,
-                    value: 1200.0,
-                },
-                Sample {
-                    timestamp: -760_000_000_000,
-                    value: 1350.0,
-                },
-                Sample {
-                    timestamp: -745_000_000_000,
-                    value: 1500.0,
-                },
-                Sample {
-                    timestamp: -730_000_000_000,
-                    value: 1650.0,
-                },
-                Sample {
-                    timestamp: -715_000_000_000,
-                    value: 1800.0,
-                },
-                Sample {
-                    timestamp: -700_000_000_000,
-                    value: 1950.0,
-                },
-                Sample {
-                    timestamp: -685_000_000_000,
-                    value: 2100.0,
-                },
-                Sample {
-                    timestamp: -670_000_000_000,
-                    value: 2250.0,
-                },
-                Sample {
-                    timestamp: -655_000_000_000,
-                    value: 2400.0,
-                },
-                Sample {
-                    timestamp: -640_000_000_000,
-                    value: 2550.0,
-                },
-                Sample {
-                    timestamp: -625_000_000_000,
-                    value: 2700.0,
-                },
-                Sample {
-                    timestamp: -610_000_000_000,
-                    value: 2850.0,
-                },
-            ],
-            histograms: Vec::new(),
-        }];
-
-        let result = compute_rate(&series, false, Some(range_ns), window_end, eval_time);
-        assert_eq!(result.len(), 1);
-        let rate = result[0].samples[0].value;
-        assert!(rate > 0.0, "rate must be positive, got {rate}");
-        assert!(rate.is_finite(), "rate must be finite, got {rate}");
-        assert!(
-            (rate - 10.0).abs() < 1.0,
-            "rate should be ~10/s, got {rate}"
-        );
-        assert_eq!(result[0].samples[0].timestamp, eval_time);
-    }
-
-    #[test]
-    fn test_extract_offset_ns() {
-        // MatrixSelector with offset
-        let expr = Expr::MatrixSelector {
-            vector: Box::new(Expr::VectorSelector {
-                name: Some("metric".into()),
-                matchers: vec![],
-                offset: Some(DurationExpr::Literal(600.0)), // 10 minutes
-                at: None,
-                smoothed: false,
-            }),
-            range: DurationExpr::Literal(300.0), // 5 minutes
-            modifier: None,
-        };
-        assert_eq!(extract_offset_ns(&expr), 600_000_000_000);
-
-        // MatrixSelector without offset
-        let expr_no_offset = Expr::MatrixSelector {
-            vector: Box::new(Expr::VectorSelector {
-                name: Some("metric".into()),
-                matchers: vec![],
-                offset: None,
-                at: None,
-                smoothed: false,
-            }),
-            range: DurationExpr::Literal(300.0),
-            modifier: None,
-        };
-        assert_eq!(extract_offset_ns(&expr_no_offset), 0);
-
-        // Non-matrix expression
-        let expr_scalar = Expr::NumberLiteral(42.0);
-        assert_eq!(extract_offset_ns(&expr_scalar), 0);
     }
 }

@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use metrics::{counter, gauge, histogram};
 use tracing::{debug, warn};
 
-use chronix_core::{Point, SeriesKey, Timestamp, wal_encode_write_point};
+use chronix_core::{MeasurementSchema, Point, SeriesKey, Timestamp, wal_encode_write_point};
 #[cfg(feature = "streaming")]
 use chronix_streaming::cdc::CdcEvent;
 
@@ -150,34 +150,20 @@ impl super::Chronix {
     ) -> Result<()> {
         let _active = self.write_operation("declaring a field")?;
         self.check_open()?;
-        let actions = self.schema.declare_field(measurement, field, column_type)?;
-        if !actions.is_empty() {
-            self.persist_schema_actions(&actions)?;
-        }
-        Ok(())
+        self.schema
+            .declare_field(measurement, field, column_type, |changed| {
+                self.persist_schemas(changed)
+            })
     }
 
-    /// Write the schemas the given actions touched to the catalog manifest.
-    ///
-    /// The manifest is a schema's only durable record, and it is written
-    /// before any data that needs it.
-    fn persist_schema_actions(&self, actions: &[chronix_core::schema::SchemaAction]) -> Result<()> {
-        let measurements: HashSet<&str> = actions
-            .iter()
-            .map(|a| match a {
-                chronix_core::schema::SchemaAction::CreateMeasurement(ms) => ms.measurement(),
-                chronix_core::schema::SchemaAction::AddColumn { measurement, .. } => {
-                    measurement.as_str()
-                }
-            })
-            .collect();
+    /// Write changed schemas to the catalog manifest, their only durable
+    /// record.
+    fn persist_schemas(&self, changed: &[MeasurementSchema]) -> Result<()> {
         let mut catalog = self.catalog.write();
-        for measurement in measurements {
-            if let Some(ms) = self.schema.lookup(measurement) {
-                catalog
-                    .set_schema((*ms).clone())
-                    .map_err(|e| DbError::Internal(format!("persisting schema: {e}")))?;
-            }
+        for schema in changed {
+            catalog
+                .set_schema(schema.clone())
+                .map_err(|e| DbError::Internal(format!("persisting schema: {e}")))?;
         }
         Ok(())
     }
@@ -193,6 +179,12 @@ impl super::Chronix {
         }
         self.apply_backpressure();
         self.check_admission()?;
+
+        // Held from admission to the memtable insert. A rollup pass that
+        // decides which buckets are final, and a flush that decides which
+        // WAL records are, both take it for write: neither may overlook a
+        // point that has been admitted and is not readable yet.
+        let in_flight = self.write_epoch.read();
 
         // ── 1. Admission, per point, before anything is durable ────────
         //
@@ -234,17 +226,18 @@ impl super::Chronix {
         self.check_cardinality(&admitted)?;
 
         // ── 2. Schema: all of the batch or none of it, persisted first ──
-        let actions = match self.schema.register_batch(&admitted) {
-            Ok(actions) => actions,
-            Err(e @ chronix_core::SchemaError::TypeConflict { .. }) => {
+        if let Err(e) = self
+            .schema
+            .register_batch(&admitted, |changed| self.persist_schemas(changed))
+        {
+            if matches!(
+                e,
+                DbError::Schema(chronix_core::SchemaError::TypeConflict { .. })
+            ) {
                 counter!("chronix_field_type_conflicts_total").increment(1);
                 warn!(error = %e, "field type conflict — rejecting batch");
-                return Err(e.into());
             }
-            Err(e) => return Err(e.into()),
-        };
-        if !actions.is_empty() {
-            self.persist_schema_actions(&actions)?;
+            return Err(e);
         }
 
         // ── 2b. Decimals take their column's scale, before the WAL ─────
@@ -286,12 +279,6 @@ impl super::Chronix {
             payloads
         };
         let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-        // The write epoch covers the gap between the WAL append and the
-        // memtable insert. A flush computing the WAL floor takes it for
-        // write, so it can never see a record that is durable but in no
-        // memtable yet — the state in which a floor raised past it loses
-        // the record at the next crash.
-        let _in_flight = self.write_epoch.read();
         let wal_seq = self.wal.append_batch(&refs)?;
 
         // ── 4. Memtable: what the WAL holds is inserted ───────────────
@@ -329,7 +316,7 @@ impl super::Chronix {
             self.cdc_bus.publish_batch(&mut cdc_events);
         }
 
-        drop(_in_flight);
+        drop(in_flight);
 
         // A write below a rollup's watermark changes a bucket that has
         // already been aggregated. Record the range so the next
@@ -341,9 +328,7 @@ impl super::Chronix {
         // lands at or below a detector's watermark is never judged, and is
         // counted so the silence is visible.
         self.count_late_detector_points(&admitted);
-        if !enforce_window {
-            self.invalidate_rollups_for(&admitted);
-        }
+        self.invalidate_rollups_for(&admitted);
 
         self.maybe_flush();
 
@@ -504,7 +489,7 @@ impl super::Chronix {
                 let known = self
                     .namespace_measurements
                     .get(namespace)
-                    .is_some_and(|set| set.contains(measurement));
+                    .is_some_and(|held| held.contains_key(measurement));
                 if !known {
                     entry.1.insert(measurement);
                 }
@@ -513,10 +498,8 @@ impl super::Chronix {
                 let Some(limits) = self.namespace_limits.get(*namespace).map(|l| *l) else {
                     continue;
                 };
-                let current = self
-                    .namespace_series
-                    .get(*namespace)
-                    .map_or(0, |n| *n as u64);
+                let usage = self.namespace_usage(namespace);
+                let current = usage.series;
                 if current + new_series > limits.max_series {
                     counter!("chronix_namespace_quota_refusals_total", "resource" => "series_count")
                         .increment(1);
@@ -527,10 +510,7 @@ impl super::Chronix {
                         limit: limits.max_series,
                     });
                 }
-                let current = self
-                    .namespace_measurements
-                    .get(*namespace)
-                    .map_or(0, |set| set.len() as u64);
+                let current = u64::from(usage.measurements);
                 let limit = u64::from(limits.max_measurements);
                 if !new_measurements.is_empty() && current + new_measurements.len() as u64 > limit {
                     counter!("chronix_namespace_quota_refusals_total", "resource" => "measurements")
@@ -554,17 +534,11 @@ impl super::Chronix {
         }
         Self::cardinality_early_warning(new_total, limit);
         for canonical in new_canonicals {
-            // The namespace indexes are derived from the same set, so they are
+            // The namespace index is derived from the same set, so it is
             // maintained at the one point a series becomes known rather than
             // recomputed — otherwise the SQL planner's per-reference lookup
             // would be a scan of every series.
             crate::db::accessors::record_series(&self.namespace_measurements, canonical);
-            if let Some((_, namespace)) = crate::db::accessors::split_canonical(canonical) {
-                *self
-                    .namespace_series
-                    .entry(namespace.to_string())
-                    .or_insert(0) += 1;
-            }
             self.known_series.insert(canonical.to_string());
         }
         Ok(())

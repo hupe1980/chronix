@@ -3,6 +3,7 @@
 //! Extends the embedded `ChronixConfig` with server-specific settings:
 //! bind addresses, TLS, gRPC, Prometheus metrics, and ingestion connectors.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -169,23 +170,10 @@ pub struct ServerSettings {
     #[serde(default = "default_dedup_window_secs")]
     pub dedup_window_secs: u64,
 
-    /// Maximum number of dedup-cache entries before oldest-quarter eviction kicks in
-    /// (default: 1 000 000).  Each entry costs ~24 bytes (u64 hash + Instant).
+    /// Most entries the deduplication cache holds; the oldest leave first
+    /// (default: 1 000 000).
     #[serde(default = "default_max_dedup_entries")]
     pub max_dedup_entries: usize,
-
-    /// Startup attempts per ingestion connector before the server gives up.
-    ///
-    /// `0` (default) is fail-fast: a connector that cannot reach its broker
-    /// stops the server rather than leaving it running with a dead ingestion
-    /// path. Raise it when connectors and brokers start concurrently.
-    #[serde(default)]
-    pub connector_start_retries: u32,
-
-    /// Initial backoff between connector start attempts, milliseconds.
-    /// Doubles on each retry.
-    #[serde(default = "default_connector_backoff_ms")]
-    pub connector_start_retry_backoff_ms: u64,
 
     /// Root directory that backup and restore paths are confined to.
     ///
@@ -370,9 +358,13 @@ pub struct DatabaseConfig {
     #[serde(default = "default_shard_duration_secs")]
     pub shard_duration_secs: u64,
 
-    /// Retention period in seconds (0 = 30 days default).
+    /// Retention period in seconds (0 = keep everything).
     #[serde(default)]
     pub retention_secs: u64,
+
+    /// Measurement → retention in seconds, instead of `retention_secs`.
+    #[serde(default)]
+    pub measurement_retention: HashMap<String, u64>,
 
     // ── Engine settings the server could not reach ──────────────────
     //
@@ -456,22 +448,10 @@ pub struct DatabaseConfig {
     #[serde(default = "default_zstd_level")]
     pub zstd_level: i32,
 
-    /// Train a Zstd dictionary per segment. Only used when
-    /// `compression = "zstd"`.
-    #[serde(default)]
-    pub zstd_dict_training: bool,
-
-    /// Compression codec: "lz4", "zstd", or "none".
+    /// What compresses text columns: "lz4", "zstd", or "none". Numbers are
+    /// always stored with a codec of their own.
     #[serde(default = "default_compression")]
     pub compression: String,
-
-    /// Float encoding: "chimp", "gorilla", or "plain".
-    #[serde(default = "default_float_encoding")]
-    pub float_encoding: String,
-
-    /// Segment cache size in bytes.
-    #[serde(default = "default_segment_cache_size")]
-    pub segment_cache_size: usize,
 
     /// Enable last-value cache.
     #[serde(default)]
@@ -676,10 +656,6 @@ pub fn resolve_env_reference(value: &str) -> std::result::Result<String, String>
     let var = if let Some(inner) = value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
         inner
     } else if let Some(inner) = value.strip_prefix('$') {
-        // `$argon2…` is a PHC hash, not a variable.
-        if inner.starts_with("argon2") {
-            return Ok(value.to_string());
-        }
         inner
     } else {
         return Ok(value.to_string());
@@ -836,13 +812,12 @@ pub struct AuthConfig {
 pub struct ApiKeyEntry {
     /// Human-readable name for this key.
     pub name: String,
-    /// The raw API key value (will be hashed on load).
+    /// The key: `$VAR` or `${VAR}` for an environment variable, `sha256:`
+    /// and the hexadecimal SHA-256 of the key, or the key itself, of at least
+    /// 16 characters.
     pub key: String,
-    /// Namespaces this key may act in.
-    ///
-    /// Empty means unrestricted, which a multi-tenant server rejects at
-    /// startup: an unconfined key erases the tenant boundary, and it fails
-    /// open, so nothing in normal operation would surface the mistake.
+    /// Namespaces this key may act in, `"*"` being every one. Empty is also
+    /// every one, except to a multi-tenant server, which then does not start.
     #[serde(default)]
     pub namespaces: Vec<String>,
     /// Whether this key may perform administrative operations (restore,
@@ -874,37 +849,33 @@ impl std::fmt::Debug for ApiKeyEntry {
 
 /// JWT authentication configuration.
 ///
-/// **Security:** `Debug` output redacts the secret to prevent credential
-/// leakage in log output or config dumps.
-#[derive(Clone, Serialize, Deserialize)]
+/// The verification key comes from one of `secret`, `public_key_pem_file`,
+/// `jwks_url`, or, with none of those set, from the discovery document of
+/// `issuer`.
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JwtAuthConfig {
-    /// Secret or PEM public key for validation.
-    ///
-    /// Only the HMAC family (`HS*`) uses this. Leave it empty for the
-    /// asymmetric families and set `public_key_pem_file` instead.
+    /// Shared secret for the HMAC family (`HS*`), at least 32 bytes. `$VAR`
+    /// and `${VAR}` name an environment variable.
     #[serde(default)]
-    pub secret: String,
-    /// Path to a PEM file holding the public key, for the asymmetric
-    /// families (`RS*`, `PS*`, `ES*`, `EdDSA`).
-    ///
-    /// A path rather than inline PEM, so the key can be mounted as a file
-    /// and rotated without rewriting the config.
+    pub secret: Option<String>,
+    /// PEM file holding the public key for an asymmetric family (`RS*`,
+    /// `PS*`, `ES*`, `EdDSA`). Needs `algorithm`.
     #[serde(default)]
     pub public_key_pem_file: Option<PathBuf>,
-    /// OIDC JWKS endpoint, for providers that publish and rotate their own
-    /// keys.
-    ///
-    /// Takes the place of `public_key_pem_file` when set.
+    /// Where the issuer publishes its keys (JWKS). They are fetched at
+    /// startup, renewed hourly, and again when a token names a new one.
     #[serde(default)]
     pub jwks_url: Option<String>,
-    /// Algorithm: "HS256", "RS256", etc.
-    #[serde(default = "default_jwt_algorithm")]
-    pub algorithm: String,
-    /// Expected issuer (optional).
+    /// Signature algorithm: `HS256` by default with a `secret`; read from the
+    /// published keys otherwise.
+    #[serde(default)]
+    pub algorithm: Option<String>,
+    /// The issuer a token must name.
     #[serde(default)]
     pub issuer: Option<String>,
-    /// Expected audience (optional).
+    /// The audience a token must name. Unset, a token the issuer made for
+    /// another service is accepted, and startup warns about it.
     #[serde(default)]
     pub audience: Option<String>,
     /// Claim name or dot-separated path for role extraction.
@@ -939,10 +910,6 @@ fn default_exempt_paths() -> Vec<String> {
         // or add "/metrics" to `auth.exempt_paths` to allow unauthenticated
         // Prometheus scraping.
     ]
-}
-
-fn default_jwt_algorithm() -> String {
-    "HS256".to_string()
 }
 
 /// Cluster operating mode.
@@ -1026,8 +993,6 @@ impl Default for ServerSettings {
             grpc_addr: None,
             flight_addr: None,
             multi_tenancy: false,
-            connector_start_retries: 0,
-            connector_start_retry_backoff_ms: default_connector_backoff_ms(),
             public_url: None,
             metrics_path: default_metrics_path(),
             metrics_require_auth: default_metrics_require_auth(),
@@ -1069,12 +1034,12 @@ impl Default for DatabaseConfig {
             data_dir: PathBuf::from("./chronix-data"),
             wal_fsync_policy: default_wal_fsync(),
             zstd_level: default_zstd_level(),
-            zstd_dict_training: false,
             wal_max_file_size: default_wal_max_size(),
             memtable_flush_threshold: default_memtable_flush(),
             max_memtable_memory: default_max_memtable_memory(),
             shard_duration_secs: default_shard_duration_secs(),
             retention_secs: 0,
+            measurement_retention: HashMap::new(),
             // `None` is "leave the engine's default", so the default lives
             // in exactly one place.
             maintenance_interval_secs: None,
@@ -1087,8 +1052,6 @@ impl Default for DatabaseConfig {
             checkpoints: chronix_core::Checkpoints::default(),
             lvc_measurements: Vec::new(),
             compression: default_compression(),
-            float_encoding: default_float_encoding(),
-            segment_cache_size: default_segment_cache_size(),
             enable_last_value_cache: false,
             compaction_concurrency: default_compaction_concurrency(),
             parallelism: chronix_core::Parallelism::Auto,
@@ -1226,7 +1189,7 @@ impl ServerConfig {
             return Err(ServerConfigError::Invalid(format!(
                 "multi-tenancy is on but these API keys name no namespaces, so each \
                  one can read and delete every tenant's data: {}. Add \
-                 `namespaces = [\"...\"]` to each key.",
+                 `namespaces = [\"...\"]` to each key, or [\"*\"] to mean every one.",
                 unconfined.join(", ")
             )));
         }
@@ -1385,7 +1348,7 @@ impl ServerConfig {
                             .into(),
                     )
                 })?;
-            jwt.secret = secret;
+            jwt.secret = Some(secret);
         }
         // Comma-separated, newest first, so a rotation can be driven entirely
         // from the environment without touching the file.
@@ -1408,7 +1371,7 @@ impl ServerConfig {
     ///
     /// Returns an error if the database configuration is invalid.
     pub fn to_chronix_config(&self) -> Result<chronix_core::ChronixConfig, ServerConfigError> {
-        use chronix_core::{ChronixConfig, CompressionCodec, FloatEncoding, FsyncPolicy};
+        use chronix_core::{ChronixConfig, CompressionCodec, FsyncPolicy};
         use std::time::Duration;
 
         let fsync_policy = match self.database.wal_fsync_policy.as_str() {
@@ -1442,17 +1405,6 @@ impl ServerConfig {
             }
         };
 
-        let float_encoding = match self.database.float_encoding.as_str() {
-            "chimp" => FloatEncoding::Chimp,
-            "gorilla" => FloatEncoding::Gorilla,
-            "plain" => FloatEncoding::Plain,
-            other => {
-                return Err(ServerConfigError::Invalid(format!(
-                    "unknown float encoding: {other}"
-                )));
-            }
-        };
-
         let retention = if self.database.retention_secs > 0 {
             Some(Duration::from_secs(self.database.retention_secs))
         } else {
@@ -1468,9 +1420,6 @@ impl ServerConfig {
             .shard_duration(Duration::from_secs(self.database.shard_duration_secs))
             .compression(compression)
             .zstd_level(self.database.zstd_level)
-            .zstd_dict_training(self.database.zstd_dict_training)
-            .float_encoding(float_encoding)
-            .segment_cache_size(self.database.segment_cache_size)
             .enable_last_value_cache(self.database.enable_last_value_cache)
             .compaction_concurrency(self.database.compaction_concurrency)
             .parallelism(self.database.parallelism)
@@ -1481,6 +1430,15 @@ impl ServerConfig {
 
         if let Some(retention) = retention {
             builder = builder.retention(Some(retention));
+        }
+        for (measurement, &secs) in &self.database.measurement_retention {
+            if secs == 0 {
+                return Err(ServerConfigError::Invalid(format!(
+                    "database.measurement_retention.{measurement} is 0, which would expire \
+                     everything at once: remove the entry or give it a time in seconds"
+                )));
+            }
+            builder = builder.measurement_retention(measurement, Duration::from_secs(secs));
         }
         if let Some(secs) = self.database.maintenance_interval_secs {
             builder = builder.maintenance_interval(Duration::from_secs(secs));
@@ -1660,11 +1618,6 @@ const fn default_zstd_level() -> i32 {
     3
 }
 
-/// Default initial backoff between connector start attempts.
-const fn default_connector_backoff_ms() -> u64 {
-    1000
-}
-
 fn default_wal_fsync() -> String {
     "per_batch".to_string()
 }
@@ -1687,14 +1640,6 @@ fn default_shard_duration_secs() -> u64 {
 
 fn default_compression() -> String {
     "lz4".to_string()
-}
-
-fn default_float_encoding() -> String {
-    "chimp".to_string()
-}
-
-fn default_segment_cache_size() -> usize {
-    512 * 1024 * 1024 // 512 MB
 }
 
 fn default_compaction_concurrency() -> usize {
@@ -1773,7 +1718,6 @@ mod tests {
             [database]
             data_dir = "/var/lib/chronix"
             compression = "zstd"
-            float_encoding = "gorilla"
             retention_secs = 86400
             enable_last_value_cache = true
         "#;
@@ -1814,7 +1758,6 @@ mod tests {
             [database]
             data_dir = "/tmp/test-db"
             compression = "lz4"
-            float_encoding = "chimp"
             retention_secs = 7200
         "#;
 
@@ -1834,19 +1777,6 @@ mod tests {
         let config: ServerConfig = toml::from_str(toml_str).unwrap();
         let err = config.to_chronix_config().unwrap_err();
         assert!(err.to_string().contains("brotli"), "{err}");
-    }
-
-    #[test]
-    fn invalid_float_encoding() {
-        let toml_str = r#"
-            [database]
-            data_dir = "/tmp/db"
-            float_encoding = "elf"
-        "#;
-
-        let config: ServerConfig = toml::from_str(toml_str).unwrap();
-        let err = config.to_chronix_config().unwrap_err();
-        assert!(err.to_string().contains("elf"), "{err}");
     }
 
     #[test]

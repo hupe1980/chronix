@@ -26,6 +26,10 @@ pub enum WriteMode {
     /// admission, the cardinality budget, the schema, the future-timestamp
     /// bound — is unchanged.
     Backfill,
+    /// A message queue catching up. Points are written live, and those the
+    /// window turns away are backfilled: a queue that was unreachable for a
+    /// day delivers a day late, and there is no caller to resend them.
+    Replay,
 }
 
 impl WriteMode {
@@ -201,6 +205,7 @@ pub async fn insert_batch_with_mode(
     let future = tokio::task::spawn_blocking(move || match mode {
         WriteMode::Live => db.insert_batch(&points),
         WriteMode::Backfill => db.backfill(&points),
+        WriteMode::Replay => insert_or_backfill(&db, &points),
     });
 
     let join_result = if timeout.is_zero() {
@@ -260,48 +265,33 @@ pub async fn insert_batch_with_mode(
     Ok(())
 }
 
-/// Write a batch from an ingestion connector, and report what happened.
-///
-/// Connectors need a different answer from request handlers. A **partial**
-/// write is not a reason to retry: the rejected points were refused
-/// deterministically — a timestamp outside the out-of-order window will
-/// still be outside it — so redelivering the batch rejects them again, for
-/// ever, while rewriting the accepted ones each time round. Kafka's
-/// at-least-once loop turns that into an infinite redelivery.
-///
-/// So a partial write is committed with a warning and the accepted points
-/// counted; only a genuine failure asks the caller to retry.
-///
-/// # Errors
-///
-/// Returns the underlying error when nothing was written.
-pub async fn insert_from_connector(
-    db: &Arc<Chronix>,
-    ingest: &crate::rate_limit::NamespaceIngestLimiter,
-    namespace: Option<&str>,
-    points: Vec<Point>,
-    timeout: std::time::Duration,
-    connector: &str,
-) -> Result<u64, ServerError> {
-    let total = points.len() as u64;
-    match insert_with_timeout(db, ingest, namespace, points, timeout).await {
-        Ok(()) => Ok(total),
-        Err(ServerError::PartialWrite {
-            accepted,
-            rejected,
-            reason,
-        }) => {
-            tracing::warn!(
-                connector,
-                accepted,
-                rejected,
-                "connector batch partially written; the rejected points are \
-                 refused deterministically, so the batch is not retried{reason}"
-            );
-            Ok(accepted as u64)
-        }
-        Err(e) => Err(e),
+/// Insert live, then backfill what the out-of-order window turned away.
+fn insert_or_backfill(
+    db: &Chronix,
+    points: &[Point],
+) -> Result<chronix::InsertResult, chronix::DbError> {
+    use chronix::DbError;
+    use chronix::chronix_engine::memtable::MemtableError;
+
+    let mut result = db.insert_batch(points)?;
+    let (late, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut result.rejected)
+        .into_iter()
+        .partition(|(_, e)| matches!(e, DbError::Memtable(MemtableError::ShardOutOfRange { .. })));
+    result.rejected = refused;
+    if late.is_empty() {
+        return Ok(result);
     }
+    let indices: Vec<usize> = late.into_iter().map(|(i, _)| i).collect();
+    let late: Vec<Point> = indices.iter().map(|&i| points[i].clone()).collect();
+    let backfilled = db.backfill(&late)?;
+    result.accepted += backfilled.accepted;
+    result.rejected.extend(
+        backfilled
+            .rejected
+            .into_iter()
+            .map(|(i, e)| (indices[i], e)),
+    );
+    Ok(result)
 }
 
 /// Current wall-clock time as nanoseconds since the Unix epoch.
@@ -416,9 +406,15 @@ pub fn parse_json_point(
         fields.insert(k, fv);
     }
 
-    let timestamp = match v.get("timestamp").and_then(serde_json::Value::as_i64) {
-        Some(ts) => ts,
-        None => now_nanos()?,
+    // Absent is now. Anything else that is not a time is refused, or a reading
+    // stamped `1700000000.5` would be stored as taken today.
+    let timestamp = match v.get("timestamp") {
+        None | Some(serde_json::Value::Null) => now_nanos()?,
+        Some(ts) => ts.as_i64().ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "'timestamp' is nanoseconds since the epoch, an integer, not {ts}"
+            ))
+        })?,
     };
 
     let key = chronix_core::SeriesKey::new(measurement, tags)
@@ -626,6 +622,15 @@ mod tests {
         let json = r#"{"tags":{"host":"a"}}"#;
         let err = parse_json_point("m", json, BTreeMap::new()).unwrap_err();
         assert!(err.to_string().contains("fields"), "{err}");
+    }
+
+    #[test]
+    fn a_timestamp_that_is_not_one_is_refused_rather_than_replaced_by_now() {
+        for ts in ["1.5", "\"1700000000\"", "18446744073709551615", "true"] {
+            let json = format!(r#"{{"fields":{{"v":1}},"timestamp":{ts}}}"#);
+            let err = parse_json_point("m", &json, BTreeMap::new()).unwrap_err();
+            assert!(err.to_string().contains("timestamp"), "{ts}: {err}");
+        }
     }
 
     #[test]

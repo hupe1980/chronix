@@ -3,6 +3,136 @@
 Notable changes to Chronix, in [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 format. Before 1.0 a breaking change bumps the minor version and a fix the patch.
 
+## [0.14.0] - 2026-12-26
+
+**Hard cut.** The on-disk format is version 1, and the segment, WAL, catalog and series
+files change in place. A directory written by any earlier release is refused at `open()` and
+left untouched. There is no migration. Before upgrading, export what you need with the old version, **including rollup tiers whose raw data
+has expired**, then re-ingest into a new directory. 0.8 called the formats frozen; that
+promise now starts at 1.0.
+
+The release makes every read path give the same answer, keeps acknowledged data through
+crashes, restores and compaction, puts HTTP, gRPC and Flight SQL behind one
+authentication, namespace and limit check, and stores numbers with one codec, Pcodec.
+
+### Breaking changes
+
+**Server and security**
+
+- API keys are stored as SHA-256. An `$argon2` hash or an existing `api_keys.json` is refused: delete the file and mint the keys again. Keys need at least 16 characters, and a `$VAR` that is not set is a startup error.
+- JWTs must carry `sub`, and `iss` and `aud` when configured; with multi-tenancy they must carry `namespaces`. `require_audience`, `subject_claim` and the `jti` replay cache are removed.
+- Client certificates admit a TLS connection but no longer name a user: `MtlsValidator`, `MtlsConfig` and the mTLS auth method are removed. So are key rotation (`RotationPolicy`) and the audit webhook sink with its `webhook` feature.
+- `chronix_security::AuthMiddleware` → `Authenticator`.
+- The model admin routes, `/retrain` and the Cedar action `ManageModels` are removed.
+- Request bodies that change state refuse unknown fields, so a misspelt filter in a delete is a 4xx.
+- An unknown namespace is refused on gRPC and Flight SQL as on HTTP. The gRPC `ServerInfo` call needs `Read`.
+- Under multi-tenancy, creating, dropping or refreshing a rollup needs `ManageConfig`, and rollup names are no longer prefixed with the namespace.
+- Settings removed: `segment_cache_size`, `connector_start_retries`, `connector_start_retry_backoff_ms`, `float_encoding`, `zstd_dict_training`.
+- `GET /api/v1/annotations` and `/api/v1/annotations/stream` are removed. Use a Grafana annotation query on the Prometheus data source, or `GET /api/v1/cdc/stream`.
+- `GET /api/v1/dashboards/export` returns an object from file name to dashboard. The cluster dashboard moved to `chronixd-cluster`.
+- Connector statuses are snake_case and the list is paginated under `items`. A connector whose feature is not compiled in reports `failed`.
+- Service builders: `with_streaming_config`, `with_multi_tenancy`, `with_authz`, `with_audit`, `with_limiters`, `with_sql_limits`, `with_max_dedup_entries` → `with_gate`, `with_query_limits`, `with_ingest_limiter`, `with_dedup`, `with_stream_batches`.
+- Metrics: `chronix_kafka_*` and `chronix_mqtt_*` message and error counters → `chronix_connector_*_total{connector}`; `chronix_kafka_consumer_lag` has `connector`, `topic` and `partition` labels. `chronix_segment_rg_pruned_by_*_total` → `chronix_segment_row_groups_skipped_total{by}`. `chronix_auth_failures_total` has a `protocol` label. Removed with their features: `chronix_audit_webhook_*`, `chronix_auth_key_rotations_total`, `chronix_auth_keys_purged_total`, `chronix_derived_series_eval_duration_seconds`, `chronix_model_ab_test_*`, `chronix_anomaly_batch_detect_zscore_*`, `chronix_anomaly_batch_fit_detect_duration_seconds`, `chronix_segment_overlaps_*`, `chronix_segment_prefetch_*`, `chronix_segment_pruned_by_bloom_filter_total`, `chronix_memtable_entries`, `chronix_memtable_dropped_points_total`, `chronix_interner_memory_bytes`.
+- ⚠️ Silent: `sql_max_rows = 0` means unlimited, and a query's deadline includes its wait for a slot.
+- ⚠️ Silent: a deduplication key belongs to its namespace and is shared by HTTP and gRPC. gRPC answers `ABORTED` while the first request is in flight.
+- ⚠️ Silent: deleting a namespace deletes its data, detectors and triggers, and returns `series_deleted`.
+- ⚠️ Silent: the PromQL HTTP response follows Prometheus: sample values are strings including `+Inf` and `-Inf`, distributions arrive as `histogram` or `histograms`.
+
+**Wire formats**
+
+- JSON: a timestamp that is not an integer is a 400. Influx: `backfill` accepts only `true`, `1`, `false` and `0`.
+- OTLP: delta sums and histograms are refused and reported in `partial_success`. ⚠️ Silent: structured attributes are stored as JSON.
+- Flight `DoPut`: `app_metadata` is read from the schema message or the first batch only.
+- gRPC: `Query` ends with `DEADLINE_EXCEEDED` when it runs out of time.
+
+**Queries**
+
+- ⚠️ Silent: SQL `first` and `last` skip NULLs.
+- ⚠️ Silent: PromQL `-2 ^ 2` is −4, `{label=""}` matches series without the label, and `group_left(x)` drops `x` when the one side lacks it.
+- ⚠️ Silent: `timestamp()` of a computed value is the evaluation time.
+- `AsofJoinExec` and `execute_asof_join` → SQL `ASOF JOIN … MATCH_CONDITION`.
+- `QueryBuilder::estimated_cardinality`, `AggregationStrategy` and `choose_strategy` are removed, also from the explain response.
+- `chronix-query`: `aggregate_batch`, `aggregate_grouped`, `aggregate_grouped_streaming`, `aggregate_sorted`, `downsample`, `sort_merge_dedup` (→ `merge_newest_wins`), `prune_row_groups` and the zone-map and encoded-pushdown modules are removed.
+
+**Storage and rollups**
+
+- `chronixd inspect` prints `format 1` instead of `generation N`. The JSON problem kind `foreign_generation` → `foreign_format`; `ProblemKind::ForeignGeneration` → `ForeignFormat`.
+- ⚠️ Silent: background maintenance no longer flushes the open shards; the WAL already makes them durable. `flush()` and `compact()` still do.
+- ⚠️ Silent: a rollup bucket whose raw data has expired is never recomputed. `refresh_rollup` refuses such a range.
+- Two rollups cannot write to one target.
+- `RollupState` gains `source_complete_from`. `DatabaseStatistics` loses `interner_memory_bytes`.
+- `SegmentReader::read_projected_filtered*`, `read_projected_with_*` → `read(&SegmentRead)`. `SegmentWriter::new`, `write_rows`, `finalize*` → `create(path, config, measurement, &schema)`, `write(&batch)`, `finish()`.
+- `CompactionExecutor::execute(&task, &tombstones, &cancelled)` returns `Result<Option<SegmentMeta>>`: `None` when no row is left, `CompactionError::Cancelled` when it was stopped.
+- `SegmentCatalog::new` → `open`. Last-value-cache methods take a `&SeriesKey`. Memtable `insert_batch` returns `()`.
+- `SegmentReader` loses its bloom filters and gains `verify()`, which checks every block without a key.
+- `Memtable::scan_measurement`, `ShardRouter::scan_measurement` and `FlushController::scan_measurement` take a series filter and return record batches.
+- Removed: `SegmentCache`, `StringInterner`, `CompactionPolicy`, `CompactionStrategy`, `CompactionLevel`, `SizeTier`, `WriteAmpTracker`, `SegmentState::Compacting`, `SchemaAction`, `register_point`, `register_schema`, `TombstoneSet::contains_series`, WAL `append_durable`, `clear_poison` and `emit_metrics`, and the stall settings of `FlushConfig`.
+
+**Analytics and encoding**
+
+- Removed: `ABTest*`, `PromotionCriteria`, `granger_causality_robust`, `batch_fit_detect`, `batch_detect_zscore`, `batch_z_score`, `compute_diagnostics`, `ModelDiagnostics`, `ArimaModel::diagnostics`, `DerivedSeriesEngine`, `DerivedSeriesDefinition`, `LazyDerivedSeries`, `RollingStat`, `RollingStatExpr`, `LifecycleError::ABTest`, `MultivariateError::CycleDetected`.
+- ⚠️ Silent: a declared detector's `min_samples` counts samples, not what is left of them after `forgetting`. A slot starts earlier, so raise the number if yours was near its limit.
+- `Welford` gains `samples`. A quantile forecast beyond its calibrated horizon is refused.
+- ⚠️ Silent: the Mahalanobis detector's default threshold follows the number of series (√χ² at 0.9973), and contributions are shares of the squared distance.
+- ⚠️ Silent: CUSUM derives its defaults again on every fit; the PSI drift score allows for sampling noise; a multivariate context covers the time range its series share.
+- `chronix-encoding` is rewritten: `encode_numbers`, `encode_decimals`, `encode_strings` and their `decode_*`, over `Encoding::{Plain, Pco, Dictionary}`. ALP, Gorilla, Chimp, delta-of-delta, frame-of-reference, run-length and bitmap codecs and the adaptive selector are removed.
+
+### Added
+
+- SQL `ASOF JOIN … MATCH_CONDITION`: the nearest earlier or later row per tag.
+- PromQL on native histograms: `rate`, `increase`, `irate`, `delta`, `sum`, `avg`, `count`, the `*_over_time` functions and arithmetic. `histogram_quantile(0.99, sum(rate(m[5m])))` works without buckets.
+- Histograms of different resolutions merge at the coarser one, in queries and in rollups.
+- OIDC discovery: an issuer is enough, the key set is found from it.
+- Flight `DoPut` stores batches as they arrive and takes dictionary columns, every string, integer and float type, and Arrow timestamps.
+- MQTT over TLS, with a private CA and a client certificate: `tls`, `ca_cert`, `client_cert`, `client_key`.
+- `[database] measurement_retention` in the server configuration: a retention for each measurement.
+- `chronix_kafka_consumer_lag_stale` says when a partition's lag could not be refreshed.
+- gRPC `Query` streams its result in messages of about 512 KiB.
+- Connectors report `points_refused`.
+- Drops, restores, trigger changes, backup verification and rollup refreshes are in the audit trail on every protocol.
+- `chronix_compaction_failures_total`.
+
+### Fixed
+
+- A database restored from a backup, or reopened after a power cut, could skip new writes at the next replay.
+- Verifying or restoring a backup checks every block against its checksum, not only file sizes.
+- A reused `PromQLEvaluator` answered a later query with the data of an earlier one.
+- A PromQL query of data already flushed could return 0 for a field it also required to be present.
+- `max_query_result_bytes` counted memory shared between batches once for each batch.
+- Deletes and drops over gRPC left no audit event.
+- Rollups, detectors, deletes and exports accepted a measurement name no point can have.
+- A namespace created again after its deletion still listed the measurements of the old one.
+- A failed flush could leave the catalog naming files that do not exist. One flush is now one catalog record.
+- A compaction could override a value written while it ran, and bring back rows deleted while it ran.
+- A query that selected only fields merged rows of different series with the same timestamp, and could show deleted series.
+- `WHERE v > 50` could return a value that had since been corrected.
+- `last_value` disagreed with a scan for overwritten, pre-1970, decimal and histogram values.
+- Expired raw data plus one late point or delete could replace a rollup bucket with a fragment.
+- A failed schema change was reported as done when retried.
+- PromQL: `rate` and its kin extrapolate over the window that `@` and `offset` select; a scalar range query returns a point per step.
+- Connectors retry transient failures, skip and count a record that can never be stored, and backfill a late backlog. MQTT resubscribes after a reconnect and acknowledges after the write.
+- A failed `accept()` no longer stops a TLS listener, and a silent peer is dropped after 10 seconds.
+- A JWT with a `jti` works until it expires, and a JWKS-only configuration works on gRPC and Flight SQL.
+- The configured Zstd level applies to flushes, merges and physical deletes alike.
+- Deleting the same series twice reports 0 series the second time.
+- `close()` stops a running merge instead of waiting for it.
+- Interrupted `.tmp` files are removed at open. A scheduled backup is on disk before an older one is pruned.
+- The `pipeline` feature builds without the default features, and the build without SQL no longer pulls in `tokio`.
+- Python client: measurement and label names are escaped in URLs.
+
+### Performance
+
+- Compaction is a streaming merge that holds one row group per input, however large the segments are; stretches that only one input covers are copied without a row-by-row merge. Merging four segments of 300,000 rows takes 0.13 s instead of 1.4 s and 33 MiB instead of 298 MiB.
+- A segment stores a series' tags once instead of on every row, and checks each block when it is read instead of the whole file at open.
+- A PromQL range query reads each selector from storage once, not once for each step: an hour of one series takes 0.6 ms instead of 11 ms.
+- Overlapping segments and memtables are merged with one sort instead of a row-by-row hash.
+- Open shards are no longer rewritten on every maintenance pass.
+- A flush needs one disk sync less per segment: the series sidecar is checked and rebuilt instead.
+
+### Changed
+
+- The Kafka connector uses Krafka 0.42.0.
+
 ## [0.13.0] - 2026-12-11
 
 - Added `delete_series_physical` and `resume_physical_delete` for offline,

@@ -83,12 +83,14 @@ Two metrics that always rise together make a narrow ellipse; a point where one
 rose alone is far in Mahalanobis terms even if each value is ordinary. In one
 dimension it is the absolute z-score.
 
-- **Default threshold:** 3. Under normality *D²* follows χ² with *p* degrees
-  of freedom; for a 99 % threshold use √χ²<sub>p,0.99</sub> — 3.03 for two
-  series, 3.88 for five, 4.82 for ten.
-- **Regularisation:** a small ridge (1e-6) is added to the covariance so nearly
+- **Default threshold:** set so that 99.73 % of ordinary observations pass, as three
+  sigma does for one series. It grows with the number of series: 3 for one, 3.44 for two,
+  4.27 for five, 5.19 for ten.
+- **Units do not matter:** each series is standardised by its own mean and deviation.
+- **Regularisation:** a small ridge (1e-6) is added to the correlation matrix so nearly
   collinear series do not make it singular.
-- **Explanation:** each anomaly reports how much every series contributed.
+- **Explanation:** each observation reports every series' share of *D²*. The
+  shares add up to 1; a negative one means that series makes the point less unusual.
 - **Needs** many more observations than series; the covariance is estimated
   from the training window, so anomalies in that window widen it.
 

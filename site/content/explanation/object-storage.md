@@ -76,8 +76,8 @@ directly.
 
 ### Why the cold tier is Parquet
 
-The hot tier stays `.csx` because time-series encodings, row-group zone maps and
-series blooms measurably beat general Parquet on this workload. That advantage
+The hot tier stays `.csx` because time-series encodings, tags stored once per
+series, and the tag index measurably beat general Parquet on this workload. That advantage
 is irrelevant to data nobody queries hot — what matters about an *archive* is
 that something other than chronix can read it.
 

@@ -2,20 +2,12 @@
 //!
 //! Query engine for the Chronix time-series database.
 //!
-//! This crate implements the full query pipeline:
+//! - [`plan`]: a query as [`QueryPlan`], built with [`QueryBuilder`]
+//! - [`pruning`]: which segments a query can skip
+//! - [`filter`], [`dedup`]: time range, deletes, and the newest version of a row
+//! - [`aggregate`], [`downsample`], [`window`]: what is computed over the rows
 //!
-//! 1. **Planning** — [`QueryPlan`] and [`QueryBuilder`] for fluent query construction
-//! 2. **Pruning** — Multi-level segment elimination (time, bloom, stats)
-//! 3. **Projection** — Read only the columns needed by the query
-//! 4. **Filtering** — Vectorized predicate evaluation on Arrow arrays
-//! 5. **Deduplication** — Sort-merge dedup for overlapping segments
-//! 6. **Aggregation** — count, sum, min, max, avg, first, last
-//! 7. **Downsampling** — Time-bucket aggregation
-//! 8. **Window functions** — row_number, rank, lead, lag, delta, rate, irate,
-//!    moving average, cumulative sum, increase
-//!
-//! All results are returned as Apache Arrow `RecordBatch` for zero-copy
-//! interoperability with data processing ecosystems.
+//! Results are Apache Arrow `RecordBatch`es.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -25,7 +17,6 @@ pub mod aggregate;
 pub mod convert;
 pub mod dedup;
 pub mod downsample;
-pub mod encoded_pushdown;
 pub mod error;
 pub mod filter;
 pub mod memory;
@@ -36,19 +27,12 @@ pub mod window;
 pub use aggregate::AggFn;
 pub use aggregate::{AggResult, DecimalTrack, Num};
 pub use convert::points_to_record_batch;
-pub use encoded_pushdown::{ColumnPredicate, EncodedDomainEvaluator, RowGroupVerdict};
 pub use error::QueryError;
 pub use memory::MemoryTracker;
 pub use plan::{FieldPredicate, QueryBuilder, QueryPlan, StatsOp};
 pub use window::WindowFn;
 
-/// The Arrow type a schema column decodes to — one answer, in one place.
-///
-/// It was four copies of this match (the scan schema, the SQL table
-/// provider, the server's schema endpoint, the segment reader), each ending
-/// in a catch-all that mapped anything it did not name to a string. That is
-/// harmless while every unnamed type *is* a string, and turns a decimal
-/// column into `Utf8` the moment one is not.
+/// The Arrow type a schema column decodes to.
 ///
 /// `Timestamp` maps to `Int64`, the storage representation. The SQL layer
 /// presents the time column as `Timestamp(Nanosecond)` and converts on the
@@ -111,7 +95,7 @@ pub fn arrow_cell_to_field_value(
     };
     let mismatch = || bad("an array that disagrees with its own Arrow type");
 
-    // The six storage types, and nothing else. `Timestamp` shares `Int64`
+    // The storage types, and nothing else. `Timestamp` shares `Int64`
     // with `I64`; a timestamp *field* is an `I64` value here, which is what
     // the schema layer stores it as.
     let v = match col.data_type() {
@@ -157,6 +141,15 @@ pub fn arrow_cell_to_field_value(
                     .map_err(|e| QueryError::Validation(format!("decimal cell: {e}")))?,
             )
         }
+        DataType::Binary => FieldValue::Histogram(
+            postcard::from_bytes(
+                col.as_any()
+                    .downcast_ref::<arrow::array::BinaryArray>()
+                    .ok_or_else(mismatch)?
+                    .value(index),
+            )
+            .map_err(|e| QueryError::Validation(format!("histogram cell: {e}")))?,
+        ),
         other => return Err(bad(&format!("Arrow type {other}"))),
     };
     Ok(Some(v))

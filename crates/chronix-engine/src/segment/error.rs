@@ -13,7 +13,7 @@ pub enum SegmentError {
     },
 
     /// Invalid magic bytes in header or footer.
-    #[error("invalid magic bytes: expected CXSG")]
+    #[error("invalid magic bytes: expected CHXS")]
     InvalidMagic,
 
     /// `CRC32c` checksum mismatch.
@@ -25,14 +25,15 @@ pub enum SegmentError {
         actual: u32,
     },
 
-    /// The segment belongs to a different format generation.
+    /// The segment belongs to a different format version.
     ///
     /// The message is built by [`crate::format::version_mismatch`], so every
     /// durable format says the same thing and names the remedy.
     #[error("{detail}")]
     UnsupportedVersion {
-        /// The version number found in the file.
-        version: u16,
+        /// The version found; `None` for a layout from before the current
+        /// magic bytes.
+        version: Option<u16>,
         /// What was read, what this build expects, and what to do.
         detail: String,
     },
@@ -45,9 +46,17 @@ pub enum SegmentError {
     #[error("encoding error: {0}")]
     Encoding(#[from] chronix_encoding::EncodingError),
 
-    /// The segment writer has already been finalized.
-    #[error("segment writer already finalized")]
-    AlreadyFinalized,
+    /// A row does not sort after the one before it.
+    ///
+    /// Every reader of a segment relies on its order, series by series and
+    /// each in time, so the writer refuses to store any other.
+    #[error("rows out of order: series {series:?} at {timestamp}")]
+    OutOfOrder {
+        /// The series of the first row out of order.
+        series: String,
+        /// Its timestamp.
+        timestamp: i64,
+    },
 
     /// No data has been written to the segment.
     #[error("no data written to segment")]

@@ -4,6 +4,22 @@
 //! Merges integration, TLS, gRPC and Flight SQL tests into a single
 //! binary to reduce link-time overhead (saves ~3 link cycles).
 
+/// A multi-tenant gate that knows `tenant-a` and `tenant-b`.
+fn tenant_gate(requests: chronixd::rate_limit::NamespaceRateLimiter) -> chronixd::namespace::Gate {
+    let gate = chronixd::namespace::Gate {
+        multi_tenancy: true,
+        requests,
+        ..chronixd::namespace::Gate::open()
+    };
+    for name in ["tenant-a", "tenant-b"] {
+        let id = chronix_core::NamespaceId::new(name.to_string()).unwrap();
+        gate.registry
+            .create_namespace(id, "", "test", chronix_core::NamespaceQuota::default())
+            .unwrap();
+    }
+    gate
+}
+
 // Declared once for the whole binary: two modules read the router's table,
 // and `#[path]`-including it twice compiles it twice.
 #[path = "suite/route_scan.rs"]
@@ -11,6 +27,13 @@ mod route_scan;
 
 #[path = "suite/route_scoping.rs"]
 mod route_scoping;
+
+/// Audit, strict bodies and namespace deletion, over HTTP and gRPC.
+#[path = "suite/boundary.rs"]
+mod boundary;
+
+#[path = "suite/measurement_names.rs"]
+mod measurement_names;
 
 #[path = "suite/authz_test.rs"]
 mod authz_test;

@@ -1,85 +1,142 @@
 //! # chronix-encoding
 //!
-//! Column-oriented encoding and compression for the Chronix time-series database.
+//! The lossless column codecs of the Chronix segment format.
 //!
-//! Type-specific, lossless encoders for time-series columns. Pcodec (pco) is
-//! the default for timestamps and floats; the others compete per block.
+//! | Values | Codec | Why |
+//! |---|---|---|
+//! | `f64`, `i64`, `u64`, time | [Pcodec](https://arxiv.org/abs/2502.06112) | Finds the decimal, integer or step structure of a column by itself and entropy-codes what is left |
+//! | `i128` decimals | Pcodec over the 64-bit halves | A mantissa that fits an `i64` costs what the integer costs |
+//! | Text and opaque bytes | Dictionary, or concatenated | Lengths and indices are integer columns, so they go through Pcodec too |
 //!
-//! | Column type | Encoder | Typical ratio |
-//! |-------------|---------|---------------|
-//! | Timestamps | [`PcoEncoder`] — mode recovery + delta + binned ANS | 2.7–1092× |
-//! | Timestamps | [`DeltaOfDeltaEncoder`] — delta-of-delta + bit-packing | 0.9–63× |
-//! | Floats | [`PcoEncoder`] — mode recovery + delta + binned ANS | 5–29× |
-//! | Floats | [`AlpEncoder`] — decimal reconstruction + FOR bit-packing | 4–20× |
-//! | Floats | [`ChimpEncoder`] / [`GorillaEncoder`] — XOR-based | 1.3–4× |
-//! | Integers | [`IntegerEncoder`] — delta + ZigZag + bit-packing | 4–16× |
-//! | Integers | [`ForEncoder`] — Frame-of-Reference (narrow range) | 4–32× |
-//! | Decimals | [`DecimalEncoder`] — `i128` mantissa over the integer stack | 4–1000× |
-//! | Strings | [`DictionaryEncoder`] — string table + index | 4–64× |
-//! | Booleans | [`BitmapEncoder`] — 1 bit per value | 8× |
-//! | Any | [`PlainEncoder`] — uncompressed fallback | 1× |
+//! Each `encode_*` returns a [`Block`]: the bytes and the [`Encoding`] that
+//! says how to read them. A column that Pcodec or a dictionary would not make
+//! at least 5 % smaller is stored plain.
 //!
-//! ## Unified API
+//! A block carries no value count. The caller stores it — a segment has it in
+//! its metadata — and passes it back to decode. The count sizes every
+//! allocation; nothing inside a block does.
 //!
-//! [`ColumnEncoder`] / [`ColumnDecoder`] auto-select the best encoding per
-//! column type and transparently fall back to plain when a specialized
-//! encoder cannot achieve sufficient compression.
+//! ```
+//! use chronix_encoding::{decode_numbers, encode_numbers};
 //!
-//! ## Adaptive Selection
-//!
-//! [`AdaptiveSelector`] samples values at write time and classifies the data
-//! distribution (`Constant`, `SlowlyVarying`, `Periodic`, `Random`) to pick
-//! the optimal encoder. The choice is stored in column metadata for the decoder.
-//!
-//! ## Design Principles
-//!
-//! 1. **Lossless** — every encoder guarantees bitwise-exact roundtrip.
-//! 2. **Zero-copy** — decoders operate on byte slices where possible.
-//! 3. **Auto-selection** — the unified API picks the best encoder per column.
-//! 4. **Fallback** — plain encoding is used when compression is not beneficial.
+//! let volts: Vec<f64> = (0..1_000).map(|i| f64::from(2_300 + i % 7) / 10.0).collect();
+//! let block = encode_numbers(&volts)?;
+//! assert!(block.bytes.len() * 10 < volts.len() * 8);
+//! assert_eq!(decode_numbers::<f64>(block.encoding, &block.bytes, 1_000)?, volts);
+//! # Ok::<(), chronix_encoding::EncodingError>(())
+//! ```
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
-#![allow(clippy::module_name_repetitions)]
-#![allow(clippy::cast_possible_truncation)]
-#![allow(clippy::cast_sign_loss)]
-#![allow(clippy::cast_lossless)]
-#![allow(clippy::cast_possible_wrap)]
 
-pub mod adaptive;
-pub mod alp;
-pub mod bitmap;
-pub mod chimp;
-pub(crate) mod coding;
-pub mod decimal;
-pub mod delta;
-pub mod dictionary;
-pub mod error;
-pub mod for_encoding;
-pub mod gorilla;
-pub mod integer;
-pub mod patas;
-pub mod pco;
-pub mod plain;
-pub mod rle;
-pub(crate) mod simd;
-pub mod unified;
+mod decimal;
+mod error;
+mod number;
+mod strings;
 
-pub use adaptive::{AdaptiveSelector, FloatPattern, IntegerPattern, StringPattern};
-pub use alp::{AlpDecoder, AlpEncoder};
-pub use bitmap::{BitmapDecoder, BitmapEncoder};
-pub use chimp::{Chimp128Decoder, Chimp128Encoder, ChimpDecoder, ChimpEncoder};
-pub use decimal::{DecimalDecoder, DecimalEncoder};
-pub use delta::{DeltaOfDeltaDecoder, DeltaOfDeltaEncoder};
-pub use dictionary::{DictionaryDecoder, DictionaryEncoder};
-pub use error::EncodingError;
-pub use for_encoding::{ForDecoder, ForEncoder};
-pub use gorilla::{GorillaDecoder, GorillaEncodeScratch, GorillaEncoder};
-pub use integer::{IntegerDecoder, IntegerEncoder, VarintDecoder, VarintEncoder};
-pub use patas::{PatasDecoder, PatasEncoder};
-pub use pco::{PcoDecoder, PcoEncoder};
-pub use plain::{PlainDecoder, PlainEncoder};
-pub use rle::{RleDecoder, RleEncoder};
-pub use unified::{
-    ColumnDecoder, ColumnEncoder, DecodedColumn, EncodedBlock, EncodingType, TimestampEncoding,
-};
+pub use decimal::{decode_decimals, encode_decimals};
+pub use error::{EncodingError, Result};
+pub use number::{Number, decode_numbers, encode_numbers};
+pub use strings::{Strings, decode_strings, encode_strings};
+
+/// The most values one block may hold.
+///
+/// A flipped bit in a stored count must end in an error and not in an
+/// allocation that kills the process.
+pub const MAX_BLOCK_VALUES: usize = 1 << 24;
+
+/// A codec must save more than this share of the plain size, in percent, to be
+/// worth decoding.
+const MIN_SAVING_PERCENT: usize = 5;
+
+/// How a block's bytes are to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Encoding {
+    /// The values as they are: little-endian numbers, or concatenated strings.
+    Plain = 0,
+    /// Pcodec.
+    Pco = 1,
+    /// Distinct strings, and one index into them per value.
+    Dictionary = 2,
+}
+
+impl Encoding {
+    /// Every encoding.
+    pub const ALL: [Self; 3] = [Self::Plain, Self::Pco, Self::Dictionary];
+
+    /// The byte that stands for this encoding on disk.
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// The encoding a stored byte stands for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodingError::UnknownEncoding`] for any other byte.
+    pub fn from_tag(tag: u8) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|e| e.tag() == tag)
+            .ok_or(EncodingError::UnknownEncoding(tag))
+    }
+}
+
+impl std::fmt::Display for Encoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Plain => "plain",
+            Self::Pco => "pco",
+            Self::Dictionary => "dictionary",
+        })
+    }
+}
+
+/// An encoded column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// How to read `bytes`.
+    pub encoding: Encoding,
+    /// The encoded values.
+    pub bytes: Vec<u8>,
+}
+
+fn saves_enough(encoded: usize, plain: usize) -> bool {
+    encoded * 100 < plain * (100 - MIN_SAVING_PERCENT)
+}
+
+/// Refuse to encode a block no reader would accept.
+fn check_len(values: usize) -> Result<()> {
+    if values == 0 || values > MAX_BLOCK_VALUES {
+        return Err(EncodingError::BlockSize(values));
+    }
+    Ok(())
+}
+
+fn corrupt(detail: impl Into<String>) -> EncodingError {
+    EncodingError::Corrupt(detail.into())
+}
+
+/// Append `part` behind its length, for a block made of several.
+fn push_part(out: &mut Vec<u8>, part: &[u8]) -> Result<()> {
+    let len = u32::try_from(part.len()).map_err(|_| EncodingError::BlockSize(part.len()))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(part);
+    Ok(())
+}
+
+/// Split off what [`push_part`] appended.
+fn take_part(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (len, rest) = take_u32(bytes)?;
+    rest.split_at_checked(len as usize)
+        .ok_or_else(|| corrupt("a part runs past the end of its block"))
+}
+
+fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8])> {
+    let (head, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| corrupt("a block ends inside a length"))?;
+    Ok((u32::from_le_bytes(*head), rest))
+}

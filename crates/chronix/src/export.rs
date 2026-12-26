@@ -281,7 +281,7 @@ mod tests {
         assert!(write_parquet(Vec::<Result<RecordBatch>>::new(), &path, &config).is_err());
     }
 
-    /// hems #4: tag columns must be dictionary-encoded so a fleet upload of a
+    /// Tag columns must be dictionary-encoded so a fleet upload of a
     /// time window stays small.
     #[test]
     fn tag_columns_are_dictionary_encoded() {
@@ -332,7 +332,7 @@ mod tests {
         );
     }
 
-    /// hems #4: a size-bounded export must come back short and say so rather
+    /// A size-bounded export must come back short and say so rather
     /// than filling the device.
     #[test]
     fn size_bound_truncates_and_reports() {

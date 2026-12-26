@@ -72,3 +72,6 @@ sdks/python/build/
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/
+
+# Written by the README example
+/chronix-data/

@@ -71,7 +71,7 @@ protocol uses the `d` suffix: `meter,device=main z1nb_q=1234.5678d`.
 A decimal column stores a fixed number of fractional digits, set when the
 column is created; a value needing more is refused rather than rounded.
 Declare it first when the first value might not carry the digits you mean to
-keep — see [Data Model](https://hupe1980.github.io/chronix/docs/data-model/#exact-decimals-for-money-and-meters).
+keep — see [Data Model](https://hupe1980.github.io/chronix/reference/data-model/#exact-decimals-for-money-and-meters).
 
 ## Line Protocol Writes
 
@@ -101,9 +101,10 @@ labels = await client.prom_labels()
 values = await client.prom_label_values("host")
 ```
 
-## Arrow Flight SQL (Zero-Copy)
+## Arrow Flight SQL
 
-For high-throughput analytical queries, use Arrow Flight SQL via ADBC:
+For large results, read Arrow tables through ADBC,
+which the client installs:
 
 ```python
 import adbc_driver_flightsql.dbapi

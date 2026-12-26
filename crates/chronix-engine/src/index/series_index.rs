@@ -1,36 +1,18 @@
-//! Per-segment series index — the distinct series a segment holds,
-//! persisted beside it as `<segment>.series`.
+//! The series a segment holds, stored beside it as `<segment>.series`.
 //!
-//! Three things are derived from it at open, and none of them needs the
-//! segment itself to be decoded:
+//! Opening a database reads these files and not the segments. From them come
+//! each segment's series bloom filter, the inverted tag index, and the set of
+//! all series, against which the cardinality limit is enforced.
 //!
-//! - the segment's series bloom filter (rebuilt in memory — a few
-//!   milliseconds for a million keys, so it is not stored);
-//! - the inverted tag index, from the keys' tag pairs;
-//! - the exact set of series the database holds, which is what the
-//!   cardinality budget is enforced against.
+//! Format: `CHXI`, one version byte, a CRC-32C of the body, and the body: an
+//! LZ4 block of a postcard record with the segment's [`SegmentStamp`] and its
+//! series. The stamp binds the file to *its* segment: next to another segment
+//! of the same name, its bloom filter would hide rows that are there.
 //!
-//! Before this sidecar existed the tag index was rebuilt by decoding every
-//! row of every segment at open — O(all data on disk), materialised one
-//! whole segment at a time — and the series set was rebuilt from whatever
-//! the active WAL file happened to contain, so the cardinality limit reset
-//! at every restart.
-//!
-//! Format: `CXSI`, one version byte, a CRC-32C of the body, and the body —
-//! an LZ4 block (size-prepended) of a postcard-encoded record holding the
-//! segment's [`SegmentStamp`] and the key list. A sidecar that is missing,
-//! fails its checks, or carries another segment's stamp is rebuilt from the
-//! segment's tag columns by the caller; it is derived data, never the
-//! source of truth.
-//!
-//! The stamp is what binds a sidecar to *its* segment. Without it a sidecar
-//! left beside a different file of the same name — a warm-tier copy, a
-//! restored backup — passed every check, and the bloom rebuilt from it then
-//! pruned the segment for series the segment did hold: silently missing
-//! rows, the one failure a derived index must never produce.
+//! The file is derived data. One that is missing, damaged, or carries another
+//! stamp is rebuilt from the segment.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,8 +24,9 @@ use crate::index::error::IndexError;
 
 /// File extension of the sidecar.
 pub const EXTENSION: &str = "series";
-const MAGIC: &[u8; 4] = b"CXSI";
-/// Sidecar format version — 1, the first that ships.
+/// First bytes of a sidecar.
+pub const MAGIC: &[u8; 4] = b"CHXI";
+/// Sidecar format version.
 const VERSION: u8 = crate::format::SERIES_INDEX_FORMAT_VERSION;
 /// False-positive rate of the bloom filter rebuilt from the index.
 const BLOOM_FPR: f64 = 0.01;
@@ -96,7 +79,7 @@ impl SegmentStamp {
         let mut buf = [0u8; crate::segment::header::HEADER_SIZE];
         let mut file = std::fs::File::open(segment_path)?;
         file.read_exact(&mut buf)?;
-        // A header from another format generation is a version mismatch,
+        // A header of another format version is a version mismatch,
         // not corruption — the rule `crate::format` exists for. Mapping every
         // header error to `Corrupt` sent an operator who had just upgraded
         // looking for a failing disk.
@@ -122,6 +105,10 @@ pub fn sidecar_path(segment_path: &Path) -> PathBuf {
 }
 
 /// Write the sidecar for `segment_path`, atomically, bound to `stamp`.
+///
+/// It is not synced. The segment holds the same series, so a sidecar that a
+/// power cut damages is found by its checksum and rebuilt, which costs less
+/// than a disk sync on every flush.
 ///
 /// # Errors
 ///
@@ -154,11 +141,7 @@ pub fn write(
 
     let path = sidecar_path(segment_path);
     let tmp = path.with_extension("series.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&buf)?;
-        file.sync_all()?;
-    }
+    std::fs::write(&tmp, &buf)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
 }
@@ -172,6 +155,11 @@ pub fn write(
 /// version, or stamped for a different segment.
 pub fn read(segment_path: &Path, expected: SegmentStamp) -> Result<Vec<SeriesKey>, IndexError> {
     let data = std::fs::read(sidecar_path(segment_path))?;
+    if data.get(..4).is_some_and(crate::format::is_older) {
+        return Err(IndexError::UnsupportedVersion {
+            detail: crate::format::older_layout("this segment's `.series` sidecar"),
+        });
+    }
     if data.len() < 9 || &data[..4] != MAGIC {
         return Err(IndexError::Corrupt {
             detail: "series index: bad magic".into(),
@@ -183,7 +171,7 @@ pub fn read(segment_path: &Path, expected: SegmentStamp) -> Result<Vec<SeriesKey
         u64::from(VERSION),
     ) {
         // Deliberately not `Corrupt`: the bytes are intact and the reader is
-        // from another generation. Reporting it as corruption sends an
+        // for another version. Reporting it as corruption sends an
         // operator to a restore when the fix is to match the versions up.
         return Err(IndexError::UnsupportedVersion { detail });
     }
@@ -323,15 +311,12 @@ mod tests {
         // A real header on disk, so `remove_series` can read the stamp.
         let header = crate::segment::header::SegmentHeader {
             version: crate::segment::header::VERSION,
-            flags: 0,
             created_at: 10,
             min_timestamp: 0,
             max_timestamp: 0,
             row_count: 2,
             column_count: 2,
             series_count: 2,
-            compression: 2,
-            sort_order: 1,
         };
         std::fs::write(&seg, header.to_bytes()).unwrap();
         assert_eq!(SegmentStamp::read(&seg).unwrap(), stamp);

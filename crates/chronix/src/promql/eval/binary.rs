@@ -10,6 +10,7 @@ use crate::promql::ast::{
     BinaryOp, Expr, PromQLValue, Series, VectorMatching, VectorMatchingCardinality,
 };
 
+use super::value::{Value, without_name};
 use super::{EvalError, PromQLEvaluator, QueryParams};
 
 // ── PromQLEvaluator method ─────────────────────────────────────────────
@@ -32,249 +33,20 @@ impl PromQLEvaluator {
                 let (result, _) = apply_binary_op(op, a, b, bool_mod);
                 Ok(PromQLValue::Scalar(result))
             }
-            (PromQLValue::Vector(series), PromQLValue::Scalar(s)) => {
-                // Prometheus drops __name__ for arithmetic and comparison-with-bool
-                let drop_name = op.is_arithmetic() || (op.is_comparison() && bool_mod);
-                let result: Vec<_> = series
-                    .into_iter()
-                    .map(|mut ser| {
-                        if drop_name {
-                            ser.labels.retain(|(k, _)| k != "__name__");
-                        }
-                        ser.samples.retain_mut(|sample| {
-                            let (val, keep) = apply_binary_op(op, sample.value, s, bool_mod);
-                            sample.value = val;
-                            keep
-                        });
-                        ser
-                    })
-                    // Drop series where all samples were filtered out by comparison
-                    .filter(|ser| !ser.samples.is_empty())
-                    .collect();
-                Ok(PromQLValue::Vector(result))
-            }
-            (PromQLValue::Scalar(s), PromQLValue::Vector(series)) => {
-                let drop_name = op.is_arithmetic() || (op.is_comparison() && bool_mod);
-                // A comparison **filters** the vector, and what survives keeps
-                // the *vector element's* value — whichever side the scalar was
-                // written on. `apply_binary_op` returns its left operand, which
-                // is the scalar here, so `2 < some_metric` answered `2` for
-                // every series instead of the metric's own value. Prometheus
-                // does this explicitly for the same reason
-                // (`engine.go`, `VectorscalarBinop`): "we want to always keep
-                // the vector element value as the output value".
-                let keep_vector_value = op.is_comparison() && !bool_mod;
-                let result: Vec<_> = series
-                    .into_iter()
-                    .map(|mut ser| {
-                        if drop_name {
-                            ser.labels.retain(|(k, _)| k != "__name__");
-                        }
-                        ser.samples.retain_mut(|sample| {
-                            let original = sample.value;
-                            let (val, keep) = apply_binary_op(op, s, original, bool_mod);
-                            sample.value = if keep_vector_value { original } else { val };
-                            keep
-                        });
-                        ser
-                    })
-                    .filter(|ser| !ser.samples.is_empty())
-                    .collect();
-                Ok(PromQLValue::Vector(result))
-            }
+            (PromQLValue::Vector(series), PromQLValue::Scalar(s)) => Ok(PromQLValue::Vector(
+                vector_scalar(op, &series, s, false, bool_mod, params.time),
+            )),
+            (PromQLValue::Scalar(s), PromQLValue::Vector(series)) => Ok(PromQLValue::Vector(
+                vector_scalar(op, &series, s, true, bool_mod, params.time),
+            )),
             (PromQLValue::Vector(left), PromQLValue::Vector(right)) => {
-                // Set operators need special handling
                 if op.is_set_operator() {
                     return Ok(PromQLValue::Vector(apply_set_op(
                         op, &left, &right, matching,
                     )));
                 }
-
-                let card = matching.map(|m| m.card);
-                let is_one_to_many = card == Some(VectorMatchingCardinality::OneToMany);
-
-                let mut result = Vec::new();
-                let mut used_right: HashSet<usize> = HashSet::new();
-                let drop_name = op.is_arithmetic() || (op.is_comparison() && bool_mod);
-
-                if is_one_to_many {
-                    // group_right: iterate RIGHT as many-side, LEFT as one-side.
-                    // Hash-based O(N+M) matching rather than O(N×M).
-                    let left_index = build_matching_index(&left, matching);
-                    for rs in &right {
-                        let sig = matching_signature(&rs.labels, matching);
-                        let left_matches = match left_index.get(&sig) {
-                            Some(indices) => indices.as_slice(),
-                            None => continue,
-                        };
-                        let mut matched_left: Option<usize> = None;
-                        for &li in left_matches {
-                            let ls = &left[li];
-                            if let Some(prev) = matched_left
-                                && prev != li
-                            {
-                                return Err(EvalError(
-                                        "many-to-many matching not allowed: matching labels must be unique on one side".into(),
-                                    ));
-                            }
-                            matched_left = Some(li);
-                            let mut merged = rs.clone();
-                            if drop_name {
-                                merged.labels.retain(|(k, _)| k != "__name__");
-                            }
-                            // No on()/ignoring() pruning here: with
-                            // group_right the "many" side keeps its full label
-                            // set (see `prune_matching_labels`).
-                            let lv = ls.samples.first().map_or(f64::NAN, |s| s.value);
-                            merged.samples.retain_mut(|sample| {
-                                let (val, keep) = apply_binary_op(op, lv, sample.value, bool_mod);
-                                sample.value = val;
-                                keep
-                            });
-
-                            // Copy extra labels from the "one" side (left)
-                            if let Some(m) = matching {
-                                for inc in &m.include {
-                                    if let Some((_, v)) = ls.labels.iter().find(|(k, _)| k == inc) {
-                                        if let Some(pos) =
-                                            merged.labels.iter().position(|(k, _)| k == inc)
-                                        {
-                                            merged.labels[pos].1 = v.clone();
-                                        } else {
-                                            merged.labels.push((inc.clone(), v.clone()));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if merged.samples.is_empty() {
-                                // one-to-many: don't consume left
-                                continue;
-                            }
-                            result.push(merged);
-                            // Don't break — many right can match one left
-                        }
-                    }
-                } else {
-                    // group_left or one-to-one: iterate LEFT as base.
-                    // Hash-based O(N+M) matching rather than O(N×M).
-                    let is_many = card == Some(VectorMatchingCardinality::ManyToOne);
-                    let right_index = build_matching_index(&right, matching);
-                    if is_many {
-                        // `group_left` makes the **right** side the "one" side,
-                        // and a duplicate there is many-to-many — which
-                        // Prometheus refuses rather than expanding into a cross
-                        // product. Only the one-to-one case was checked, so
-                        // `a * on(host) group_left(dc) info` with two `info`
-                        // series per host silently returned two results per
-                        // left series, each with a different `dc`. That reads
-                        // as a plausible answer and is not one.
-                        //
-                        // `group_right` had the equivalent check already; this
-                        // is the missing half of the pair.
-                        if let Some(sig) = right_index
-                            .iter()
-                            .find(|(_, idx)| idx.len() > 1)
-                            .map(|(sig, _)| sig.clone())
-                        {
-                            return Err(EvalError(format!(
-                                "found duplicate series for the match group {} on the right \
-                                 hand-side of the operation: many-to-many matching not allowed, \
-                                 matching labels must be unique on one side",
-                                describe_signature(&sig)
-                            )));
-                        }
-                    }
-                    if !is_many {
-                        // One-to-one requires the match group to identify at
-                        // most one series on each side. Silently taking the
-                        // first and dropping the rest turns a query the user
-                        // wrote wrong into a plausible answer — Prometheus
-                        // makes it an error and names the side at fault.
-                        if let Some(sig) = right_index
-                            .iter()
-                            .find(|(_, idx)| idx.len() > 1)
-                            .map(|(sig, _)| sig.clone())
-                        {
-                            return Err(EvalError(format!(
-                                "found duplicate series on the right hand side of the operation: \
-                                 many-to-one matching must be explicit (group_left/group_right); \
-                                 match group {}",
-                                describe_signature(&sig)
-                            )));
-                        }
-                        let left_index = build_matching_index(&left, matching);
-                        if let Some(sig) = left_index
-                            .iter()
-                            .find(|(sig, idx)| idx.len() > 1 && right_index.contains_key(*sig))
-                            .map(|(sig, _)| sig.clone())
-                        {
-                            return Err(EvalError(format!(
-                                "found duplicate series on the left hand side of the operation: \
-                                 many-to-one matching must be explicit (group_left/group_right); \
-                                 match group {}",
-                                describe_signature(&sig)
-                            )));
-                        }
-                    }
-                    for ls in &left {
-                        let sig = matching_signature(&ls.labels, matching);
-                        let right_matches = match right_index.get(&sig) {
-                            Some(indices) => indices.as_slice(),
-                            None => continue,
-                        };
-                        for &ri in right_matches {
-                            if !is_many && used_right.contains(&ri) {
-                                continue;
-                            }
-                            let rs = &right[ri];
-                            let mut merged = ls.clone();
-                            if drop_name {
-                                merged.labels.retain(|(k, _)| k != "__name__");
-                            }
-                            if !is_many {
-                                prune_matching_labels(&mut merged.labels, matching);
-                            }
-                            let rv = rs.samples.first().map_or(f64::NAN, |s| s.value);
-                            merged.samples.retain_mut(|sample| {
-                                let (val, keep) = apply_binary_op(op, sample.value, rv, bool_mod);
-                                sample.value = val;
-                                keep
-                            });
-
-                            // For group_left, copy extra labels from the "one" side (right)
-                            if let Some(m) = matching
-                                && m.card == VectorMatchingCardinality::ManyToOne
-                            {
-                                for inc in &m.include {
-                                    if let Some((_, v)) = rs.labels.iter().find(|(k, _)| k == inc) {
-                                        if let Some(pos) =
-                                            merged.labels.iter().position(|(k, _)| k == inc)
-                                        {
-                                            merged.labels[pos].1 = v.clone();
-                                        } else {
-                                            merged.labels.push((inc.clone(), v.clone()));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if merged.samples.is_empty() {
-                                used_right.insert(ri);
-                                if !is_many {
-                                    break;
-                                }
-                                continue;
-                            }
-                            result.push(merged);
-                            used_right.insert(ri);
-                            if !is_many {
-                                break; // one-to-one: only first match
-                            }
-                        }
-                    }
-                }
-                Ok(PromQLValue::Vector(result))
+                vector_vector(op, &left, &right, bool_mod, matching, params.time)
+                    .map(PromQLValue::Vector)
             }
             _ => Err(EvalError("unsupported binary operation types".into())),
         }
@@ -282,6 +54,163 @@ impl PromQLEvaluator {
 }
 
 // ── Free functions ─────────────────────────────────────────────────────
+
+/// Whether the result is a new value rather than a filtered sample.
+fn drops_name(op: BinaryOp, bool_mod: bool) -> bool {
+    op.is_arithmetic() || (op.is_comparison() && bool_mod)
+}
+
+/// `l op r` for one pair of values; `None` when a comparison filters it out
+/// or the operation is not defined for a distribution.
+fn apply(op: BinaryOp, l: &Value, r: &Value, bool_mod: bool) -> Option<Value> {
+    match (l, r) {
+        (Value::Float(a), Value::Float(b)) => {
+            let (value, keep) = apply_binary_op(op, *a, *b, bool_mod);
+            keep.then_some(Value::Float(value))
+        }
+        (Value::Histogram(a), Value::Histogram(b)) => {
+            let mut out = a.clone();
+            match op {
+                BinaryOp::Add => out.merge(b).ok()?,
+                BinaryOp::Sub => out.subtract(b).ok()?,
+                BinaryOp::Eql | BinaryOp::Neq => {
+                    let holds = (a == b) == (op == BinaryOp::Eql);
+                    if bool_mod {
+                        return Some(Value::Float(f64::from(u8::from(holds))));
+                    }
+                    return holds.then_some(Value::Histogram(out));
+                }
+                _ => return None,
+            }
+            Some(Value::Histogram(out))
+        }
+        (Value::Histogram(h), Value::Float(f)) | (Value::Float(f), Value::Histogram(h)) => {
+            let factor = match op {
+                BinaryOp::Mul => *f,
+                BinaryOp::Div if matches!(l, Value::Histogram(_)) => 1.0 / f,
+                _ => return None,
+            };
+            let mut out = h.clone();
+            out.scale(factor);
+            Some(Value::Histogram(out))
+        }
+    }
+}
+
+/// A vector against a scalar, which stands on the left if `scalar_left`.
+///
+/// A comparison filters the vector, so what survives keeps the vector
+/// element's value whichever side the scalar was written on.
+fn vector_scalar(
+    op: BinaryOp,
+    series: &[Series],
+    scalar: f64,
+    scalar_left: bool,
+    bool_mod: bool,
+    at: i64,
+) -> Vec<Series> {
+    let scalar = Value::Float(scalar);
+    let filters = op.is_comparison() && !bool_mod;
+    series
+        .iter()
+        .filter_map(|s| {
+            let element = Value::of(s)?;
+            let result = if scalar_left {
+                apply(op, &scalar, &element, bool_mod)?
+            } else {
+                apply(op, &element, &scalar, bool_mod)?
+            };
+            let labels = if drops_name(op, bool_mod) {
+                without_name(&s.labels)
+            } else {
+                s.labels.clone()
+            };
+            Some(if filters { element } else { result }.into_series(labels, at))
+        })
+        .collect()
+}
+
+/// A vector against a vector, matched on their label signatures.
+///
+/// One side is the "one" side: each match group may hold one series there.
+/// That is the right side, or the left under `group_right`.
+fn vector_vector(
+    op: BinaryOp,
+    left: &[Series],
+    right: &[Series],
+    bool_mod: bool,
+    matching: Option<&VectorMatching>,
+    at: i64,
+) -> Result<Vec<Series>, EvalError> {
+    let card = matching.map_or(VectorMatchingCardinality::OneToOne, |m| m.card);
+    let one_is_left = card == VectorMatchingCardinality::OneToMany;
+    let grouped = card != VectorMatchingCardinality::OneToOne;
+    let (one, many, one_name) = if one_is_left {
+        (left, right, "left")
+    } else {
+        (right, left, "right")
+    };
+
+    let mut index: HashMap<String, &Series> = HashMap::with_capacity(one.len());
+    for s in one {
+        let sig = matching_signature(&s.labels, matching);
+        if index.contains_key(&sig) {
+            let group = describe_signature(&sig);
+            return Err(EvalError(if grouped {
+                format!(
+                    "found duplicate series for the match group {group} on the {one_name} \
+                     hand-side of the operation: many-to-many matching not allowed, matching \
+                     labels must be unique on one side"
+                )
+            } else {
+                format!(
+                    "found duplicate series on the {one_name} hand side of the operation: \
+                     many-to-one matching must be explicit (group_left/group_right); match \
+                     group {group}"
+                )
+            }));
+        }
+        index.insert(sig, s);
+    }
+
+    let mut result = Vec::new();
+    let mut matched: HashSet<String> = HashSet::new();
+    for m in many {
+        let sig = matching_signature(&m.labels, matching);
+        let Some(o) = index.get(&sig) else { continue };
+        if !grouped && !matched.insert(sig.clone()) {
+            return Err(EvalError(format!(
+                "found duplicate series on the left hand side of the operation: many-to-one \
+                 matching must be explicit (group_left/group_right); match group {}",
+                describe_signature(&sig)
+            )));
+        }
+        let (l, r) = if one_is_left { (*o, m) } else { (m, *o) };
+        let (Some(l), Some(r)) = (Value::of(l), Value::of(r)) else {
+            continue;
+        };
+        let Some(value) = apply(op, &l, &r, bool_mod) else {
+            continue;
+        };
+        let mut labels = if drops_name(op, bool_mod) {
+            without_name(&m.labels)
+        } else {
+            m.labels.clone()
+        };
+        if !grouped {
+            prune_matching_labels(&mut labels, matching);
+        }
+        // A label named in `group_left(…)` comes from the "one" side, and one
+        // that side lacks is absent from the result.
+        for name in matching.iter().flat_map(|m| &m.include) {
+            labels.retain(|(k, _)| k != name);
+            labels.extend(o.labels.iter().find(|(k, _)| k == name).cloned());
+        }
+        labels.sort();
+        result.push(value.into_series(labels, at));
+    }
+    Ok(result)
+}
 
 /// Applies a binary operation and returns `(result_value, keep)`.
 ///
@@ -353,14 +282,6 @@ pub(crate) fn apply_binary_op(op: BinaryOp, a: f64, b: f64, bool_mod: bool) -> (
             (a, true)
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn labels_match(a: &[(String, String)], b: &[(String, String)]) -> bool {
-    // Match on all labels except __name__
-    let a_filtered: Vec<_> = a.iter().filter(|(k, _)| k != "__name__").collect();
-    let b_filtered: Vec<_> = b.iter().filter(|(k, _)| k != "__name__").collect();
-    a_filtered == b_filtered
 }
 
 #[cfg(test)]
@@ -557,13 +478,13 @@ mod tests {
             ("__name__".into(), "b".into()),
             ("host".into(), "srv1".into()),
         ];
-        assert!(labels_match(&a, &b)); // __name__ excluded
+        assert!(labels_match_with_matching(&a, &b, None)); // __name__ excluded
 
         let c = vec![
             ("__name__".into(), "c".into()),
             ("host".into(), "srv2".into()),
         ];
-        assert!(!labels_match(&a, &c));
+        assert!(!labels_match_with_matching(&a, &c, None));
     }
 
     #[test]
@@ -579,7 +500,7 @@ mod tests {
             ("region".into(), "eu".into()),
         ];
         // Without matching: different "region" → no match
-        assert!(!labels_match(&a, &b));
+        assert!(!labels_match_with_matching(&a, &b, None));
 
         // With on(host): only compare "host" → match
         let matching = VectorMatching {

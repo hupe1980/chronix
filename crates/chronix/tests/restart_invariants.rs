@@ -388,6 +388,8 @@ fn orphaned_segment_files_are_removed_at_open() {
             .unwrap();
         orphan = shard_dir.join("seg_orphan.csx");
         std::fs::copy(&real, &orphan).unwrap();
+        std::fs::copy(&real, shard_dir.join("seg_cut.csx.tmp")).unwrap();
+        std::fs::copy(&real, shard_dir.join("seg_cut.series.tmp")).unwrap();
         std::fs::copy(
             real.with_extension("series"),
             orphan.with_extension("series"),
@@ -398,6 +400,8 @@ fn orphaned_segment_files_are_removed_at_open() {
     let db = Chronix::open(cfg()).unwrap();
     assert!(!orphan.exists(), "the orphaned segment was not removed");
     assert!(!orphan.with_extension("series").exists());
+    let staged = |name| orphan.with_file_name(name).exists();
+    assert!(!staged("seg_cut.csx.tmp") && !staged("seg_cut.series.tmp"));
     assert_eq!(count_rows(&db, "m"), 1);
     db.close().unwrap();
 }
@@ -537,6 +541,7 @@ fn a_corrupt_catalog_refuses_to_open_and_deletes_nothing() {
         use std::io::Write;
         let wal = dir.path().join("catalog").join("manifest.wal");
         let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        f.write_all(b"CXML\x01\0\0\0").unwrap();
         f.write_all(&64u32.to_le_bytes()).unwrap();
         f.write_all(b"fragment").unwrap();
         // A record the scanner will find: length, payload, matching CRC.

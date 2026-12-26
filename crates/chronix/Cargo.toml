@@ -35,7 +35,7 @@ analytics = ["dep:chronix-analytics"]
 ## cuts a small consumer's clean debug build from 227 s to 131 s; an unused SQL engine
 ## adds only 0.34 MiB to a stripped binary. Writes, PromQL, rollups and analytics work
 ## without it.
-sql = ["dep:datafusion", "analytics", "dep:futures", "dep:async-stream", "dep:async-trait"]
+sql = ["dep:datafusion", "analytics", "dep:tokio", "dep:futures", "dep:async-stream", "dep:async-trait"]
 
 ## Per-column AES-256-GCM, declared by `ChronixConfig::field_encryption`. On by
 ## default; costs nothing at run time when no column is declared.
@@ -50,8 +50,9 @@ streaming = ["dep:chronix-streaming"]
 security = ["dep:chronix-security"]
 
 ## The real-time pipeline: change data capture → triggers → delivery, with streaming
-## anomaly detection and continuous forecasting. Implies `streaming` and `security`.
-pipeline = ["streaming", "security", "dep:uuid"]
+## anomaly detection and continuous forecasting. Implies `analytics`, `streaming` and
+## `security`.
+pipeline = ["analytics", "streaming", "security", "dep:tokio", "dep:uuid"]
 
 ## `TryFrom` conversions between `chronix::Decimal` and `rust_decimal::Decimal`.
 rust_decimal = ["chronix-core/rust_decimal"]
@@ -85,7 +86,7 @@ thiserror.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 postcard.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 tracing.workspace = true
 metrics.workspace = true
 uuid = { workspace = true, optional = true }
@@ -103,6 +104,7 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
 proptest.workspace = true
 criterion = { workspace = true }
 
@@ -161,6 +163,14 @@ required-features = ["sql"]
 
 [[test]]
 name = "sql_scan_streaming"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_asof_join"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_first_last"
 required-features = ["sql"]
 
 [[test]]

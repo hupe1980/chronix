@@ -65,14 +65,6 @@ fn bench_cpu_exp_smooth(c: &mut Criterion) {
     });
 }
 
-fn bench_cpu_z_score(c: &mut Criterion) {
-    let engine = CpuEngine::default();
-    let data: Vec<f64> = (0..100_000).map(|i| (i as f64 * 0.01).sin()).collect();
-    c.bench_function("cpu_z_score_100K", |bench| {
-        bench.iter(|| engine.batch_z_score(black_box(&data)))
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Scale benchmarks (CPU baseline: 10K series × 10K points)
 // ---------------------------------------------------------------------------
@@ -96,25 +88,6 @@ fn bench_scale_cpu_exp_smooth(c: &mut Criterion) {
     });
 }
 
-/// Simulate batch Z-Score over many series (10K series × 10K points each).
-fn bench_scale_cpu_z_score(c: &mut Criterion) {
-    let series: Vec<Vec<f64>> = (0..10_000)
-        .map(|s| {
-            (0..10_000)
-                .map(|i| ((s * 10_000 + i) as f64 * 0.01).sin())
-                .collect()
-        })
-        .collect();
-    let engine = CpuEngine::default();
-    c.bench_function("scale_cpu_z_score_10Kx10K", |bench| {
-        bench.iter(|| {
-            for s in &series {
-                let _ = engine.batch_z_score(black_box(s));
-            }
-        })
-    });
-}
-
 criterion_group!(
     benches,
     bench_simd_sum,
@@ -125,9 +98,7 @@ criterion_group!(
     bench_cpu_difference,
     bench_cpu_autocorrelation,
     bench_cpu_exp_smooth,
-    bench_cpu_z_score,
     bench_scale_cpu_exp_smooth,
-    bench_scale_cpu_z_score,
 );
 
 criterion_main!(benches);

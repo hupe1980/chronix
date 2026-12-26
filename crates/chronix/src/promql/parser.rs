@@ -237,18 +237,23 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
-        if matches!(self.peek(), Token::Minus) {
-            self.advance();
-            let expr = self.parse_postfix()?;
-            return Ok(Expr::UnaryExpr {
+        let negate = match self.peek() {
+            Token::Minus => true,
+            Token::Plus => false,
+            _ => return self.parse_postfix(),
+        };
+        self.advance();
+        // A sign binds as tightly as `*`: looser than `^`, so `-a ^ 2` is
+        // `-(a ^ 2)`.
+        let expr = self.parse_binary_expr(BinaryOp::Pow.precedence())?;
+        Ok(if negate {
+            Expr::UnaryExpr {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
-            });
-        }
-        if matches!(self.peek(), Token::Plus) {
-            self.advance(); // unary plus is a no-op
-        }
-        self.parse_postfix()
+            }
+        } else {
+            expr
+        })
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {

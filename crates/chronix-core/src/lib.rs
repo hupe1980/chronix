@@ -35,15 +35,13 @@ pub mod wal_codec;
 
 pub use config::{
     AnalyticsConfig, Checkpoints, ChronixConfig, ChronixConfigBuilder, CompressionCodec,
-    FieldEncryption, FloatEncoding, FsyncPolicy, Parallelism, WalConfig,
+    FieldEncryption, FsyncPolicy, Parallelism, WalConfig,
 };
 pub use decimal::{
     DECIMAL_PRECISION, Decimal, DecimalError, MAX_DECIMAL_MANTISSA, MAX_DECIMAL_SCALE, pow10,
 };
 pub use error::{ChronixError, ConfigError, SchemaError, WalError};
-pub use schema::{
-    ColumnDef, ColumnRole, ColumnType, MeasurementSchema, SchemaAction, SchemaRegistry,
-};
+pub use schema::{ColumnDef, ColumnRole, ColumnType, MeasurementSchema, SchemaRegistry};
 pub use timebucket::{BucketParseError, BucketWidth, TimeBucket};
 pub use types::{
     FieldValue, Fields, KV_SEPARATOR, MAX_STRING_FIELD_LENGTH, NAMESPACE_TAG, NamespaceId,

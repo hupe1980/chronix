@@ -12,13 +12,13 @@
 //! | Correlation matrix | [`CrossCorrelationMatrix`] |
 //! | Anomaly detection | [`MahalanobisDetector`], [`IsolationForestDetector`], [`PcaAnomalyDetector`] |
 //! | Forecasting | [`MultiLinearRegression`], [`VarModel`] |
-//! | Derived series | [`ArithmeticExpr`], [`DerivedSeriesEngine`] |
+//! | Derived series | [`ArithmeticExpr`], [`LogReturnExpr`] |
 //! | Composite signals | [`CompositeSignalEngine`], [`CompositeSignalRule`] |
 //!
 //! ## Overview
 //!
 //! [`MultiSeriesContext`] aligns multiple time-series to a common time grid
-//! (via interpolation or forward-fill), producing a [`ColumnarMatrix`] that
+//! by linear interpolation, producing a [`ColumnarMatrix`] that
 //! feeds into correlation, anomaly detection, and forecasting APIs.
 //!
 //! All multivariate anomaly detectors implement [`MultivariateAnomalyDetector`]
@@ -48,10 +48,7 @@ pub use correlation::{
     CorrelationMethod, CrossCorrelationMatrix, KendallTau, LagCorrelation, PearsonCorrelation,
     RollingCorrelation, SpearmanCorrelation,
 };
-pub use derived::{
-    ArithOp, ArithmeticExpr, DerivedSeriesDefinition, DerivedSeriesEngine, DerivedSeriesExpr,
-    LazyDerivedSeries, LogReturnExpr, RollingStat, RollingStatExpr,
-};
+pub use derived::{ArithOp, ArithmeticExpr, DerivedSeriesExpr, LogReturnExpr};
 pub use error::MultivariateError;
 pub use mv_anomaly::{
     IsolationForestDetector, MahalanobisDetector, MultivariateAnomalyDetector,

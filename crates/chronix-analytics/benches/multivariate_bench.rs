@@ -3,9 +3,8 @@
 
 use chronix_analytics::multivariate::{
     AnalyticsResults, ColumnarMatrix, CompositeSignalEngine, CompositeSignalRule,
-    CrossCorrelationMatrix, DerivedSeriesDefinition, DerivedSeriesEngine, MahalanobisDetector,
-    MultiSeriesContext, MultivariateAnomalyDetector, MultivariateForecastModel, RollingCorrelation,
-    VarModel,
+    CrossCorrelationMatrix, MahalanobisDetector, MultiSeriesContext, MultivariateAnomalyDetector,
+    MultivariateForecastModel, RollingCorrelation, VarModel,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -73,66 +72,6 @@ fn bench_var_10x1k(c: &mut Criterion) {
     });
 }
 
-fn bench_derived_series_dag_5_100k(c: &mut Criterion) {
-    use chronix_analytics::multivariate::ArithOp;
-    use chronix_analytics::multivariate::ArithmeticExpr;
-
-    c.bench_function("derived_series_dag_5_100k", |b| {
-        b.iter(|| {
-            let mut ctx_clone = make_context(100_000, 3);
-            ctx_clone.matrix.series_ids = vec!["a".into(), "b".into(), "c".into()];
-            let engine = DerivedSeriesEngine::new(vec![
-                DerivedSeriesDefinition {
-                    name: "ab_sum".into(),
-                    expression: Box::new(ArithmeticExpr {
-                        left: "a".into(),
-                        right: "b".into(),
-                        op: ArithOp::Add,
-                    }),
-                    dependencies: vec!["a".into(), "b".into()],
-                },
-                DerivedSeriesDefinition {
-                    name: "bc_diff".into(),
-                    expression: Box::new(ArithmeticExpr {
-                        left: "b".into(),
-                        right: "c".into(),
-                        op: ArithOp::Sub,
-                    }),
-                    dependencies: vec!["b".into(), "c".into()],
-                },
-                DerivedSeriesDefinition {
-                    name: "ab_bc_product".into(),
-                    expression: Box::new(ArithmeticExpr {
-                        left: "ab_sum".into(),
-                        right: "bc_diff".into(),
-                        op: ArithOp::Mul,
-                    }),
-                    dependencies: vec!["ab_sum".into(), "bc_diff".into()],
-                },
-                DerivedSeriesDefinition {
-                    name: "a_times_c".into(),
-                    expression: Box::new(ArithmeticExpr {
-                        left: "a".into(),
-                        right: "c".into(),
-                        op: ArithOp::Mul,
-                    }),
-                    dependencies: vec!["a".into(), "c".into()],
-                },
-                DerivedSeriesDefinition {
-                    name: "final_ratio".into(),
-                    expression: Box::new(ArithmeticExpr {
-                        left: "ab_bc_product".into(),
-                        right: "a_times_c".into(),
-                        op: ArithOp::Div,
-                    }),
-                    dependencies: vec!["ab_bc_product".into(), "a_times_c".into()],
-                },
-            ]);
-            engine.evaluate(black_box(&mut ctx_clone)).unwrap()
-        })
-    });
-}
-
 fn bench_composite_signal_10_100k(c: &mut Criterion) {
     let ctx = make_context(100_000, 5);
     let analytics = AnalyticsResults::default();
@@ -170,7 +109,6 @@ criterion_group!(
     bench_cross_correlation_100,
     bench_mahalanobis_50x10k,
     bench_var_10x1k,
-    bench_derived_series_dag_5_100k,
     bench_composite_signal_10_100k,
 );
 criterion_main!(benches);

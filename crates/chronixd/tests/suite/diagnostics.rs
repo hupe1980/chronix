@@ -88,9 +88,6 @@ async fn server(multi_tenancy: bool, seeds: &[Seed]) -> (String, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config,

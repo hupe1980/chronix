@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::record_batch::RecordBatch;
 use parking_lot::RwLock;
 
 use chronix_core::types::{Point, ShardId, Timestamp};
@@ -222,27 +223,27 @@ impl ShardRouter {
             Arc::clone(&entry.controller)
         };
 
-        // A full frozen queue is not a reason to fail: it means earlier
-        // flushes failed, and draining it is exactly what this call is for.
-        match controller.freeze_and_swap() {
-            Ok(()) | Err(MemtableError::CapacityExceeded { .. }) => {}
-            Err(e) => return Err(e),
-        }
-        // Drain every frozen memtable, oldest first.
+        // Drain every frozen memtable, oldest first, then freeze again if the
+        // queue was too full to take the active one: this call flushes what
+        // was written before it, not just what was already frozen.
         let mut all = Vec::new();
-        while controller.frozen_count() > 0 {
-            match controller.flush_frozen_with(&mut register) {
-                Ok(results) => all.extend(results),
-                Err(MemtableError::NoFrozenMemtable) => continue,
-                Err(e) => {
-                    if all.is_empty() {
-                        return Err(e);
-                    }
-                    // Something landed; report it and let the caller retry
-                    // the rest. The unflushed memtables still cap the floor.
-                    tracing::warn!(shard = %shard_id, error = %e, "flush stopped early");
-                    return Ok(all);
+        loop {
+            let refused = match controller.freeze_and_swap() {
+                Ok(()) => false,
+                Err(MemtableError::CapacityExceeded { .. }) => true,
+                Err(e) => return Err(e),
+            };
+            while controller.frozen_count() > 0 {
+                match controller.flush_frozen_with(&mut register) {
+                    Ok(results) => all.extend(results),
+                    Err(MemtableError::NoFrozenMemtable) => {}
+                    // What landed is registered and stays; the caller learns
+                    // that the rest did not.
+                    Err(e) => return Err(e),
                 }
+            }
+            if !refused {
+                break;
             }
         }
         if all.is_empty() {
@@ -282,12 +283,18 @@ impl ShardRouter {
     /// Without this a long-running database accumulated one empty
     /// controller per hour of uptime, forever.
     pub fn retire_idle_shards(&self) {
-        let Some(active) = self.active_shard() else {
+        let Some(oldest_live) = self.oldest_live_shard() else {
             return;
         };
-        let oldest_live = active.0.saturating_sub(self.config.ooo_shard_tolerance);
         let mut shards = self.shards.write();
-        shards.retain(|id, entry| id.0 >= oldest_live || !entry.controller.is_idle());
+        shards.retain(|id, entry| *id >= oldest_live || !entry.controller.is_idle());
+    }
+
+    /// The oldest shard a live write can still land in.
+    #[must_use]
+    pub fn oldest_live_shard(&self) -> Option<ShardId> {
+        self.active_shard()
+            .map(|active| ShardId(active.0.saturating_sub(self.config.ooo_shard_tolerance)))
     }
 
     /// Every shard the router currently holds a memtable for.
@@ -349,20 +356,6 @@ impl ShardRouter {
             .sum()
     }
 
-    /// Heap bytes held by every memtable's string interner.
-    ///
-    /// Not included in [`total_memory`](Self::total_memory), which counts rows
-    /// and index entries. The interner grows with cardinality rather than with
-    /// row count, so it is worth its own number.
-    #[must_use]
-    pub fn total_interner_memory(&self) -> usize {
-        self.shards
-            .read()
-            .values()
-            .map(|e| e.controller.total_interner_memory())
-            .sum()
-    }
-
     /// The smallest WAL sequence number held by any memtable — active or
     /// frozen, in any shard — that is not yet in a registered segment.
     /// `None` when every memtable is empty.
@@ -401,33 +394,31 @@ impl ShardRouter {
         all_points
     }
 
-    /// Scan all points belonging to a specific measurement across all shards.
+    /// What every memtable holds of a measurement. See
+    /// [`FlushController::scan_measurement`].
     ///
-    /// Returns points sorted by timestamp for the given measurement,
-    /// filtered to `[min_ts, max_ts]`.
-    #[must_use]
+    /// # Errors
+    ///
+    /// Returns an error if a batch cannot be built.
     pub fn scan_measurement(
         &self,
         measurement: &str,
+        wanted: &dyn Fn(&chronix_core::SeriesKey) -> bool,
         min_ts: Timestamp,
         max_ts: Timestamp,
-    ) -> Vec<Point> {
-        // Snapshot controller Arcs under the lock, then release before scanning.
+    ) -> Result<Vec<RecordBatch>> {
+        // The lock is released before anything is scanned.
         let controllers: Vec<Arc<FlushController>> = self
             .shards
             .read()
             .values()
             .map(|e| Arc::clone(&e.controller))
             .collect();
-
-        let mut all_points = Vec::new();
-        for ctrl in &controllers {
-            all_points.extend(ctrl.scan_measurement(measurement, min_ts, max_ts));
+        let mut batches = Vec::new();
+        for controller in &controllers {
+            batches.extend(controller.scan_measurement(measurement, wanted, min_ts, max_ts)?);
         }
-
-        // Sort by timestamp
-        all_points.sort_by_key(Point::timestamp);
-        all_points
+        Ok(batches)
     }
 
     /// Map a timestamp to its shard ID.
@@ -516,6 +507,7 @@ impl ShardRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memtable::testing::rows;
     use std::collections::BTreeMap as StdBTreeMap;
 
     use crate::segment::writer::SegmentWriterConfig;
@@ -542,11 +534,10 @@ mod tests {
             shard_duration: Duration::from_secs(3600),
             ooo_shard_tolerance: 1,
             flush_config: FlushConfig {
-                flush_threshold: 64 * 1024 * 1024,
                 max_memory: 256 * 1024 * 1024,
                 segment_dir: dir.to_path_buf(),
                 segment_writer_config: SegmentWriterConfig {
-                    compress: false,
+                    compression_codec: chronix_core::CompressionCodec::None,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -674,54 +665,21 @@ mod tests {
     }
 
     #[test]
-    fn scan_measurement_across_shards() {
+    fn a_measurement_scan_covers_every_shard() {
         let dir = tempfile::tempdir().unwrap();
         let router = ShardRouter::new(test_router_config(dir.path()));
-
-        // Shard 0: cpu and mem points
-        router
-            .insert(&make_point_with_measurement("cpu", 100, 1.0))
-            .unwrap();
-        router
-            .insert(&make_point_with_measurement("mem", 200, 2.0))
-            .unwrap();
-        // Shard 1: cpu point
-        router
-            .insert(&make_point_with_measurement("cpu", NS_PER_HOUR + 100, 3.0))
-            .unwrap();
-
-        // Scan cpu across all shards
-        let cpu = router.scan_measurement("cpu", 0, i64::MAX);
-        assert_eq!(cpu.len(), 2);
-        assert!(cpu.iter().all(|p| p.series_key().measurement() == "cpu"));
-        assert!(cpu[0].timestamp() < cpu[1].timestamp()); // sorted
-
-        // Scan mem
-        let mem = router.scan_measurement("mem", 0, i64::MAX);
-        assert_eq!(mem.len(), 1);
-
-        // Scan non-existent
-        let none = router.scan_measurement("disk", 0, i64::MAX);
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn scan_measurement_respects_time_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let router = ShardRouter::new(test_router_config(dir.path()));
-
-        router
-            .insert(&make_point_with_measurement("cpu", 100, 1.0))
-            .unwrap();
-        router
-            .insert(&make_point_with_measurement("cpu", 200, 2.0))
-            .unwrap();
-        router
-            .insert(&make_point_with_measurement("cpu", 300, 3.0))
-            .unwrap();
-
-        let result = router.scan_measurement("cpu", 150, 250);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].timestamp(), 200);
+        for (measurement, time) in [("cpu", 100), ("mem", 200), ("cpu", NS_PER_HOUR + 100)] {
+            router
+                .insert(&make_point_with_measurement(measurement, time, 1.0))
+                .unwrap();
+        }
+        let times = |measurement, to| {
+            let found = router.scan_measurement(measurement, &|_| true, 0, to);
+            let times: Vec<i64> = rows(&found.unwrap()).into_iter().map(|r| r.1).collect();
+            times
+        };
+        assert_eq!(times("cpu", i64::MAX), [100, NS_PER_HOUR + 100]);
+        assert_eq!(times("cpu", 150), [100]);
+        assert_eq!(times("disk", i64::MAX), [0_i64; 0]);
     }
 }

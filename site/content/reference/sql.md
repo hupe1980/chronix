@@ -81,30 +81,7 @@ does not exist in every month, and is refused rather than clamped.
 The long spellings work too, with or without the space: `'1 hour'`,
 `'15 minutes'`, `'3 months'`. A bare `'M'` is refused rather than guessed at.
 
-The time column is `_time` — the same name the schema endpoint, an Arrow
-batch and a `.csx` segment use, so what you read back is what you type. It
-compares against an epoch-nanosecond integer, an RFC 3339 string and `now()`
-alike, so the numbers the write API gave you work unchanged:
-
-```sql
-SELECT * FROM cpu WHERE _time >= 1700000000000000000 LIMIT 10;
-```
-
-`SHOW TABLES` lists your measurements, `SHOW COLUMNS FROM cpu` their
-columns, and `EXPLAIN` tells you whether a time filter actually narrowed the
-scan — the difference between reading three segments and reading all of
-them:
-
-```sql
-EXPLAIN SELECT * FROM cpu WHERE _time >= 1700000000000000000;
-```
-
-```text
-ChronixExec: measurement=cpu, time=[1700000000000000000..9223372036854775807], filters=0, limit=None
-```
-
 ## Forecasting functions
-
 
 `forecast` is an **aggregate** function returning a `LIST(DOUBLE)` of
 predicted values. A forecast is not a property of any existing row — it is
@@ -126,14 +103,12 @@ series.
 
 The SQL model is simple exponential smoothing — the right default for a metric
 with no declared seasonality. Choosing a model needs orders, a period and a
-seasonal flag, which belong in typed arguments rather than a JSON string, so it
-is a Rust-API job (below).
+seasonal flag, so it is done [from Rust](@/guides/forecast-and-detect.md#automatic-model-selection).
 
 `multivariate_forecast(target, predictor, _time, horizon)` has the same shape
 and returns a regression forecast of `target`.
 
 ## Anomaly functions
-
 
 `anomaly_score(value, threshold)` is a **window** function. It takes each
 point's Z-score against the mean and standard deviation of its *partition* and
@@ -157,15 +132,13 @@ required: a window function without an `OVER` clause fails to plan.
 The other detectors (MAD, IQR, CUSUM, forecast-residual, dynamic threshold)
 are Rust-API types, because each carries its own configuration.
 
-## Custom SQL Functions
-
-Registered as DataFusion UDFs/UDAFs:
+## All functions
 
 | Function | Type | Description |
 |----------|------|-------------|
 | `time_bucket(width, timestamp [, timezone [, origin]])` | UDF | Bucket timestamps. Sub-day widths are a fixed span; `d`/`w`/`mo`/`y` follow the calendar of `timezone`. `origin` moves the boundary — a day that starts at 06:00, a month that starts on the 15th |
-| `first(field, timestamp)` | UDAF | First value ordered by timestamp |
-| `last(field, timestamp)` | UDAF | Last value ordered by timestamp |
+| `first(field, timestamp)` | UDAF | The value at the earliest timestamp that has one |
+| `last(field, timestamp)` | UDAF | The value at the latest timestamp that has one |
 | `rate(field, timestamp)` | UDAF | Per-second rate of change |
 | `irate(field, timestamp)` | UDAF | Instantaneous rate (last two points) |
 | `forecast(field, timestamp, horizon)` | UDAF | `LIST(DOUBLE)` of predicted values |
@@ -178,20 +151,18 @@ series, and a scalar UDF is handed one `RecordBatch` with neither ordering nor
 partitioning. See
 [Analytics & Streaming](@/explanation/streaming-and-triggers.md#sql-interface).
 
-### Runtime UDF Registration
+### Add your own
 
-Custom scalar and aggregate UDFs can be registered at runtime via the `Chronix`
-API and are automatically available in all subsequent SQL queries:
+An embedded program can register scalar and aggregate functions, and every later query sees them:
 
 ```rust
 db.register_udf(Arc::new(my_scalar_udf));
 db.register_udaf(Arc::new(my_aggregate_udaf));
 ```
 
-Runtime-registered UDFs are included when `create_session_context()` builds a
-new DataFusion session, alongside the built-in functions above.
+### Nulls
 
-**Null handling:** every function respects Arrow's null bitmap. A NULL is a
+Every function respects Arrow's null bitmap. A NULL is a
 **missing sample, not a missing row**: it is excluded from every statistic,
 and a row still gets an answer wherever that answer can be computed from
 samples that do exist. Two groups follow from that:
@@ -214,7 +185,7 @@ the rows that had no sample. Constant arguments (`window`, `period`, `alpha`,
 
 ## Window Functions
 
-All standard SQL window functions are supported via DataFusion's built-in engine:
+The standard SQL window functions work too:
 
 - **Ranking:** `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `NTILE(n)`
 - **Offset:** `LAG(expr, offset, default)`, `LEAD(expr, offset, default)`
@@ -224,29 +195,31 @@ All standard SQL window functions are supported via DataFusion's built-in engine
 
 ## ASOF JOIN
 
-Cross-series temporal alignment via a custom DataFusion `ExecutionPlan`.
+`ASOF JOIN` pairs each row on the left with the nearest row on the right, for
+series sampled at different moments. Rows on the left without a match keep
+their columns and get `NULL` for the right side.
 
-> **A Rust API, not SQL syntax.** DataFusion's parser has no `ASOF JOIN` and
-> chronix adds none. The entry point is `chronix::sql::execute_asof_join`,
-> taking the two physical plans `DataFrame::create_physical_plan` gives you.
-
-```rust
-let left = ctx.table("cpu").await?.create_physical_plan().await?;
-let right = ctx.table("mem").await?.create_physical_plan().await?;
-let joined = chronix::sql::execute_asof_join(
-    left, right, "_time", vec!["host".into()], 5_000_000_000, ctx.task_ctx(),
-).await?;
+```sql
+SELECT c._time, c.host, c.usage, m.used
+FROM cpu c
+ASOF JOIN mem m
+  MATCH_CONDITION (c._time >= m._time)
+  ON c.host = m.host
 ```
 
-- `AsofJoinExec` implements `ExecutionPlan` with sort-merge nearest-timestamp
-  matching.
-- For each left row, binary search + backwards scan finds the closest right
-  row (≤ tolerance) matching tag columns — **O(L log R)** complexity.
-- Tag column indices and array references are resolved once per batch, not per
-  row —  avoiding repeated `schema.index_of()` and downcast overhead.
-- Tie-breaking: earlier timestamp wins.
-- Materializes the right side; streams the left side.
-- Rejected at plan creation: a negative tolerance, and a join key that is
-  absent from either side or is not a string.
-- Both inputs require a single partition (`required_input_distribution`), so
-  DataFusion inserts the coalesce.
+- `>=` and `>` find the latest earlier row, `<=` and `<` the earliest later one.
+- `ON` takes equality conditions, usually the shared tags. It is optional.
+- To limit how old a match may be, test the gap in the projection:
+
+```sql
+SELECT c._time, c.host,
+       CASE WHEN c._time - m._time <= INTERVAL '5 seconds' THEN m.used END AS used
+FROM cpu c
+ASOF JOIN mem m
+  MATCH_CONDITION (c._time >= m._time)
+  ON c.host = m.host
+```
+
+The right side is held in memory and counts against the query memory budget, so
+put the smaller input there and restrict it with a time range.
+

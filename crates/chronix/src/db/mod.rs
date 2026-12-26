@@ -29,7 +29,7 @@ pub use cardinality::{CardinalityScope, CardinalityStats, MAX_CARDINALITY_LIMIT,
 pub use query::{ROLE_KEY, role_metadata};
 pub use stream::BatchStream;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,10 +37,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dashmap::{DashMap, DashSet};
 use tracing::{debug, error, info, warn};
 
-use crate::lock_order::{BloomsLock, CatalogLock, RollupRegistryLock, TombstonesLock};
+use crate::lock_order::{BloomsLock, CatalogLock, RollupRegistryLock};
 
-use chronix_core::{ChronixConfig, SchemaRegistry, SegmentState, ShardId, TombstoneSet};
-use chronix_engine::cache::SegmentCache;
+use chronix_core::{ChronixConfig, SchemaRegistry, SegmentState, ShardId};
 use chronix_engine::cache::lvc::LastValueCache;
 use chronix_engine::index::{SegmentCatalog, SeriesBloomFilter, TagInvertedIndex};
 use chronix_engine::memtable::{FlushConfig, ShardRouter, ShardRouterConfig};
@@ -99,13 +98,10 @@ pub struct DatabaseStatistics {
     pub shard_count: usize,
     /// Approximate total memtable memory in bytes (active + frozen).
     ///
-    /// Rows and index entries only; the three terms below are the rest of the
+    /// Rows, series and field names; the two terms below are the rest of the
     /// engine's resident heap, and
     /// [`resident_memory_bytes`](Self::resident_memory_bytes) is their sum.
     pub memtable_memory_bytes: usize,
-    /// Heap held by the string interners — tag keys, tag values, measurement
-    /// names. Grows with cardinality rather than with row count.
-    pub interner_memory_bytes: usize,
     /// Heap held by the WAL writer's buffer. Fixed size.
     pub wal_buffer_bytes: usize,
     /// Heap held by the segment catalog, schema registry and tombstone set.
@@ -133,8 +129,7 @@ pub struct DatabaseStatistics {
 }
 
 impl DatabaseStatistics {
-    /// The engine's resident heap: memtables, interners, WAL buffer and
-    /// catalog.
+    /// The engine's resident heap: memtables, WAL buffer and catalog.
     ///
     /// This is the number a memory budget is about. It does **not** include a
     /// query's working set — a DataFusion plan allocates against its own
@@ -146,10 +141,7 @@ impl DatabaseStatistics {
     /// it is the number a 48 MB budget is checked against.
     #[must_use]
     pub const fn resident_memory_bytes(&self) -> usize {
-        self.memtable_memory_bytes
-            + self.interner_memory_bytes
-            + self.wal_buffer_bytes
-            + self.catalog_memory_bytes
+        self.memtable_memory_bytes + self.wal_buffer_bytes + self.catalog_memory_bytes
     }
 }
 
@@ -256,30 +248,16 @@ pub struct DbInner {
     /// atomic loads, no global lock — so there is nothing for an approximate
     /// sketch to buy here.
     pub(super) known_series: Arc<DashSet<String>>,
-    /// Tombstoned series — excluded from query results.
-    /// Supports both full-series and ranged (time-window) tombstones via
-    /// `TombstoneSet` for collision-proof, range-aware delete matching.
-    /// Level-4 ordered lock.
-    pub(super) tombstones: Arc<TombstonesLock<TombstoneSet>>,
     /// Last-value cache for fast latest-point queries.
     pub(super) lvc: LastValueCache,
 
-    /// Which measurements each namespace holds series for.
+    /// How many known series each namespace holds of each measurement.
     ///
     /// The key is the namespace, or `""` for a series carrying no namespace
-    /// tag. Derived from [`Self::known_series`] at open and kept in step by
-    /// the write path, so answering "does this namespace have this
-    /// measurement?" costs a hash lookup rather than a scan — which matters
-    /// because the SQL planner asks it for every table reference.
-    pub(super) namespace_measurements: DashMap<String, DashSet<String>>,
-
-    /// Distinct known series per namespace — exactly the number of
-    /// `known_series` entries carrying each `__namespace__` value, kept at
-    /// every point that set changes (admission, whole-series delete, a
-    /// dropped measurement, the cardinality repair). A namespace's series
-    /// quota is checked against this, so usage is never a second counter
-    /// that a delete forgets to move.
-    pub(super) namespace_series: DashMap<String, usize>,
+    /// tag. Derived from [`Self::known_series`] at open and kept in step where
+    /// that set changes. The SQL planner asks it for every table reference,
+    /// and a namespace's quota is checked against it.
+    pub(super) namespace_measurements: DashMap<String, HashMap<String, usize>>,
 
     /// The limits the host has set per namespace
     /// ([`Chronix::set_namespace_limits`]).
@@ -300,9 +278,6 @@ pub struct DbInner {
     /// Measuring means walking the data directory, and `statistics()` runs
     /// on every metrics scrape.
     pub(super) disk_usage: parking_lot::RwLock<Option<(std::time::Instant, u64)>>,
-    /// LRU cache for decoded Arrow arrays from segment files.
-    /// Invalidated when segments are removed by compaction or drop.
-    pub(super) segment_cache: Arc<SegmentCache>,
     /// Inverted index: tag-value → segment IDs for fast tag filtering.
     pub(super) tag_index: Arc<TagInvertedIndex>,
     /// Segment files a live reader may still open — see
@@ -388,6 +363,8 @@ pub struct DbInner {
     /// `compact()` call may execute at a time to cap total I/O threads
     /// at `compaction_concurrency`.
     pub(super) compaction_running: AtomicBool,
+    /// How a segment is written, by a flush, a merge or a physical delete.
+    pub(super) segment_writer: SegmentWriterConfig,
     /// Number of WAL records replayed by `open()`.
     pub(super) replayed_records: usize,
     /// Resolved per-column encryption, or `None` where nothing is declared.
@@ -571,11 +548,12 @@ impl Chronix {
         } else {
             None
         };
-        let wal = WalWriter::open(
+        let wal = WalWriter::open_above(
             scratch
                 .as_ref()
                 .map_or(wal_dir.as_path(), |s| s.0.as_path()),
             config.wal.clone(),
+            catalog.wal_floor(),
         )?;
         let wal = Arc::new(wal);
         // `Periodic` is only a policy if something does the syncing. A no-op
@@ -627,7 +605,6 @@ impl Chronix {
         let wal_dir = wal_dir_of(&data_dir);
         let segments_dir = segments_dir_of(&data_dir);
         let namespace_measurements;
-        let namespace_series;
 
         // Build schema registry from catalog
         let schema = Arc::new(SchemaRegistry::new());
@@ -638,7 +615,7 @@ impl Chronix {
             let catalog_ref = &catalog;
             for (name, ms) in catalog_ref.all_schemas() {
                 debug!(measurement = %name, "Restoring schema from catalog");
-                schema.register_schema(name, ms.clone());
+                schema.register_measurement(ms.clone());
             }
             let count = schema.measurement_count();
             if count > 0 {
@@ -657,17 +634,11 @@ impl Chronix {
 
         // Set up shard router
         let flush_cfg = FlushConfig {
-            flush_threshold: config.memtable_flush_threshold,
             max_memory: config.max_memtable_memory,
             segment_dir: segments_dir.clone(),
             segment_writer_config: SegmentWriterConfig {
-                row_group_size: 65_536,
-                compress: config.compression != chronix_core::CompressionCodec::None,
-                float_encoding: config.float_encoding,
                 compression_codec: config.compression,
                 zstd_level: config.zstd_level,
-                zstd_dict_training: config.zstd_dict_training,
-                column_codec_overrides: std::collections::HashMap::new(),
                 #[cfg(feature = "field-encryption")]
                 field_encryption: field_encryption
                     .as_ref()
@@ -677,6 +648,8 @@ impl Chronix {
             },
             ..Default::default()
         };
+        // Every segment is written the same way, whoever writes it.
+        let segment_writer = flush_cfg.segment_writer_config.clone();
 
         let shard_cfg = ShardRouterConfig {
             shard_duration: config.shard_duration,
@@ -703,7 +676,6 @@ impl Chronix {
         // Tombstones come from the catalog, their only durable record. A delete
         // flushes first, so every point a tombstone covers is already in a segment
         // below the floor this replay starts after.
-        let replay_tombstones = catalog.tombstones().clone();
         for record in wal_records {
             // A record may contain a single WAL entry OR an atomic batch.
             // Decode batch framing first; if absent, treat as single entry.
@@ -735,7 +707,7 @@ impl Chronix {
             info!(
                 records = replayed_count,
                 series = replay_series.len(),
-                tombstones = replay_tombstones.len(),
+                tombstones = catalog.tombstones().len(),
                 "WAL replay complete"
             );
         }
@@ -788,7 +760,6 @@ impl Chronix {
             registry
         };
 
-        let segment_cache_size = config.segment_cache_size;
         #[cfg(feature = "streaming")]
         let cdc_capacity = config.cdc_capacity;
 
@@ -806,18 +777,14 @@ impl Chronix {
                     // After WAL replay has extended the set, so a replayed
                     // series is counted and never admitted twice.
                     namespace_measurements = crate::db::accessors::index_by_namespace(&set);
-                    namespace_series = crate::db::accessors::count_by_namespace(&set);
                     Arc::new(set)
                 },
-                tombstones: Arc::new(TombstonesLock::new(replay_tombstones)),
-                lvc: LastValueCache::new(),
+                lvc: LastValueCache::default(),
                 namespace_measurements,
-                namespace_series,
                 namespace_limits: DashMap::new(),
                 admission: parking_lot::Mutex::new(()),
                 executor: Arc::new(executor),
                 disk_usage: parking_lot::RwLock::new(None),
-                segment_cache: Arc::new(SegmentCache::new(segment_cache_size)),
                 tag_index: Arc::new(tag_index),
                 segment_leases: Arc::new(leases::SegmentLeases::default()),
                 rollup_registry: Arc::new(RollupRegistryLock::new(rollup_registry)),
@@ -848,6 +815,7 @@ impl Chronix {
                 #[cfg(feature = "sql")]
                 custom_udafs: Arc::new(parking_lot::RwLock::new(Vec::new())),
                 compaction_running: AtomicBool::new(false),
+                segment_writer,
                 replayed_records: replayed_count,
                 #[cfg(feature = "field-encryption")]
                 field_encryption,
@@ -919,6 +887,9 @@ impl Chronix {
                     Some(chronix_engine::index::series_index::EXTENSION) => {
                         relative.with_extension("csx")
                     }
+                    // Staged by a write a power cut interrupted. Its rename
+                    // never happened, so nothing names it.
+                    Some("tmp") => relative.clone(),
                     _ => continue,
                 };
                 if !known.contains(owner.as_path()) {
@@ -2308,37 +2279,17 @@ mod tests {
         db.insert(&p_mem).unwrap();
 
         // cpu should be in LVC
-        let tags_cpu = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        let cached_cpu = db.lvc.get("cpu", &tags_cpu);
+        let cached = |measurement: &str| {
+            let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
+            assert!(db.last_value(measurement, &tags).unwrap().is_some());
+            db.lvc.get(&SeriesKey::new(measurement, tags).unwrap())
+        };
+        let cached_cpu = cached("cpu");
         assert!(cached_cpu.is_some(), "cpu should be cached in LVC");
 
         // mem should NOT be in LVC (per-measurement opt-in excludes it)
-        let tags_mem = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        let cached_mem = db.lvc.get("mem", &tags_mem);
+        let cached_mem = cached("mem");
         assert!(cached_mem.is_none(), "mem should NOT be cached in LVC");
-
-        db.close().unwrap();
-    }
-
-    #[test]
-    fn lvc_disabled_globally_skips_all() {
-        let tmp = TempDir::new().unwrap();
-        let config = ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .enable_last_value_cache(false) // globally disabled
-            .build()
-            .unwrap();
-        let db = Chronix::open(config).unwrap();
-
-        let p = test_point("cpu", "srv-1", 1_000_000_000, 42.0);
-        db.insert(&p).unwrap();
-
-        let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
-        let cached = db.lvc.get("cpu", &tags);
-        assert!(
-            cached.is_none(),
-            "LVC should be empty when globally disabled"
-        );
 
         db.close().unwrap();
     }
@@ -2981,7 +2932,7 @@ mod tests {
         assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
 
         // Verify tombstone exists
-        let tombstone_count_before = { db.tombstones.read().len() };
+        let tombstone_count_before = db.catalog.read().tombstones().len();
         assert!(
             tombstone_count_before >= 1,
             "expected at least 1 tombstone, got {tombstone_count_before}",
@@ -2998,7 +2949,7 @@ mod tests {
         );
 
         // Tombstone set should be empty
-        let tombstone_count_after = { db.tombstones.read().len() };
+        let tombstone_count_after = db.catalog.read().tombstones().len();
         assert_eq!(
             tombstone_count_after, 0,
             "tombstone set should be empty after GC, got {tombstone_count_after}",
@@ -3020,7 +2971,7 @@ mod tests {
 
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
         assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
-        assert_eq!(db.tombstones.read().tombstone_count(), 1);
+        assert_eq!(db.catalog.read().tombstones().tombstone_count(), 1);
 
         let removed = db.gc_tombstones();
         assert_eq!(
@@ -3028,7 +2979,7 @@ mod tests {
             "the segments this delete was issued against are still in the catalog"
         );
         assert_eq!(
-            db.tombstones.read().tombstone_count(),
+            db.catalog.read().tombstones().tombstone_count(),
             1,
             "the tombstone must survive until compaction has materialised it"
         );
@@ -3077,7 +3028,7 @@ mod tests {
 
         let tags = BTreeMap::from([("host".to_string(), "srv-1".to_string())]);
         assert!(db.delete_series("cpu", &tags).unwrap().is_complete());
-        assert_eq!(db.tombstones.read().tombstone_count(), 1);
+        assert_eq!(db.catalog.read().tombstones().tombstone_count(), 1);
 
         let _ = db.compact();
         db.gc_tombstones();
@@ -3092,100 +3043,6 @@ mod tests {
             db.last_value("cpu", &other).unwrap().is_some(),
             "srv-2 was never deleted and must survive"
         );
-
-        db.close().unwrap();
-    }
-
-    /// Verify that `detect_segment_overlaps` correctly identifies
-    /// overlapping segments.
-    #[test]
-    fn detect_segment_overlaps_finds_overlaps() {
-        let tmp = TempDir::new().unwrap();
-        let config = ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .memtable_flush_threshold(128) // tiny → force flush per insert
-            .build()
-            .unwrap();
-        let db = Chronix::open(config).unwrap();
-
-        // Insert overlapping time ranges across multiple flushes
-        // Flush 1: timestamps 0..2
-        for i in 0..3u64 {
-            db.insert(&test_point(
-                "cpu",
-                "srv-1",
-                (i * 1_000_000_000) as i64,
-                i as f64,
-            ))
-            .unwrap();
-        }
-        db.flush().unwrap();
-
-        // Flush 2: timestamps 1..3 (overlaps with flush 1)
-        for i in 1..4u64 {
-            db.insert(&test_point(
-                "cpu",
-                "srv-1",
-                (i * 1_000_000_000) as i64,
-                i as f64,
-            ))
-            .unwrap();
-        }
-        db.flush().unwrap();
-
-        // Check for overlaps — should find at least one
-        let overlaps = db.detect_segment_overlaps("cpu");
-        assert!(
-            overlaps >= 1,
-            "expected at least 1 overlap from overlapping flushes, got {overlaps}",
-        );
-
-        db.close().unwrap();
-    }
-
-    /// Verify that non-overlapping segments produce zero overlaps.
-    #[test]
-    fn detect_segment_overlaps_none_when_disjoint() {
-        let tmp = TempDir::new().unwrap();
-        let config = ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .memtable_flush_threshold(128)
-            .build()
-            .unwrap();
-        let db = Chronix::open(config).unwrap();
-
-        // Flush 1: timestamps 0..99
-        db.insert(&test_point("cpu", "srv-1", 0, 1.0)).unwrap();
-        db.flush().unwrap();
-
-        // Flush 2: timestamps 1_000_000_000..1_000_000_099 (no overlap)
-        db.insert(&test_point("cpu", "srv-1", 1_000_000_000, 2.0))
-            .unwrap();
-        db.flush().unwrap();
-
-        let overlaps = db.detect_segment_overlaps("cpu");
-        assert_eq!(
-            overlaps, 0,
-            "expected 0 overlaps for disjoint segments, got {overlaps}",
-        );
-
-        db.close().unwrap();
-    }
-
-    /// Verify no overlaps for a measurement with zero or one segments.
-    #[test]
-    fn detect_segment_overlaps_trivial_cases() {
-        let tmp = TempDir::new().unwrap();
-        let db = Chronix::open(test_config(tmp.path())).unwrap();
-
-        // No segments at all
-        assert_eq!(db.detect_segment_overlaps("nonexistent"), 0);
-
-        // Single segment
-        db.insert(&test_point("cpu", "srv-1", 1_000, 1.0)).unwrap();
-        db.flush().unwrap();
-
-        assert_eq!(db.detect_segment_overlaps("cpu"), 0);
 
         db.close().unwrap();
     }

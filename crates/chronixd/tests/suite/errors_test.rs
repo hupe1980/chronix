@@ -39,9 +39,6 @@ async fn server() -> (String, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: std::sync::Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),
@@ -393,13 +390,8 @@ async fn a_refused_restore_names_its_reason() {
 
 /// Naming a thing wrong is the caller's mistake, not the server's fault.
 ///
-/// Reported by the design partner for one edge — `create_rollup` erasing
-/// `RollupError::AlreadyExists` into `Internal`, so telling "already there"
-/// from "failed" meant matching on a message. Re-derived, the whole rollup
-/// API mapped *every* error to `Internal`, including the mirror case: a
-/// rollup name that does not exist. Both are a redacted `500` with the body
-/// `an internal error occurred`, which is the one answer that tells a client
-/// nothing and an operator to look at the server logs.
+/// A rollup that exists already is a conflict and one that does not exist is
+/// not found; neither is an internal error.
 ///
 /// Declaring a tier on every start is idempotent by nature — the registry is
 /// persisted, so every run after the first meets its own rollup — which is

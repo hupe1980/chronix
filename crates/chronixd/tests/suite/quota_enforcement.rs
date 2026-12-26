@@ -77,9 +77,6 @@ async fn server_over(tmp: TempDir) -> Server {
         sql_contexts: chronixd::namespace::SqlContexts::new(db.clone()),
         auth_state: None,
         namespace_registry: Arc::new(registry),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: chronixd::config::ServerConfig {
@@ -495,12 +492,13 @@ async fn serve_grpc(
     requests: NamespaceRateLimiter,
     ingest: NamespaceIngestLimiter,
 ) -> String {
+    let gate = crate::tenant_gate(requests);
     let service = chronixd::grpc::ChronixGrpcService::new(db.clone(), std::time::Instant::now())
-        .with_multi_tenancy(true)
-        .with_limiters(requests.clone(), ingest.clone());
+        .with_gate(gate.clone())
+        .with_ingest_limiter(ingest.clone());
     let flight = chronixd::flight::ChronixFlightSqlService::new(db)
-        .with_multi_tenancy(true)
-        .with_limiters(requests, ingest);
+        .with_gate(gate)
+        .with_ingest_limiter(ingest);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -539,7 +537,7 @@ async fn grpc_write_reaches_the_series_quota() {
         .unwrap(),
     );
     db.set_namespace_limits(
-        "g",
+        "tenant-a",
         chronix::NamespaceLimits {
             max_series: 1,
             max_measurements: u32::MAX,
@@ -561,7 +559,7 @@ async fn grpc_write_reaches_the_series_quota() {
                 points: vec![grpc_point(host)],
                 backfill: false,
             },
-            "g",
+            "tenant-a",
         )
     };
     client.write(write("first")).await.unwrap();
@@ -590,7 +588,7 @@ async fn flight_do_put_reaches_the_series_quota() {
         .unwrap(),
     );
     db.set_namespace_limits(
-        "f",
+        "tenant-a",
         chronix::NamespaceLimits {
             max_series: 1,
             max_measurements: u32::MAX,
@@ -640,7 +638,7 @@ async fn flight_do_put_reaches_the_series_quota() {
                 d
             })
             .collect();
-        with_namespace(futures::stream::iter(data), "f")
+        with_namespace(futures::stream::iter(data), "tenant-a")
     };
 
     let first = client.do_put(put("first")).await.unwrap().into_inner();
@@ -674,7 +672,7 @@ async fn request_rate_survives_restart() {
     let first = server().await;
     create_namespace(
         &first.base,
-        "limited",
+        "tenant-a",
         json!({"max_request_rps": 1, "max_request_burst": 1}),
     )
     .await;
@@ -692,7 +690,7 @@ async fn request_rate_survives_restart() {
     let get = || {
         client()
             .get(format!("{}/api/v1/measurements", s.base))
-            .header("X-Namespace", "limited")
+            .header("X-Namespace", "tenant-a")
             .send()
     };
     assert!(get().await.unwrap().status().is_success());
@@ -727,7 +725,7 @@ async fn request_rate_survives_restart() {
                 points: vec![grpc_point("a")],
                 backfill: false,
             },
-            "limited",
+            "tenant-a",
         )
     };
     client.write(write()).await.unwrap();

@@ -71,6 +71,92 @@ pub trait MultivariateForecastModel: Send + Sync {
     fn supports_online_learning(&self) -> bool;
 }
 
+/// A least-squares fit of one target on several predictors.
+struct LinearFit {
+    intercept: f64,
+    coefficients: Vec<f64>,
+    /// Residual sum of squares.
+    rss: f64,
+}
+
+/// Ridge on the correlation matrix of the predictors. It only settles how
+/// collinear predictors share an effect; elsewhere it is below rounding of
+/// any measured input.
+const RIDGE: f64 = 1e-10;
+
+/// Least squares with an intercept.
+///
+/// Predictors are centred and scaled to unit variance before the normal
+/// equations are formed, so a large offset costs no precision and the ridge
+/// means the same in every unit. A constant predictor explains nothing and
+/// gets the coefficient 0.
+fn fit_linear(predictors: &[&[f64]], y: &[f64]) -> Result<LinearFit, MultivariateError> {
+    let n = y.len() as f64;
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / n;
+    let y_mean = mean(y);
+    let mut means = Vec::with_capacity(predictors.len());
+    let mut scales = Vec::with_capacity(predictors.len());
+    let mut columns: Vec<Vec<f64>> = Vec::with_capacity(predictors.len());
+    for x in predictors {
+        let m = mean(x);
+        let sd = (x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / n).sqrt();
+        let scale = if sd <= m.abs() * 1e-12 { 0.0 } else { 1.0 / sd };
+        columns.push(x.iter().map(|v| (v - m) * scale).collect());
+        means.push(m);
+        scales.push(scale);
+    }
+
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>() / n;
+    let centred: Vec<f64> = y.iter().map(|v| v - y_mean).collect();
+    let k = columns.len();
+    let mut gram = vec![0.0; k * k];
+    for i in 0..k {
+        for j in i..k {
+            gram[i * k + j] = dot(&columns[i], &columns[j]);
+            gram[j * k + i] = gram[i * k + j];
+        }
+        gram[i * k + i] += RIDGE;
+    }
+    let rhs: Vec<f64> = columns.iter().map(|c| dot(c, &centred)).collect();
+    let beta = if k == 0 {
+        Vec::new()
+    } else {
+        CpuEngine::default()
+            .batch_matrix_solve(&gram, &rhs, k)
+            .map_err(|e| MultivariateError::Compute(e.to_string()))?
+    };
+
+    let rss = (0..y.len())
+        .map(|t| {
+            let fitted: f64 = beta.iter().zip(&columns).map(|(b, c)| b * c[t]).sum();
+            (centred[t] - fitted).powi(2)
+        })
+        .sum();
+    let coefficients: Vec<f64> = beta.iter().zip(&scales).map(|(b, s)| b * s).collect();
+    let shift: f64 = coefficients.iter().zip(&means).map(|(c, m)| c * m).sum();
+    Ok(LinearFit {
+        intercept: y_mean - shift,
+        coefficients,
+        rss,
+    })
+}
+
+/// The regressors of a VAR(`p`) equation for the rows `p..n`: every series at
+/// lag 1, then every series at lag 2, and so on, without `exclude`.
+fn lagged(ctx: &MultiSeriesContext, p: usize, exclude: Option<usize>) -> Vec<&[f64]> {
+    let n = ctx.matrix.n_timestamps();
+    (1..=p)
+        .flat_map(|l| {
+            ctx.matrix
+                .data
+                .iter()
+                .enumerate()
+                .filter(move |(s, _)| exclude != Some(*s))
+                .map(move |(_, series)| &series[p - l..n - l])
+        })
+        .collect()
+}
+
 // ─── Multi-Linear Regression ────────────────────────────────────────
 
 /// OLS regression: multiple predictors → single target.
@@ -146,67 +232,24 @@ impl MultivariateForecastModel for MultiLinearRegression {
             .collect();
 
         let y = &ctx.matrix.data[target_idx];
-        // Build X^T X and X^T y using normal equations
-        // Design matrix: [1, x1, x2, ..., x_{k-1}] — augmented with intercept column
-        let p = n_pred + 1; // number of columns including intercept
-        let engine = CpuEngine::default();
-
-        // XtX: p × p
-        let mut xtx = vec![0.0; p * p];
-        // Xty: p × 1
-        let mut xty = vec![0.0; p];
-
-        #[allow(clippy::needless_range_loop)]
-        for t in 0..n {
-            let mut row = Vec::with_capacity(p);
-            row.push(1.0); // intercept
-            for s in 0..k {
-                if s != target_idx {
-                    row.push(ctx.matrix.data[s][t]);
-                }
-            }
-            for i in 0..p {
-                for j in 0..p {
-                    xtx[i * p + j] += row[i] * row[j];
-                }
-                xty[i] += row[i] * y[t];
-            }
-        }
-
-        // Ridge regularisation to handle collinear predictors
-        for i in 0..p {
-            xtx[i * p + i] += 1e-8;
-        }
-
-        // Solve (X^T X + λI) beta = X^T y
-        let beta = engine
-            .batch_matrix_solve(&xtx, &xty, p)
-            .map_err(|e: crate::compute::ComputeError| MultivariateError::Compute(e.to_string()))?;
-
-        self.intercept = beta[0];
-        self.coefficients = beta[1..].to_vec();
-
-        // Compute R²
+        let predictors: Vec<&[f64]> = ctx
+            .matrix
+            .data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != target_idx)
+            .map(|(_, series)| series.as_slice())
+            .collect();
+        let fit = fit_linear(&predictors, y)?;
         let y_mean = y.iter().sum::<f64>() / n as f64;
         let ss_tot: f64 = y.iter().map(|&v| (v - y_mean).powi(2)).sum();
-        let mut ss_res = 0.0;
-        #[allow(clippy::needless_range_loop)]
-        for t in 0..n {
-            let mut pred = self.intercept;
-            let mut pidx = 0;
-            for s in 0..k {
-                if s != target_idx {
-                    pred += self.coefficients[pidx] * ctx.matrix.data[s][t];
-                    pidx += 1;
-                }
-            }
-            ss_res += (y[t] - pred).powi(2);
-        }
-        self.r_squared = if ss_tot > 1e-15 {
-            1.0 - ss_res / ss_tot
+        self.r_squared = if ss_tot > 0.0 {
+            1.0 - fit.rss / ss_tot
         } else {
             1.0
         };
+        self.intercept = fit.intercept;
+        self.coefficients = fit.coefficients;
 
         // Store last observed predictor values for persistence forecasting
         self.last_predictors = Vec::with_capacity(n_pred);
@@ -281,234 +324,53 @@ impl MultivariateForecastModel for MultiLinearRegression {
 
 // ─── VAR (Vector AutoRegression) ────────────────────────────────────
 
-// Vector AutoRegression: the stability check uses the QR
-// eigenvalue helpers below for the VAR spectral radius.
+/// Spectral radius (largest eigenvalue modulus) of a row-major `n×n` matrix,
+/// from Gelfand's formula `ρ(A) = lim ‖A^m‖^(1/m)` along `m = 2^s`.
+///
+/// Squaring needs no eigenvalues, so complex, repeated and defective ones are
+/// not special cases. The matrix is rescaled to norm 1 at every step and the
+/// logarithm of the norm carried separately, which keeps the powers in range.
+fn spectral_radius(a: &[f64], n: usize) -> f64 {
+    /// A defective matrix converges as `ln(m)/m`; 40 squarings put that
+    /// below 1e-10.
+    const SQUARINGS: i32 = 40;
 
-/// Reduce a square row-major matrix `h` of size `n×n` to upper Hessenberg
-/// form in-place using Householder reflections.
-fn hessenberg_reduce(h: &mut [f64], n: usize) {
-    for col in 0..n.saturating_sub(2) {
-        // Build Householder vector for column `col`, rows col+1..n
-        let m = n - col - 1;
-        let mut x = vec![0.0; m];
-        for i in 0..m {
-            x[i] = h[(col + 1 + i) * n + col];
+    // Rescales `m` to Frobenius norm 1 and returns the logarithm of its norm.
+    let rescale = |m: &mut [f64]| {
+        let norm = m.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for v in m {
+            *v /= norm;
         }
+        norm.ln()
+    };
 
-        let x_norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if x_norm < 1e-15 {
-            continue;
+    let mut power = a.to_vec();
+    let mut log_norm = rescale(&mut power);
+    for _ in 0..SQUARINGS {
+        if log_norm == f64::NEG_INFINITY {
+            return 0.0; // some power is the zero matrix
         }
-
-        let sign = if x[0] >= 0.0 { 1.0 } else { -1.0 };
-        let alpha = -sign * x_norm;
-        x[0] -= alpha;
-        let v_norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if v_norm < 1e-15 {
-            continue;
-        }
-        for v in &mut x {
-            *v /= v_norm;
-        }
-
-        // Apply H = I - 2*v*v^T from the left: h[col+1..n, :] -= 2*v*(v^T * h[col+1..n, :])
-        for j in 0..n {
-            let mut dot = 0.0;
-            for i in 0..m {
-                dot += x[i] * h[(col + 1 + i) * n + j];
-            }
-            for i in 0..m {
-                h[(col + 1 + i) * n + j] -= 2.0 * x[i] * dot;
-            }
-        }
-
-        // Apply from the right: h[:, col+1..n] -= 2*(h[:, col+1..n] * v)*v^T
+        let mut squared = vec![0.0; n * n];
         for i in 0..n {
-            let mut dot = 0.0;
-            for j in 0..m {
-                dot += h[i * n + col + 1 + j] * x[j];
-            }
-            for j in 0..m {
-                h[i * n + col + 1 + j] -= 2.0 * dot * x[j];
+            for l in 0..n {
+                let factor = power[i * n + l];
+                for j in 0..n {
+                    squared[i * n + j] += factor * power[l * n + j];
+                }
             }
         }
+        log_norm = 2.0 * log_norm + rescale(&mut squared);
+        power = squared;
     }
+    (log_norm / f64::from(SQUARINGS).exp2()).exp()
 }
 
-/// Francis implicit double-shift QR iteration on upper Hessenberg matrix `h`
-/// (in-place). Converges to quasi-upper-triangular (real Schur) form.
-fn qr_francis(h: &mut [f64], n: usize) {
-    if n <= 1 {
-        return;
-    }
-
-    let max_iter = 100 * n;
-    let mut iter_count = 0;
-    let mut nn = n;
-
-    while nn > 1 && iter_count < max_iter {
-        iter_count += 1;
-
-        // Deflation: check if sub-diagonal element is negligible
-        let sub = h[(nn - 1) * n + nn - 2];
-        let diag_sum = h[(nn - 2) * n + nn - 2].abs() + h[(nn - 1) * n + nn - 1].abs();
-        let tol = 1e-14 * diag_sum.max(1e-15);
-
-        if sub.abs() <= tol {
-            nn -= 1;
-            continue;
-        }
-
-        // Check for 2×2 block convergence
-        if nn > 2 {
-            let sub2 = h[(nn - 2) * n + nn - 3];
-            let diag_sum2 = h[(nn - 3) * n + nn - 3].abs() + h[(nn - 2) * n + nn - 2].abs();
-            let tol2 = 1e-14 * diag_sum2.max(1e-15);
-            if sub2.abs() <= tol2 {
-                // 2×2 block at bottom — deflate it (may be complex pair)
-                nn -= 2;
-                continue;
-            }
-        } else {
-            // 2×2 block at top — done
-            break;
-        }
-
-        // Wilkinson shift: eigenvalue of trailing 2×2 closest to h[nn-1,nn-1]
-        let a11 = h[(nn - 2) * n + nn - 2];
-        let a12 = h[(nn - 2) * n + nn - 1];
-        let a21 = h[(nn - 1) * n + nn - 2];
-        let a22 = h[(nn - 1) * n + nn - 1];
-        let trace = a11 + a22;
-        let det = a11 * a22 - a12 * a21;
-
-        // Single implicit QR step with Wilkinson shift
-        let shift = a22;
-        h[0] -= shift;
-        for i in 0..n {
-            if i < nn {
-                h[i * n + i] -= shift;
-            }
-        }
-        // Restore shift after the step
-        // Actually do a proper single-shift QR step via Givens rotations
-        // on the Hessenberg matrix.
-        // Revert the shift subtraction and use a proper implementation.
-        for i in 0..n {
-            if i < nn {
-                h[i * n + i] += shift;
-            }
-        }
-        h[0] += shift;
-
-        // Proper single-shift QR step via Givens rotations
-        let _ = trace; // suppress unused warning
-        let _ = det;
-        qr_step_givens(h, n, nn, a22);
-    }
-}
-
-/// A single implicit QR step with Wilkinson shift applied via Givens rotations
-/// on the upper Hessenberg matrix `h`. Only operates on the leading `nn×nn`
-/// active submatrix.
-fn qr_step_givens(h: &mut [f64], n: usize, nn: usize, shift: f64) {
-    // Apply shift: H - σI
-    for i in 0..nn {
-        h[i * n + i] -= shift;
-    }
-
-    // QR factorization via Givens rotations (chase the bulge)
-    let mut cs = vec![0.0; nn - 1];
-    let mut sn = vec![0.0; nn - 1];
-
-    for i in 0..nn - 1 {
-        let a = h[i * n + i];
-        let b = h[(i + 1) * n + i];
-        let r = a.hypot(b);
-        if r < 1e-30 {
-            cs[i] = 1.0;
-            sn[i] = 0.0;
-            continue;
-        }
-        cs[i] = a / r;
-        sn[i] = b / r;
-
-        // Apply Givens rotation from the left to rows i, i+1
-        for j in 0..n {
-            let t1 = h[i * n + j];
-            let t2 = h[(i + 1) * n + j];
-            h[i * n + j] = cs[i] * t1 + sn[i] * t2;
-            h[(i + 1) * n + j] = -sn[i] * t1 + cs[i] * t2;
-        }
-    }
-
-    // Apply Givens rotations from the right: R * Q
-    for i in 0..nn - 1 {
-        for j in 0..n {
-            let t1 = h[j * n + i];
-            let t2 = h[j * n + i + 1];
-            h[j * n + i] = cs[i] * t1 + sn[i] * t2;
-            h[j * n + i + 1] = -sn[i] * t1 + cs[i] * t2;
-        }
-    }
-
-    // Remove shift: H + σI
-    for i in 0..nn {
-        h[i * n + i] += shift;
-    }
-}
-
-/// Extract the spectral radius (maximum eigenvalue magnitude) from a
-/// quasi-upper-triangular (real Schur) matrix.
-fn spectral_radius_from_schur(h: &[f64], n: usize) -> f64 {
-    let mut max_mag = 0.0f64;
-    let mut i = 0;
-
-    while i < n {
-        if i + 1 < n
-            && h[(i + 1) * n + i].abs()
-                > 1e-14 * (h[i * n + i].abs() + h[(i + 1) * n + i + 1].abs()).max(1e-15)
-        {
-            // 2×2 block → complex conjugate pair
-            let a = h[i * n + i];
-            let b = h[i * n + i + 1];
-            let c = h[(i + 1) * n + i];
-            let d = h[(i + 1) * n + i + 1];
-            // Eigenvalue magnitude: sqrt(|det|) for a 2×2 block
-            // det = ad - bc, trace = a+d
-            // eigenvalues = (trace ± sqrt(trace²-4*det))/2
-            // For complex pair: |λ| = sqrt(det) when trace² < 4*det
-            let det = a * d - b * c;
-            let trace = a + d;
-            let disc = trace * trace - 4.0 * det;
-            let mag = if disc < 0.0 {
-                // Complex pair: both have magnitude sqrt(det)
-                det.abs().sqrt()
-            } else {
-                // Two real eigenvalues from the 2×2 block
-                let sq = disc.sqrt();
-                let e1 = (trace + sq) / 2.0;
-                let e2 = (trace - sq) / 2.0;
-                e1.abs().max(e2.abs())
-            };
-            max_mag = max_mag.max(mag);
-            i += 2;
-        } else {
-            // 1×1 block → real eigenvalue
-            max_mag = max_mag.max(h[i * n + i].abs());
-            i += 1;
-        }
-    }
-
-    max_mag
-}
-
+/// Vector autoregression: every series regressed on the last `lag_order`
+/// values of all of them.
+///
 /// After fitting, the model verifies that the VAR companion matrix has
 /// a spectral radius below [`stability_threshold`](Self::new_with_stability_threshold)
 /// (default: 1.05). Models exceeding this are rejected as unstable.
-/// The QR-based eigenvalue computation correctly captures complex
-/// conjugate eigenvalue pairs (oscillatory dynamics) that power iteration
-/// would miss.
 /// Callers can override the threshold via
 /// [`new_with_stability_threshold()`](Self::new_with_stability_threshold).
 pub struct VarModel {
@@ -562,15 +424,8 @@ impl VarModel {
         }
     }
 
-    /// Compute spectral radius of the VAR companion matrix.
-    ///
-    /// Uses the Francis QR algorithm (implicit double-shift)
-    /// to compute all eigenvalues, including complex conjugate pairs that
-    /// power iteration would miss. The spectral radius is max(|λ_i|).
-    ///
-    /// The companion matrix for VAR(p) with k variables is a (pk × pk) matrix.
-    /// The VAR is stable iff all eigenvalues lie inside the unit circle,
-    /// i.e., spectral radius < 1.
+    /// Spectral radius of the companion matrix, `pk × pk` for `k` series and
+    /// `p` lags. The VAR is stable iff it is below 1.
     fn compute_spectral_radius(&self) -> f64 {
         let k = self.k;
         let p = self.lag_order;
@@ -603,16 +458,7 @@ impl VarModel {
             h[i * n + (i - k)] = 1.0;
         }
 
-        // ── QR iteration via implicit shifts (Hessenberg form) ──────
-        // Step 1: Reduce to upper Hessenberg form via Householder reflections.
-        hessenberg_reduce(&mut h, n);
-
-        // Step 2: Francis QR iteration to converge to quasi-upper-triangular
-        // (real Schur) form — 2×2 diagonal blocks represent complex pairs.
-        qr_francis(&mut h, n);
-
-        // Step 3: Extract eigenvalue magnitudes from the diagonal / 2×2 blocks.
-        spectral_radius_from_schur(&h, n)
+        spectral_radius(&h, n)
     }
 }
 
@@ -640,46 +486,15 @@ impl MultivariateForecastModel for VarModel {
         self.k = k;
         self.series_names = ctx.matrix.series_ids.clone();
 
-        let engine = CpuEngine::default();
-
         // For each equation i: y_i(t) = c_i + Σ_{l=1..p} Σ_{j=1..k} A_l(i,j) * y_j(t-l)
         // Solved via OLS per equation.
-        let dim = 1 + p * k; // intercept + p lags × k series
-        self.intercepts = vec![0.0; k];
-        self.coefficients = vec![vec![0.0; p * k]; k]; // per-equation
-
+        self.intercepts = Vec::with_capacity(k);
+        self.coefficients = Vec::with_capacity(k);
+        let lags = lagged(ctx, p, None);
         for eq in 0..k {
-            let mut xtx = vec![0.0; dim * dim];
-            let mut xty = vec![0.0; dim];
-
-            for t in p..n {
-                let mut row = Vec::with_capacity(dim);
-                row.push(1.0); // intercept
-                for l in 1..=p {
-                    for s in 0..k {
-                        row.push(ctx.matrix.data[s][t - l]);
-                    }
-                }
-                let y = ctx.matrix.data[eq][t];
-                for i in 0..dim {
-                    for j in 0..dim {
-                        xtx[i * dim + j] += row[i] * row[j];
-                    }
-                    xty[i] += row[i] * y;
-                }
-            }
-
-            // Regularize to avoid singular matrix
-            for i in 0..dim {
-                xtx[i * dim + i] += 1e-8;
-            }
-
-            let beta = engine.batch_matrix_solve(&xtx, &xty, dim).map_err(
-                |e: crate::compute::ComputeError| MultivariateError::Compute(e.to_string()),
-            )?;
-
-            self.intercepts[eq] = beta[0];
-            self.coefficients[eq] = beta[1..].to_vec();
+            let fit = fit_linear(&lags, &ctx.matrix.data[eq][p..])?;
+            self.intercepts.push(fit.intercept);
+            self.coefficients.push(fit.coefficients);
         }
 
         // Store last p observations for prediction
@@ -707,10 +522,7 @@ impl MultivariateForecastModel for VarModel {
         self.fitted = true;
 
         // VAR stability check — verify spectral radius < threshold.
-        // Build the companion matrix and compute spectral radius via
-        // power iteration. Unstable VAR produces exponentially diverging
-        // forecasts. The threshold (default 1.05) is configurable via
-        // `new_with_stability_threshold()`.
+        // An unstable VAR produces exponentially diverging forecasts.
         let stability_threshold = self.stability_threshold;
         let spectral_radius = self.compute_spectral_radius();
         if spectral_radius >= stability_threshold {
@@ -857,24 +669,19 @@ impl VarModel {
             });
         }
 
-        let engine = CpuEngine::default();
         let dim_full = 1 + p * k; // unrestricted: intercept + p lags × k series
-        let dim_restricted = 1 + p * (k - 1); // restricted: exclude one series' lags
 
         let mut results = Vec::with_capacity(k * (k - 1));
 
+        let all_lags = lagged(ctx, p, None);
         for effect_eq in 0..k {
+            let effect = &ctx.matrix.data[effect_eq][p..];
+            let rss_u = fit_linear(&all_lags, effect)?.rss;
             for cause_s in 0..k {
                 if cause_s == effect_eq {
                     continue;
                 }
-
-                // ── Unrestricted model: all lags ──
-                let rss_u = self.ols_rss(ctx, &engine, effect_eq, None, dim_full, p, k)?;
-
-                // ── Restricted model: exclude cause_s lags ──
-                let rss_r =
-                    self.ols_rss(ctx, &engine, effect_eq, Some(cause_s), dim_restricted, p, k)?;
+                let rss_r = fit_linear(&lagged(ctx, p, Some(cause_s)), effect)?.rss;
 
                 // ── F-test ──
                 let df1 = p as f64; // numerator df
@@ -937,333 +744,6 @@ impl VarModel {
         }
 
         Ok(results)
-    }
-
-    /// HC3-robust pairwise Granger causality tests.
-    ///
-    /// Same hypothesis as `granger_causality` but uses the HC3
-    /// (MacKinnon & White 1985) covariance estimator, which is valid
-    /// under arbitrary conditional heteroscedasticity.
-    ///
-    /// For each pair (cause → effect) the unrestricted OLS equation is
-    /// fitted, residuals are obtained, and a Wald test with HC3
-    /// sandwich covariance is computed:
-    ///
-    /// $$W = (R\hat\beta)^\top (R\,\hat V_{HC3}\,R^\top)^{-1}(R\hat\beta)$$
-    ///
-    /// where $R$ selects the $p$ coefficients of the candidate cause.
-    /// $F = W / p$ is compared against $F(p, T - kp - 1)$.
-    pub fn granger_causality_robust(
-        &self,
-        ctx: &MultiSeriesContext,
-    ) -> Result<Vec<GrangerCausalityResult>, MultivariateError> {
-        if !self.fitted {
-            return Err(MultivariateError::NotFitted);
-        }
-
-        let k = self.k;
-        let p = self.lag_order;
-        let n = ctx.matrix.n_timestamps();
-        let t = n - p;
-
-        if t <= 1 + p * k {
-            return Err(MultivariateError::InsufficientData {
-                min: 2 + p * k,
-                got: t,
-            });
-        }
-
-        let engine = CpuEngine::default();
-        let dim = 1 + p * k; // unrestricted model dimension
-        let df_den = t as f64 - dim as f64;
-
-        if df_den <= 0.0 {
-            return Err(MultivariateError::InsufficientData {
-                min: dim + p + 1,
-                got: t,
-            });
-        }
-
-        let mut results = Vec::with_capacity(k * (k - 1));
-
-        for effect_eq in 0..k {
-            // Build X (t × dim) and y (t) for the unrestricted equation.
-            let mut x_mat = vec![0.0_f64; t * dim];
-            let mut y_vec = vec![0.0_f64; t];
-
-            for (row, obs) in (p..n).enumerate() {
-                y_vec[row] = ctx.matrix.data[effect_eq][obs];
-                x_mat[row * dim] = 1.0;
-                let mut col = 1;
-                for l in 1..=p {
-                    for s in 0..k {
-                        x_mat[row * dim + col] = ctx.matrix.data[s][obs - l];
-                        col += 1;
-                    }
-                }
-            }
-
-            // X'X (dim × dim)
-            let mut xtx = vec![0.0_f64; dim * dim];
-            for row in 0..t {
-                for i in 0..dim {
-                    let xi = x_mat[row * dim + i];
-                    for j in i..dim {
-                        let v = xi * x_mat[row * dim + j];
-                        xtx[i * dim + j] += v;
-                        if i != j {
-                            xtx[j * dim + i] += v;
-                        }
-                    }
-                }
-            }
-            // X'y
-            let mut xty = vec![0.0_f64; dim];
-            for row in 0..t {
-                let y = y_vec[row];
-                for i in 0..dim {
-                    xty[i] += x_mat[row * dim + i] * y;
-                }
-            }
-            // Ridge regularization
-            for i in 0..dim {
-                xtx[i * dim + i] += 1e-8;
-            }
-
-            // β = (X'X)^{-1} X'y
-            let beta = engine
-                .batch_matrix_solve(&xtx, &xty, dim)
-                .map_err(|e| MultivariateError::Compute(e.to_string()))?;
-
-            // Residuals
-            let mut residuals = vec![0.0_f64; t];
-            for row in 0..t {
-                let mut fitted = 0.0;
-                for j in 0..dim {
-                    fitted += x_mat[row * dim + j] * beta[j];
-                }
-                residuals[row] = y_vec[row] - fitted;
-            }
-
-            // (X'X)^{-1} via column solves
-            let mut xtx_inv = vec![0.0_f64; dim * dim];
-            for c in 0..dim {
-                let mut rhs = vec![0.0_f64; dim];
-                rhs[c] = 1.0;
-                let sol = engine
-                    .batch_matrix_solve(&xtx, &rhs, dim)
-                    .map_err(|e| MultivariateError::Compute(e.to_string()))?;
-                for r in 0..dim {
-                    xtx_inv[r * dim + c] = sol[r];
-                }
-            }
-
-            // Hat diagonal: h_ii = x_i' (X'X)^{-1} x_i
-            let mut hat_diag = vec![0.0_f64; t];
-            for row in 0..t {
-                let mut h = 0.0;
-                for i in 0..dim {
-                    let mut inner = 0.0;
-                    for j in 0..dim {
-                        inner += xtx_inv[i * dim + j] * x_mat[row * dim + j];
-                    }
-                    h += x_mat[row * dim + i] * inner;
-                }
-                hat_diag[row] = h.clamp(0.0, 1.0 - 1e-12);
-            }
-
-            // HC3 meat: M = Σ x_i x_i' e_i² / (1 - h_ii)²
-            let mut meat = vec![0.0_f64; dim * dim];
-            for row in 0..t {
-                let denom = (1.0 - hat_diag[row]).powi(2);
-                let w = residuals[row].powi(2) / denom;
-                for i in 0..dim {
-                    let xi_w = x_mat[row * dim + i] * w;
-                    for j in i..dim {
-                        let v = xi_w * x_mat[row * dim + j];
-                        meat[i * dim + j] += v;
-                        if i != j {
-                            meat[j * dim + i] += v;
-                        }
-                    }
-                }
-            }
-
-            // V_HC3 = (X'X)^{-1} M (X'X)^{-1}
-            let mut tmp = vec![0.0_f64; dim * dim];
-            for i in 0..dim {
-                for j in 0..dim {
-                    let mut s = 0.0;
-                    for c in 0..dim {
-                        s += xtx_inv[i * dim + c] * meat[c * dim + j];
-                    }
-                    tmp[i * dim + j] = s;
-                }
-            }
-            let mut v_hc3 = vec![0.0_f64; dim * dim];
-            for i in 0..dim {
-                for j in 0..dim {
-                    let mut s = 0.0;
-                    for c in 0..dim {
-                        s += tmp[i * dim + c] * xtx_inv[c * dim + j];
-                    }
-                    v_hc3[i * dim + j] = s;
-                }
-            }
-
-            // RSS for the unrestricted model (for the result struct)
-            let rss_u: f64 = residuals.iter().map(|e| e * e).sum();
-
-            // Now test each potential cause against this effect
-            for cause_s in 0..k {
-                if cause_s == effect_eq {
-                    continue;
-                }
-
-                // R selects p columns for cause_s lags in unrestricted model:
-                // col = 1 + (l-1)*k + cause_s  for l = 1..=p
-                let cause_cols: Vec<usize> = (1..=p).map(|l| 1 + (l - 1) * k + cause_s).collect();
-
-                // Rβ
-                let r_beta: Vec<f64> = cause_cols.iter().map(|&c| beta[c]).collect();
-
-                // R V_HC3 R' (p × p)
-                let mut r_v_rt = vec![0.0_f64; p * p];
-                for (i, &ci) in cause_cols.iter().enumerate() {
-                    for (j, &cj) in cause_cols.iter().enumerate() {
-                        r_v_rt[i * p + j] = v_hc3[ci * dim + cj];
-                    }
-                }
-                for i in 0..p {
-                    r_v_rt[i * p + i] += 1e-12;
-                }
-
-                // Wald = (Rβ)' (R V R')^{-1} (Rβ)
-                let inv_r_beta = engine
-                    .batch_matrix_solve(&r_v_rt, &r_beta, p)
-                    .map_err(|e| MultivariateError::Compute(e.to_string()))?;
-
-                let wald: f64 = r_beta
-                    .iter()
-                    .zip(inv_r_beta.iter())
-                    .map(|(a, b)| a * b)
-                    .sum();
-                let f_stat = (wald / p as f64).max(0.0);
-                let p_value = f_distribution_sf(f_stat, p as f64, df_den);
-
-                // Also compute restricted RSS for the result struct
-                let dim_r = 1 + p * (k - 1);
-                let rss_r = self.ols_rss(ctx, &engine, effect_eq, Some(cause_s), dim_r, p, k)?;
-
-                results.push(GrangerCausalityResult {
-                    cause: self.series_names[cause_s].clone(),
-                    effect: self.series_names[effect_eq].clone(),
-                    lag_order: p,
-                    f_statistic: f_stat,
-                    p_value,
-                    adjusted_p_value: p_value,
-                    significant: false,
-                    rss_unrestricted: rss_u,
-                    rss_restricted: rss_r,
-                });
-            }
-        }
-
-        // BH correction
-        let m = results.len();
-        if m > 0 {
-            let alpha = 0.05;
-            let mut indices: Vec<usize> = (0..m).collect();
-            indices.sort_by(|&a, &b| {
-                results[a]
-                    .p_value
-                    .partial_cmp(&results[b].p_value)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let mut adj_p = vec![0.0; m];
-            for (rank, &idx) in indices.iter().enumerate() {
-                adj_p[idx] = (results[idx].p_value * m as f64 / (rank + 1) as f64).min(1.0);
-            }
-            let mut running_min = 1.0;
-            for &idx in indices.iter().rev() {
-                adj_p[idx] = adj_p[idx].min(running_min);
-                running_min = adj_p[idx];
-            }
-            for (i, p_adj) in adj_p.into_iter().enumerate() {
-                results[i].adjusted_p_value = p_adj;
-                results[i].significant = p_adj < alpha;
-            }
-        }
-
-        Ok(results)
-    }
-
-    /// Fit one OLS equation and return RSS.
-    ///
-    /// If `exclude_series` is `Some(s)`, the lags of series `s` are
-    /// omitted from the design matrix (restricted model for Granger test).
-    fn ols_rss(
-        &self,
-        ctx: &MultiSeriesContext,
-        engine: &CpuEngine,
-        effect_eq: usize,
-        exclude_series: Option<usize>,
-        dim: usize,
-        p: usize,
-        k: usize,
-    ) -> Result<f64, MultivariateError> {
-        let n = ctx.matrix.n_timestamps();
-        let mut xtx = vec![0.0; dim * dim];
-        let mut xty = vec![0.0; dim];
-
-        for obs in p..n {
-            let mut row = Vec::with_capacity(dim);
-            row.push(1.0); // intercept
-            for l in 1..=p {
-                for s in 0..k {
-                    if exclude_series == Some(s) {
-                        continue;
-                    }
-                    row.push(ctx.matrix.data[s][obs - l]);
-                }
-            }
-            let y = ctx.matrix.data[effect_eq][obs];
-            for i in 0..dim {
-                for j in 0..dim {
-                    xtx[i * dim + j] += row[i] * row[j];
-                }
-                xty[i] += row[i] * y;
-            }
-        }
-
-        // Regularize
-        for i in 0..dim {
-            xtx[i * dim + i] += 1e-8;
-        }
-
-        let beta = engine
-            .batch_matrix_solve(&xtx, &xty, dim)
-            .map_err(|e| MultivariateError::Compute(e.to_string()))?;
-
-        // Compute RSS
-        let mut rss = 0.0;
-        for obs in p..n {
-            let mut pred = beta[0]; // intercept
-            let mut col = 1;
-            for l in 1..=p {
-                for s in 0..k {
-                    if exclude_series == Some(s) {
-                        continue;
-                    }
-                    pred += beta[col] * ctx.matrix.data[s][obs - l];
-                    col += 1;
-                }
-            }
-            let residual = ctx.matrix.data[effect_eq][obs] - pred;
-            rss += residual * residual;
-        }
-
-        Ok(rss)
     }
 }
 
@@ -1409,6 +889,118 @@ mod tests {
         );
     }
 
+    /// Matrices whose eigenvalues are known by construction.
+    #[test]
+    fn spectral_radius_of_known_matrices() {
+        let rotation = |r: f64, angle: f64| {
+            let (s, c) = angle.sin_cos();
+            [r * c, -r * s, r * s, r * c]
+        };
+        // Two complex pairs of different modulus, mixed by the orthogonal
+        // Q = I - vvᵀ/2 with v = (1, 1, 1, 1).
+        let (big, small) = (rotation(0.9, 0.7), rotation(0.5, 2.0));
+        let mut blocks = [0.0; 16];
+        for i in 0..2 {
+            for j in 0..2 {
+                blocks[i * 4 + j] = big[i * 2 + j];
+                blocks[(i + 2) * 4 + j + 2] = small[i * 2 + j];
+            }
+        }
+        let q = |i: usize, j: usize| f64::from(u8::from(i == j)) - 0.5;
+        let mut mixed = vec![0.0; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                for k in 0..4 {
+                    for l in 0..4 {
+                        mixed[i * 4 + j] += q(i, k) * blocks[k * 4 + l] * q(l, j);
+                    }
+                }
+            }
+        }
+        for (what, a, n, expected) in [
+            ("zero", vec![0.0; 9], 3, 0.0),
+            ("nilpotent", vec![0.0, 1.0, 0.0, 0.0], 2, 0.0),
+            ("scalar", vec![-0.75], 1, 0.75),
+            ("complex pair", rotation(0.9, 1.1).to_vec(), 2, 0.9),
+            ("defective", vec![0.5, 1.0, 0.0, 0.5], 2, 0.5),
+            // Companion of z² = 0.45 z + 0.475, roots 0.95 and -0.5.
+            ("companion", vec![0.45, 0.475, 1.0, 0.0], 2, 0.95),
+            ("opposite signs", vec![0.0, 1.0, 1.0, 0.0], 2, 1.0),
+            ("two complex pairs", mixed, 4, 0.9),
+            // Companion of z³ = 0.512, three roots of modulus 0.8.
+            (
+                "cube roots",
+                vec![0.0, 0.0, 0.512, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                3,
+                0.8,
+            ),
+        ] {
+            let got = spectral_radius(&a, n);
+            assert!((got - expected).abs() < 1e-6, "{what}: {got} != {expected}");
+        }
+    }
+
+    fn context(data: Vec<Vec<f64>>) -> MultiSeriesContext {
+        MultiSeriesContext {
+            matrix: crate::multivariate::ColumnarMatrix {
+                timestamps: (0..data[0].len() as i64).collect(),
+                series_ids: (0..data.len()).map(|i| format!("s{i}")).collect(),
+                data,
+            },
+        }
+    }
+
+    /// An exact linear relation is recovered whatever unit and offset the
+    /// predictors are recorded in.
+    #[test]
+    fn linear_regression_is_exact_in_any_unit() {
+        for (scale, offset) in [(1.0, 0.0), (1e-6, 0.0), (1e6, 0.0), (1e-2, 1e6)] {
+            let shape = |i: usize, f: f64| (i as f64 * f).sin();
+            let x1: Vec<f64> = (0..50).map(|i| offset + scale * shape(i, 0.7)).collect();
+            let x2: Vec<f64> = (0..50).map(|i| shape(i, 0.31)).collect();
+            let y: Vec<f64> = (0..50)
+                .map(|i| 5.0 + 3.0 * shape(i, 0.7) - 2.0 * shape(i, 0.31))
+                .collect();
+            let expected = y[49];
+            let mut m = MultiLinearRegression::new();
+            m.fit(&context(vec![y, x1, x2]), 0).unwrap();
+            let got = m.predict(1).unwrap().predictions[0][0];
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "scale {scale} offset {offset}: {got} != {expected}"
+            );
+            assert!((m.coefficients[1] + 2.0).abs() < 1e-6);
+            assert!((m.r_squared - 1.0).abs() < 1e-9);
+        }
+    }
+
+    /// A noiseless VAR(1) around a large mean continues exactly.
+    #[test]
+    fn var_continues_a_noiseless_system_exactly() {
+        let mean = [1e5, 0.02];
+        let unit = [10.0, 1e-3];
+        let mut state = [[1.0, 0.0]; 41];
+        for t in 1..41 {
+            let [a, b] = state[t - 1];
+            state[t] = [0.9 * a - 0.3 * b, 0.3 * a + 0.9 * b];
+        }
+        let series = |s: usize, range: std::ops::Range<usize>| -> Vec<f64> {
+            range.map(|t| mean[s] + unit[s] * state[t][s]).collect()
+        };
+        let mut m = VarModel::new(Some(1));
+        m.fit(&context(vec![series(0, 0..36), series(1, 0..36)]), 0)
+            .unwrap();
+        let r = m.predict(5).unwrap();
+        for s in 0..2 {
+            for (got, want) in r.predictions[s].iter().zip(series(s, 36..41)) {
+                assert!(
+                    (got - want).abs() < 1e-5 * unit[s],
+                    "series {s}: {got} != {want}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn var_fit_and_predict() {
         let n = 200;
@@ -1521,47 +1113,6 @@ mod tests {
         let model = VarModel::new(Some(1));
         let err = model.granger_causality(&ctx);
         assert!(err.is_err());
-    }
-
-    #[test]
-    fn granger_robust_detects_cause() {
-        // Same causal setup as granger_causality_detects_cause.
-        let n = 200;
-        let ts: Vec<i64> = (0..n as i64).map(|i| i * 1_000_000_000).collect();
-        let mut s1 = vec![0.0; n];
-        let mut s2 = vec![0.0; n];
-        let mut rng_state: u64 = 12345;
-        for i in 1..n {
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let noise1 = ((rng_state >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.5;
-            s1[i] = 0.7 * s1[i - 1] + noise1;
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let noise2 = ((rng_state >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.2;
-            // s2 is caused by s1 at lag 1
-            s2[i] = 0.8 * s1[i - 1] + noise2;
-        }
-        let ctx = MultiSeriesContext::build(
-            vec![
-                ("s1".to_string(), ts.clone(), s1),
-                ("s2".to_string(), ts, s2),
-            ],
-            None,
-        )
-        .unwrap();
-
-        let mut model = VarModel::new(Some(1));
-        model.fit(&ctx, 1).unwrap();
-        let results = model.granger_causality_robust(&ctx).unwrap();
-        // s1 → s2 should be significant
-        let s1_causes_s2 = results
-            .iter()
-            .find(|r| r.cause == "s1" && r.effect == "s2")
-            .unwrap();
-        assert!(
-            s1_causes_s2.significant,
-            "HC3: s1 should Granger-cause s2: F={:.3}, p={:.4}, adj_p={:.4}",
-            s1_causes_s2.f_statistic, s1_causes_s2.p_value, s1_causes_s2.adjusted_p_value,
-        );
     }
 
     // ── The F-distribution survival function, against ground truth ──

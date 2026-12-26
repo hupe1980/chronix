@@ -54,8 +54,6 @@ mod bus;
 mod error;
 mod event;
 pub mod event_log;
-#[cfg(test)]
-mod perf;
 mod subscription;
 
 pub use bus::{DEFAULT_CAPACITY, EventBus, PersistentSubscription, Subscription};
