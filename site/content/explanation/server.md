@@ -87,6 +87,9 @@ Both treat trouble the same way:
   rest.
 - **A backlog:** points older than the out-of-order window are backfilled, so what queued
   up during an outage is not lost.
+- **The broker refuses a topic** (a missing ACL): the status is `reconnecting`, then
+  `failed` with the broker's reason, until access is granted. The other topics are read
+  on, and no restart is needed.
 
 The status is `running`, `idle`, `reconnecting`, `failed` or `stopped`. A broker that is
 down does not make the node unready — `/ready` asks only whether the database accepts
@@ -100,16 +103,16 @@ writes — so alert on `chronix_connector_up`.
 - **Logs** as text, compact text or JSON, filtered with `RUST_LOG`-style
   directives.
 - **Traces** with the `otlp` feature: spans exported over OTLP, sampled always,
-  never or by ratio, with errors always sampled if asked. W3C `traceparent`
-  is propagated on incoming and outgoing gRPC calls.
+  never or by ratio, with errors always sampled if asked. Every
+  HTTP request, gRPC call and Flight SQL call is a span, and a W3C `traceparent`
+  header continues the caller's trace.
 
 ## Embedding the server
 
 `chronixd` is a library too. `chronixd::server::run_with(config, extensions)`
 starts the same server with additional `Extension`s — each gets the database
 handle, can add routes inside the auth and policy layers, and is stopped in
-reverse order on shutdown. The cluster binary, `chronixd-cluster`, is built
-this way.
+reverse order on shutdown. `chronixd --demo` is built this way.
 
 ## Related
 

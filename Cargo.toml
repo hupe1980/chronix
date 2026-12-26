@@ -1,25 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    # ── Default build: the embedded database + server ──────────────
-    "crates/chronix-core",
-    "crates/chronix-encoding",
-    "crates/chronix-engine",
-    "crates/chronix-security",
-    "crates/chronix-streaming",
-    "crates/chronix-analytics",
-    "crates/chronix-query",
-    "crates/chronix",
-    "crates/chronixd",
-    # ── Frozen: the distributed cluster tier (build with `-p` or `--workspace`)
-    "crates/chronix-meta",
-    "crates/chronix-cluster",
-    "crates/chronix-dsim",
-    "crates/chronixd-cluster",
-]
-
-# `cargo build` / `cargo test` cover the product; `--workspace` adds the frozen tier.
-default-members = [
     "crates/chronix-core",
     "crates/chronix-encoding",
     "crates/chronix-engine",
@@ -32,7 +13,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
@@ -44,18 +25,14 @@ rust-version = "1.95"
 [workspace.dependencies]
 # Internal crates. `cargo publish` needs the `version`; members inherit these with
 # `chronix-core.workspace = true`.
-chronix = { path = "crates/chronix", version = "0.14.0" }
-chronix-core = { path = "crates/chronix-core", version = "0.14.0" }
-chronix-engine = { path = "crates/chronix-engine", version = "0.14.0" }
-chronix-security = { path = "crates/chronix-security", version = "0.14.0" }
-chronix-streaming = { path = "crates/chronix-streaming", version = "0.14.0" }
-chronix-encoding = { path = "crates/chronix-encoding", version = "0.14.0" }
-chronix-query = { path = "crates/chronix-query", version = "0.14.0" }
-chronix-analytics = { path = "crates/chronix-analytics", version = "0.14.0" }
-# Frozen and not published, so a path-only dependency is enough.
-chronix-meta = { path = "crates/chronix-meta" }
-chronixd = { path = "crates/chronixd", version = "0.14.0" }
-chronix-cluster = { path = "crates/chronix-cluster" }
+chronix = { path = "crates/chronix", version = "0.15.0" }
+chronix-core = { path = "crates/chronix-core", version = "0.15.0" }
+chronix-engine = { path = "crates/chronix-engine", version = "0.15.0" }
+chronix-security = { path = "crates/chronix-security", version = "0.15.0" }
+chronix-streaming = { path = "crates/chronix-streaming", version = "0.15.0" }
+chronix-encoding = { path = "crates/chronix-encoding", version = "0.15.0" }
+chronix-query = { path = "crates/chronix-query", version = "0.15.0" }
+chronix-analytics = { path = "crates/chronix-analytics", version = "0.15.0" }
 
 # Optional, off by default: the `rust_decimal` interop feature on
 # `chronix-core`. Nothing in the default build depends on it.
@@ -79,9 +56,6 @@ thiserror = "2"
 # Hashing & checksums
 crc32c = "0.6"
 fnv = "1"
-
-# Raft consensus
-openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -200,11 +174,8 @@ cedar-policy = "4"
 # Wire protocols
 snap = "1"
 
-# Embedded key-value storage (Raft log persistence)
-redb = "4"
-
 # Optional ingestion connectors.
-krafka = { version = "0.42.0", default-features = false, features = ["rustls-aws-lc-rs"] }
+krafka = { version = "0.43.1", default-features = false, features = ["rustls-aws-lc-rs"] }
 # `rumqttc` itself still pins a vulnerable `rustls-webpki`; this is its
 # maintained fork, on the rustls and the provider above.
 rumqttc = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["use-rustls-no-provider"] }

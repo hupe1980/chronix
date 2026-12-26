@@ -62,10 +62,6 @@ pub struct ServerConfig {
     #[serde(default)]
     pub audit: Option<AuditConfig>,
 
-    /// Cluster configuration (optional — standalone if absent).
-    #[serde(default)]
-    pub cluster: Option<ClusterConfig>,
-
     /// The MCP server at `/mcp`.
     #[serde(default)]
     pub mcp: McpConfig,
@@ -910,62 +906,6 @@ fn default_exempt_paths() -> Vec<String> {
         // or add "/metrics" to `auth.exempt_paths` to allow unauthenticated
         // Prometheus scraping.
     ]
-}
-
-/// Cluster operating mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClusterMode {
-    /// MetaNode — runs Raft consensus for cluster metadata.
-    Meta,
-    /// DataNode — hosts region data, registers with MetaNodes.
-    Data,
-}
-
-/// Cluster configuration — present only when running in cluster mode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterConfig {
-    /// Operating mode of this node.
-    pub mode: ClusterMode,
-
-    /// Unique numeric identifier for this node within the cluster.
-    pub node_id: u64,
-
-    /// Bind address for the Raft/admin gRPC service (meta mode only).
-    #[serde(default)]
-    pub raft_bind_addr: String,
-
-    /// MetaNode peer addresses for cluster bootstrap (meta mode).
-    /// Format: `["host1:port", "host2:port"]`
-    #[serde(default)]
-    pub cluster_peers: Vec<String>,
-
-    /// MetaNode addresses for DataNode registration and heartbeat (data mode).
-    /// Format: `["host1:port", "host2:port"]`
-    #[serde(default)]
-    pub meta_addrs: Vec<String>,
-
-    /// Optional mTLS configuration for inter-node communication.
-    /// When present, all inter-node gRPC traffic uses mTLS.
-    #[serde(default)]
-    pub tls: Option<ClusterTlsConfig>,
-}
-
-/// mTLS configuration for inter-node cluster communication.
-///
-/// All fields must point to PEM-encoded files. The CA certificate is used
-/// to verify peer certificates, and the client cert/key pair is presented
-/// during TLS handshake for mutual authentication.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterTlsConfig {
-    /// Path to the PEM-encoded CA certificate used to verify peer certs.
-    pub ca_cert: PathBuf,
-    /// Path to this node's PEM-encoded certificate.
-    pub cert: PathBuf,
-    /// Path to this node's PEM-encoded private key.
-    pub key: PathBuf,
 }
 
 impl ServerSettings {

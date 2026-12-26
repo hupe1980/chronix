@@ -46,7 +46,8 @@
 //! | `sql` | on | SQL through DataFusion; implies `analytics` |
 //! | `analytics` | on | Forecasting, anomaly detection, declared detectors |
 //! | `field-encryption` | on | Per-column AES-256-GCM |
-//! | `streaming` | off | Change feed, subscriptions, triggers and webhooks |
+//! | `streaming` | off | Change feed, subscriptions and triggers |
+//! | `webhook` | off | Signed webhook delivery for triggers; adds an HTTP client; implies `streaming` |
 //! | `security` | off | API keys, JWT, Cedar policies, audit, namespaces |
 //! | `pipeline` | off | The real-time pipeline; implies `analytics`, `streaming` and `security` |
 //! | `object-store` | off | Parquet cold tier on S3, GCS or Azure; implies `sql` |

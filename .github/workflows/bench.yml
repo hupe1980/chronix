@@ -66,19 +66,25 @@ jobs:
           THRESHOLD="${{ github.event.inputs.threshold || '20' }}"
           critcmp base pr | tee /tmp/critcmp.txt
           # critcmp exits 0 regardless, so the threshold is applied here.
-          # Column 2 is the base ratio, column 5 the pr ratio; a ratio of 1.00
-          # marks the faster side, so a regression shows as pr > 1 + threshold.
+          # A regression is slower by more than the threshold and by more than
+          # the two spreads together, so one stalled fsync does not fail the run.
           python3 - "$THRESHOLD" <<'PY'
           import re, sys
           threshold = float(sys.argv[1]) / 100.0
-          regressions = []
-          for line in open('/tmp/critcmp.txt'):
-              m = re.match(r'^(\S+)\s+(\d+\.\d+)\s.*?\s(\d+\.\d+)\s', line)
-              if not m:
+          NS = {'ns': 1, 'µs': 1e3, 'ms': 1e6, 's': 1e9}
+          timing = re.compile(r'(\d+\.\d+)±(\d+\.\d+)(ns|µs|ms|s)\b')
+          regressions, compared = [], 0
+          for line in open('/tmp/critcmp.txt', encoding='utf-8'):
+              times = timing.findall(line)
+              if len(times) != 2:  # a header, or a benchmark on one side only
                   continue
-              name, base_ratio, pr_ratio = m.group(1), float(m.group(2)), float(m.group(3))
-              if pr_ratio > 1.0 + threshold:
-                  regressions.append((name, pr_ratio))
+              compared += 1
+              (base, base_sd), (pr, pr_sd) = (
+                  (float(t) * NS[u], float(sd) * NS[u]) for t, sd, u in times)
+              if pr > base * (1 + threshold) and pr - base > base_sd + pr_sd:
+                  regressions.append((line.split()[0], pr / base))
+          if not compared:
+              sys.exit("::error::critcmp compared no benchmark")
           if regressions:
               print(f"::error::{len(regressions)} benchmark(s) regressed by more than {threshold:.0%}")
               for name, ratio in regressions:

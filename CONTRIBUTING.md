@@ -7,16 +7,15 @@ Rust 1.95 or newer (`rust-version` in `Cargo.toml`), via [rustup](https://rustup
 ```bash
 git clone https://github.com/hupe1980/chronix.git
 cd chronix
-cargo build              # the product; the frozen cluster tier is not a default member
-cargo test               # the product
-cargo test --workspace   # adds the frozen cluster tier
+cargo build
+cargo test
 ```
 
 ## Before you push
 
 ```bash
 ./scripts/preflight.sh --quick   # ~3 min: fmt --check, clippy, rustdoc, guards, both test builds
-./scripts/preflight.sh           # ~15 min: adds the examples and the frozen tier
+./scripts/preflight.sh           # ~15 min: adds the examples, Miri and every feature at once
 ```
 
 Preflight runs what CI gates on. `cargo fmt --all` formats and always succeeds; only
@@ -34,8 +33,8 @@ Preflight runs what CI gates on. `cargo fmt --all` formats and always succeeds; 
 
 ## Unsafe code
 
-Eleven workspace packages forbid unsafe code at their production roots. The engine
-and analytics crates deny it by default. Keep each exception beside its safety
+Seven of the nine crates forbid unsafe code. The engine and analytics crates
+deny it by default. Keep each exception beside its safety
 argument. Analytics uses CPU feature checks before calling architecture-specific
 SIMD kernels. The engine maps immutable segment files and issues page advice.
 Published segment files must stay immutable while readers hold their mappings.
@@ -73,7 +72,6 @@ and give every page a one-sentence `description`. Pages describe current behavio
 | `chronixd` | crates.io, and prebuilt binaries on GitHub Releases |
 | `chronix-client` Python SDK | PyPI |
 | `chronixd` Homebrew formula | `hupe1980/tap` |
-| `chronix-meta`, `chronix-cluster`, `chronix-dsim`, `chronixd-cluster` | not published (frozen cluster tier) |
 
 All crates share one version. Before 1.0 a breaking change bumps the minor and a fix the patch.
 Before 1.0 the catalog, WAL and segment formats change in place at version 1, and the changelog

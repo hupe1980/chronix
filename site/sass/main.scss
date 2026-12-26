@@ -179,8 +179,6 @@ a.card:hover { border-color: var(--accent); }
 .faq { display: grid; gap: 1.75rem 2.5rem; margin: 0; grid-template-columns: repeat(auto-fit, minmax(min(24rem, 100%), 1fr)); }
 .faq dt { font-weight: 600; margin-bottom: .35rem; }
 .faq dd { margin: 0; color: var(--fg-muted); }
-.limits { margin: 0; color: var(--fg-muted); max-width: 60rem; }
-.limits strong { color: var(--fg); }
 
 // ── Docs layout ─────────────────────────────────────────────────────────
 .layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5rem; padding-top: 2rem; padding-bottom: 4rem; }

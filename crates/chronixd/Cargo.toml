@@ -33,7 +33,7 @@ tonic-prost.workspace = true
 prost-types.workspace = true
 # Internal. The server always has authentication, authorization and the audit
 # trail, so these facade features are fixed here rather than left to a flag.
-chronix = { workspace = true, features = ["security", "streaming", "pipeline"] }
+chronix = { workspace = true, features = ["pipeline", "webhook"] }
 chronix-core.workspace = true
 chronix-query.workspace = true
 chronix-security.workspace = true

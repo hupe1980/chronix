@@ -84,10 +84,12 @@ impl PearsonCorrelation {
                 got: dy.len(),
             })?
             .sqrt();
-        if sx < 1e-15 || sy < 1e-15 {
+        // What rounding the mean leaves of a constant series, in its own unit.
+        let flat = |spread: f64, mean: f64| spread <= mean.abs() * f64::EPSILON * x.len() as f64;
+        if flat(sx, mx) || flat(sy, my) {
             return Ok(f64::NAN);
         }
-        Ok(cov / (sx * sy))
+        Ok((cov / sx / sy).clamp(-1.0, 1.0))
     }
 }
 
@@ -439,6 +441,21 @@ mod tests {
     }
 
     /// NaN until the window is full, and the correlation of the window after.
+    #[test]
+    fn pearson_does_not_depend_on_the_unit() {
+        let x: Vec<f64> = (0..50).map(|i| f64::from(i * 7 % 11)).collect();
+        let y: Vec<f64> = (0..50).map(|i| f64::from(i * 5 % 13)).collect();
+        let r = PearsonCorrelation::compute(&x, &y).unwrap();
+        for scale in [1e-20, 1e-6, 1e20] {
+            let tiny: Vec<f64> = x.iter().map(|v| v * scale).collect();
+            assert!((PearsonCorrelation::compute(&tiny, &y).unwrap() - r).abs() < 1e-12);
+        }
+        for constant in [0.0, 0.1, 1e9 + 0.1, 1e-20] {
+            let flat = PearsonCorrelation::compute(&[constant; 50], &y).unwrap();
+            assert!(flat.is_nan(), "{constant}: {flat}");
+        }
+    }
+
     #[test]
     fn rolling_correlation_is_the_correlation_of_each_window() {
         let x: Vec<f64> = (0..60).map(|i| (i as f64 * 0.7).sin()).collect();

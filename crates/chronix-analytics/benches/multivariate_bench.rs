@@ -2,9 +2,8 @@
 //! Benchmarks for multivariate analysis.
 
 use chronix_analytics::multivariate::{
-    AnalyticsResults, ColumnarMatrix, CompositeSignalEngine, CompositeSignalRule,
-    CrossCorrelationMatrix, MahalanobisDetector, MultiSeriesContext, MultivariateAnomalyDetector,
-    MultivariateForecastModel, RollingCorrelation, VarModel,
+    ColumnarMatrix, CrossCorrelationMatrix, MahalanobisDetector, MultiSeriesContext,
+    MultivariateAnomalyDetector, MultivariateForecastModel, RollingCorrelation, VarModel,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -72,43 +71,11 @@ fn bench_var_10x1k(c: &mut Criterion) {
     });
 }
 
-fn bench_composite_signal_10_100k(c: &mut Criterion) {
-    let ctx = make_context(100_000, 5);
-    let analytics = AnalyticsResults::default();
-
-    let rules: Vec<CompositeSignalRule> = (0..10)
-        .map(|i| CompositeSignalRule {
-            name: format!("rule_{i}"),
-            signal_type: format!("alert_{i}"),
-            contributing_series: vec!["s0".into(), "s1".into()],
-            cooldown_ns: 0,
-            condition: Box::new(
-                move |ctx: &MultiSeriesContext, _analytics: &AnalyticsResults| {
-                    let data = &ctx.matrix.data;
-                    if data.is_empty() || data[0].is_empty() {
-                        return (false, 0.0);
-                    }
-                    let last = data[0][data[0].len() - 1];
-                    (last > 40.0 + i as f64, 0.9)
-                },
-            ),
-        })
-        .collect();
-
-    c.bench_function("composite_signal_10_rules_100k", |b| {
-        b.iter(|| {
-            let mut engine = CompositeSignalEngine::new();
-            engine.evaluate(black_box(&rules), black_box(&ctx), black_box(&analytics))
-        })
-    });
-}
-
 criterion_group!(
     benches,
     bench_rolling_pearson_1m,
     bench_cross_correlation_100,
     bench_mahalanobis_50x10k,
     bench_var_10x1k,
-    bench_composite_signal_10_100k,
 );
 criterion_main!(benches);

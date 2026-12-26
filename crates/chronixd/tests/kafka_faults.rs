@@ -18,8 +18,14 @@ use tempfile::TempDir;
 const TOPIC: &str = "readings";
 
 async fn setup() -> (FakeBroker, Producer, KafkaConsumer, TempDir) {
+    setup_topics(&[TOPIC]).await
+}
+
+async fn setup_topics(topics: &[&str]) -> (FakeBroker, Producer, KafkaConsumer, TempDir) {
     let broker = FakeBroker::start().await.unwrap();
-    broker.create_topic(TOPIC, 1);
+    for topic in topics {
+        broker.create_topic(topic, 1);
+    }
     let producer = Kafka::builder(broker.bootstrap_servers())
         .connect()
         .await
@@ -38,7 +44,7 @@ async fn setup() -> (FakeBroker, Producer, KafkaConsumer, TempDir) {
         namespace: "default".into(),
         brokers: broker.bootstrap_servers(),
         group_id: "chronix-faults".into(),
-        topics: vec![TOPIC.into()],
+        topics: topics.iter().map(ToString::to_string).collect(),
         format: ConnectorFormat::LineProtocol,
         auto_offset_reset: "earliest".into(),
         topic_measurement_map: std::collections::HashMap::default(),
@@ -69,11 +75,24 @@ async fn wait_points(consumer: &KafkaConsumer, points: u64) {
     .unwrap_or_else(|_| panic!("never reached {points} points"));
 }
 
+async fn wait_status(consumer: &KafkaConsumer, what: &str, is: impl Fn(&ConnectorStatus) -> bool) {
+    let reached = tokio::time::timeout(Duration::from_secs(60), async {
+        while !is(&consumer.status().await) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "never {what}: {:?}",
+        consumer.status().await
+    );
+}
+
 /// A broker that refuses every fetch must not be asked again without a pause,
-/// and ingestion resumes once it relents. The client logs such a refusal and
-/// retries it without telling its caller, so the status cannot show it.
+/// the status names the refusal until it is lifted, and ingestion resumes then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_fetch_is_paced_and_recovered() {
+async fn a_refused_fetch_is_reported_paced_and_recovered() {
     let (broker, producer, consumer, _dir) = setup().await;
     let _ = producer
         .send(Record::new(TOPIC, "cpu watts=1i 1000"))
@@ -81,14 +100,24 @@ async fn a_refused_fetch_is_paced_and_recovered() {
         .unwrap();
     consumer.start().await.unwrap();
     wait_points(&consumer, 1).await;
+    wait_status(&consumer, "running", |s| *s == ConnectorStatus::Running).await;
 
     let fault = broker.inject(
         Fault::new(ApiKey::Fetch).then(Control::Error(ErrorCode::TopicAuthorizationFailed)),
     );
     fault.wait(1, Duration::from_secs(10)).await.unwrap();
+    wait_status(&consumer, "reconnecting", |s| {
+        *s == ConnectorStatus::Reconnecting
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let hits = fault.hits();
     assert!(hits < 40, "{hits} refused fetches in two seconds");
+    // Quiet polls between two refusals are not a recovery.
+    for _ in 0..50 {
+        assert!(!consumer.is_healthy().await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     fault.remove();
     let _ = producer
@@ -96,6 +125,35 @@ async fn a_refused_fetch_is_paced_and_recovered() {
         .await
         .unwrap();
     wait_points(&consumer, 2).await;
+    wait_status(&consumer, "healthy again", |s| {
+        matches!(s, ConnectorStatus::Running | ConnectorStatus::Idle)
+    })
+    .await;
+    consumer.stop().await.unwrap();
+}
+
+/// A topic the connector may not read is reported, from the first poll on,
+/// and does not hold up the ones it may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_without_read_access_does_not_stop_the_others() {
+    let (broker, producer, consumer, _dir) = setup_topics(&[TOPIC, "secret"]).await;
+    let only_describe = [krafka::admin::AclOperation::Describe]
+        .into_iter()
+        .collect();
+    assert!(broker.set_topic_authorized_operations("secret", Some(only_describe)));
+    consumer.start().await.unwrap();
+    wait_status(&consumer, "reconnecting", |s| {
+        *s == ConnectorStatus::Reconnecting
+    })
+    .await;
+    let start = std::time::Instant::now();
+    for i in 1..=20 {
+        let line = format!("cpu watts={i}i {i}000");
+        let _ = producer.send(Record::new(TOPIC, line)).await.unwrap();
+        wait_points(&consumer, i).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{start:?}");
+    assert!(!consumer.is_healthy().await);
     consumer.stop().await.unwrap();
 }
 

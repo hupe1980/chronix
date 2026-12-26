@@ -125,7 +125,8 @@ pub enum ParsedCondition {
 /// the user finds out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryTarget {
-    /// `webhook('https://…')`
+    /// `webhook('https://…')` (feature `webhook`)
+    #[cfg(feature = "webhook")]
     Webhook(String),
     /// `log`
     Log,
@@ -140,10 +141,25 @@ impl DeliveryTarget {
     #[must_use]
     pub fn channel_name(&self) -> String {
         match self {
+            #[cfg(feature = "webhook")]
             Self::Webhook(url) => format!("webhook:{url}"),
             Self::Log => "log".to_string(),
         }
     }
+}
+
+/// The target of a `webhook('…')` clause, or why it is refused.
+#[cfg(feature = "webhook")]
+fn webhook_target(url: String) -> Result<DeliveryTarget> {
+    crate::signal::ssrf::validate_webhook_url(&url)?;
+    Ok(DeliveryTarget::Webhook(url))
+}
+
+#[cfg(not(feature = "webhook"))]
+fn webhook_target(_url: String) -> Result<DeliveryTarget> {
+    Err(SignalError::InvalidConfig(
+        "webhook delivery is not in this build: enable the `webhook` feature of `chronix`".into(),
+    ))
 }
 
 /// ALTER TRIGGER sub-command.
@@ -428,10 +444,7 @@ fn parse_create(tokens: &[String]) -> Result<TriggerStatement> {
                         // expect closing paren
                         i += 4; // func ( 'arg' )
                         match func.as_str() {
-                            "webhook" => {
-                                crate::signal::ssrf::validate_webhook_url(&arg)?;
-                                deliver.push(DeliveryTarget::Webhook(arg));
-                            }
+                            "webhook" => deliver.push(webhook_target(arg)?),
                             broker @ ("nats" | "mqtt") => {
                                 return Err(SignalError::InvalidConfig(format!(
                                     "delivery channel {broker:?} does not exist: broker \
@@ -1077,6 +1090,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "webhook")]
     #[test]
     fn parse_create_with_deliver_and_cooldown() {
         let stmt = parse_trigger_sql(
@@ -1124,6 +1138,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "webhook")]
     #[test]
     fn parse_create_multi_deliver() {
         let stmt = parse_trigger_sql(
@@ -1152,6 +1167,16 @@ mod tests {
             }
             _ => panic!("Expected Create"),
         }
+    }
+
+    #[cfg(not(feature = "webhook"))]
+    #[test]
+    fn a_webhook_without_the_feature_is_refused_by_name() {
+        let err = parse_trigger_sql(
+            "CREATE TRIGGER t ON cpu WHEN value > 1.0 DELIVER webhook('https://a.com')",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`webhook` feature"), "{err}");
     }
 
     /// Broker delivery was removed. Accepting the syntax meant a trigger that
@@ -1339,6 +1364,7 @@ mod tests {
 
     // ── Delivery target wiring tests ─────
 
+    #[cfg(feature = "webhook")]
     #[test]
     fn execute_create_with_delivery_targets() {
         let engine = TriggerEngine::new();
@@ -1353,6 +1379,7 @@ mod tests {
         assert_eq!(t.delivery_targets[1], "log");
     }
 
+    #[cfg(feature = "webhook")]
     #[test]
     fn show_triggers_includes_delivery() {
         let engine = TriggerEngine::new();

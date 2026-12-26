@@ -97,6 +97,10 @@ q = "Can it replace Prometheus or InfluxDB?"
 a = "On a single node, for storage and queries: it accepts Prometheus remote write, OpenTelemetry metrics and InfluxDB line protocol, and answers PromQL. It does not scrape targets, and it does not run InfluxQL or Flux."
 
 [[extra.faq]]
+q = "Does Chronix scale out to a cluster?"
+a = "No. Chronix runs on one node, and there is no replication between nodes. Durability beyond the machine comes from checkpoints, backups and Parquet files on S3, GCS or Azure."
+
+[[extra.faq]]
 q = "Is it ready for production?"
 a = "Chronix is before 1.0. Acknowledged writes survive a crash, but a minor release may change the API or the file format, and there is no migration between formats. Read the changelog before you upgrade."
 +++

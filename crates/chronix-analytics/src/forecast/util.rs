@@ -51,6 +51,18 @@ pub fn median_interval(timestamps: &[i64]) -> i64 {
     median.max(1)
 }
 
+/// How many intervals after `last_ts` an observation at `timestamp` is: 1 for
+/// the next expected one, more when steps were skipped.
+///
+/// Rounded, because a reading arrives a little early as often as a little late.
+pub(crate) fn steps_since(last_ts: i64, timestamp: i64, interval_ns: i64) -> usize {
+    let interval = i128::from(interval_ns.max(1));
+    let elapsed = i128::from(timestamp) - i128::from(last_ts);
+    usize::try_from((elapsed + interval / 2) / interval)
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// Standard-normal quantile function `Φ⁻¹(p)`, for `p ∈ (0, 1)`.
 ///
 /// Acklam's rational approximation, whose relative error is below

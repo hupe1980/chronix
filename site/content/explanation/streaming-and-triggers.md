@@ -131,7 +131,7 @@ the backlog.
 | Channel | What it does |
 |---|---|
 | `log` | Writes the signal to the server log |
-| `webhook('…')` | POSTs a CloudEvents JSON body, signed per Standard Webhooks |
+| `webhook('…')` | POSTs a CloudEvents JSON body, signed per Standard Webhooks; embedded builds need the `webhook` feature |
 | metric | Counts signals by trigger and severity |
 
 Webhook deliveries are retried with exponential backoff (three retries by

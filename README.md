@@ -100,14 +100,15 @@ The embedded build carries only what it names.
 | `chronix` | `sql` | on | SQL through DataFusion; implies `analytics` |
 | `chronix` | `analytics` | on | Forecasting, anomaly detection, declared detectors |
 | `chronix`, `chronix-engine` | `field-encryption` | on | Per-column AES-256-GCM |
-| `chronix` | `streaming` | off | Change feed, subscriptions, triggers and webhooks |
+| `chronix` | `streaming` | off | Change feed, subscriptions and triggers |
+| `chronix` | `webhook` | off | Signed webhook delivery for triggers; adds an HTTP client; implies `streaming` |
 | `chronix` | `security` | off | API keys, JWT/OIDC, Cedar policies, audit, namespaces |
 | `chronix` | `pipeline` | off | The real-time pipeline; implies `analytics`, `streaming` and `security` |
 | `chronix`, `chronix-engine` | `object-store` | off | Parquet cold tier on S3, GCS or Azure |
 | `chronixd` | `console` | on | The console at `/console` |
 | `chronixd` | `mcp` | on | The MCP server: `/mcp` and `chronixd mcp` |
 | `chronixd` | `kafka`, `mqtt` | off | Ingestion connectors, pure Rust |
-| `chronixd` | `otlp` | off | OTLP trace export of the server's own spans |
+| `chronixd` | `otlp` | off | OTLP trace export: one span per request, in the caller's trace |
 | `chronixd` | `object-store` | off | Periodic cold archiving |
 
 ## Erasing an embedded database

@@ -144,7 +144,6 @@ let model = SarimaModel::from_config(SarimaConfig {
 | **Z-Score** | Statistical deviation | Gaussian-distributed metrics |
 | **Modified Z-Score** | MAD-based robust z-score | Metrics with outliers |
 | **IQR** (Interquartile Range) | Quartile-based fencing | Skewed distributions (handles zero-IQR gracefully) |
-| **DBSCAN** | Density-based clustering | Multimodal, non-linear patterns |
 | **Isolation Forest** | Random partitioning | High-dimensional data |
 | **Dynamic Threshold** | Rolling window adaptive | Non-stationary baselines |
 | **Forecast Residual** | Walk-forward forecast residuals | Trend/seasonal series with forecastable patterns |
@@ -160,7 +159,10 @@ The CUSUM detector supports two reset modes via `reset_after_alarm`:
 - **`false`** — Page (1954) convention: the cumulative sum continues accumulating
   after an alarm, reporting sustained shifts.
 
-Floor values are enforced: decision threshold `h ≥ 1e-3`, slack parameter `k ≥ 1e-4`.
+By default the decision threshold *h* is 4σ and the slack *k* 0.5σ of the training
+data. `CusumDetector::new(h, k)` sets them in the unit of the data, and
+`with_sigma_threshold` sets *h* as a multiple of σ. In streaming detection the
+configured `threshold` is that multiple.
 
 ### Walk-Forward Residuals (Forecast Residual Detector)
 

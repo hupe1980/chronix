@@ -109,8 +109,6 @@ That credential can take, verify and restore backups, and nothing else.
 | `ManageNamespaces` | namespaces and their quotas |
 | `ManageConfig` | the log level; rollups on a multi-tenant server |
 
-The schema's remaining administrative actions belong to the separate cluster binary.
-
 ### Two gates, and both have to pass
 
 An administrative request needs **both** the capability on its credential

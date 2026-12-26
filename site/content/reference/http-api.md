@@ -765,7 +765,7 @@ namespaces never see it.
 |---|---|---|
 | `running` | Connected and receiving | `1` |
 | `idle` | Connected, nothing arriving | `1` |
-| `reconnecting` | Cannot reach the broker; retrying with backoff | `0` |
+| `reconnecting` | Cannot reach the broker, or it refuses a topic; retrying with backoff | `0` |
 | `{"failed": "<reason>"}` | Several attempts failed. It keeps retrying | `0` |
 | `stopped` | Not started, or stopped | `0` |
 

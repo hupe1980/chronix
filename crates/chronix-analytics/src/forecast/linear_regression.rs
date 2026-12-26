@@ -3,13 +3,17 @@
 use crate::forecast::error::ForecastError;
 use crate::forecast::result::{ForecastResult, ModelParams, ModelType};
 use crate::forecast::traits::ForecastModel;
-use crate::forecast::util::{median_interval, validate_input};
+use crate::forecast::util::{median_interval, steps_since, validate_input};
 
 /// Ordinary Least Squares linear regression for trend forecasting.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct LinearRegressionModel {
     params: ModelParams,
     n_points: usize,
+    /// Steps without an observation since the fit; the next one is at
+    /// `n_points + skipped` on the x axis.
+    #[serde(default)]
+    skipped: usize,
     // Running sums for online update (Welford's)
     sum_x: f64,
     sum_y: f64,
@@ -38,6 +42,7 @@ impl LinearRegressionModel {
                 interval_ns: 0,
             },
             n_points: 0,
+            skipped: 0,
             sum_x: 0.0,
             sum_y: 0.0,
             sum_xy: 0.0,
@@ -125,6 +130,7 @@ impl ForecastModel for LinearRegressionModel {
         self.sum_xx = 0.0;
         self.sum_yy = 0.0;
         self.n_points = values.len();
+        self.skipped = 0;
 
         for (i, &y) in values.iter().enumerate() {
             let x = i as f64;
@@ -170,11 +176,11 @@ impl ForecastModel for LinearRegressionModel {
 
         // Centered sum of squares: Sxx = Σ(xi - x̄)² = sum_xx - n * x̄²
         let n_f = self.n_points as f64;
-        let x_bar = (n_f - 1.0) / 2.0;
+        let x_bar = self.sum_x / n_f;
         let sxx_centered = (self.sum_xx - n_f * x_bar * x_bar).max(1.0);
 
         for h in 1..=horizon {
-            let x = (self.n_points + h - 1) as f64;
+            let x = (self.n_points + self.skipped + h - 1) as f64;
             let ts = last_ts.saturating_add((h as i64).saturating_mul(*interval_ns));
             let pred = slope * x + intercept;
             let width =
@@ -199,9 +205,20 @@ impl ForecastModel for LinearRegressionModel {
         if !self.fitted {
             return Err(ForecastError::NotFitted);
         }
+        let ModelParams::LinearRegression {
+            start_ts,
+            interval_ns,
+            ..
+        } = self.params
+        else {
+            return Err(ForecastError::InvalidInput(
+                "unexpected model params variant".into(),
+            ));
+        };
+        self.skipped += steps_since(self.last_ts, timestamp, interval_ns) - 1;
         self.last_ts = timestamp;
 
-        let x = self.n_points as f64;
+        let x = (self.n_points + self.skipped) as f64;
         self.sum_x += x;
         self.sum_y += value;
         self.sum_xy += x * value;
@@ -210,20 +227,6 @@ impl ForecastModel for LinearRegressionModel {
         self.n_points += 1;
 
         // Recompute slope/intercept from running sums
-        let ModelParams::LinearRegression {
-            start_ts,
-            interval_ns,
-            ..
-        } = &self.params
-        else {
-            return Err(ForecastError::InvalidInput(
-                "unexpected model params variant".into(),
-            ));
-        };
-
-        let start_ts = *start_ts;
-        let interval_ns = *interval_ns;
-
         let n = self.n_points as f64;
         let mean_x = self.sum_x / n;
         let mean_y = self.sum_y / n;
@@ -303,7 +306,9 @@ mod tests {
         let mut model = LinearRegressionModel::new();
         model.fit(&ts, &vals).unwrap();
         model.update(50 * S, 50.0).unwrap();
-        assert_eq!(model.predict(1).unwrap().timestamps, vec![51 * S]);
+        let next = model.predict(1).unwrap();
+        assert_eq!(next.timestamps, vec![51 * S]);
+        assert!((next.values[0] - 51.0).abs() < 1e-9, "{:?}", next.values);
     }
 
     #[test]

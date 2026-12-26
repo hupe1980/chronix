@@ -32,7 +32,7 @@ use chronix_streaming::signal::{
     DeliveryRouter, LogChannel, MetricChannel, Severity, SignalEvent, SignalStore, TriggerEngine,
 };
 
-use tracing::{debug, info, trace};
+use tracing::{debug, trace};
 
 // ── Pipeline Configuration ──────────────────────────────────────────
 
@@ -66,8 +66,10 @@ pub struct PipelineConfig {
     /// `webhook-signature` the Standard Webhooks spec defines for exactly
     /// this, so sender and receivers can be updated in either order.
     /// The ordinary case is one entry.
+    #[cfg(feature = "webhook")]
     pub webhook_signing_secrets: Vec<String>,
     /// Timeout for a webhook request.
+    #[cfg(feature = "webhook")]
     pub webhook_timeout: std::time::Duration,
     /// Permit a webhook target that resolves inside the deployment's network.
     ///
@@ -80,6 +82,7 @@ pub struct PipelineConfig {
     /// It waives the *resolved-address* rule only. A URL naming a private
     /// address or an internal host literally is still refused by the trigger
     /// DSL, where the check costs nothing and the string is unambiguous.
+    #[cfg(feature = "webhook")]
     pub webhook_allow_private_targets: bool,
 }
 
@@ -92,8 +95,11 @@ impl Default for PipelineConfig {
             enable_metric_delivery: true,
             audit_memory_capacity: 50_000,
             forecast_horizon: 10,
+            #[cfg(feature = "webhook")]
             webhook_signing_secrets: Vec::new(),
+            #[cfg(feature = "webhook")]
             webhook_timeout: std::time::Duration::from_secs(10),
+            #[cfg(feature = "webhook")]
             webhook_allow_private_targets: false,
         }
     }
@@ -637,8 +643,10 @@ impl Pipeline {
         &self,
         targets: &[chronix_streaming::signal::DeliveryTarget],
     ) -> chronix_streaming::signal::error::Result<()> {
+        use chronix_streaming::signal::DeliveryTarget;
         use chronix_streaming::signal::error::SignalError;
-        use chronix_streaming::signal::{DeferredWebhookChannel, DeliveryTarget, WebhookConfig};
+        #[cfg(feature = "webhook")]
+        use chronix_streaming::signal::{DeferredWebhookChannel, WebhookConfig};
 
         for target in targets {
             let name = target.channel_name();
@@ -654,6 +662,7 @@ impl Pipeline {
                         "DELIVER log requires PipelineConfig::enable_log_delivery".into(),
                     ));
                 }
+                #[cfg(feature = "webhook")]
                 DeliveryTarget::Webhook(url) => {
                     if self.config.webhook_signing_secrets.is_empty() {
                         return Err(SignalError::InvalidConfig(
@@ -674,7 +683,7 @@ impl Pipeline {
                         .allow_private_targets(self.config.webhook_allow_private_targets),
                     );
                     self.delivery_router.add_channel(Box::new(channel));
-                    info!(url, "webhook delivery channel registered");
+                    tracing::info!(url, "webhook delivery channel registered");
                 }
             }
         }
@@ -1066,7 +1075,6 @@ mod tests {
             enable_log_delivery: false,
             enable_metric_delivery: false,
             audit_memory_capacity: 0,
-            forecast_horizon: 10,
             ..PipelineConfig::default()
         };
         let pipeline = Pipeline::with_config(config);

@@ -299,7 +299,10 @@ impl ContinuousForecastEngine {
         state.points_since_fit += 1;
 
         if let Err(e) = state.model.update(timestamp, value) {
-            warn!(measurement = %measurement, error = %e, "Incremental update failed");
+            warn!(measurement = %measurement, error = %e, "Incremental update failed, fitting again");
+            state.fitted = false;
+            state.last_prediction = None;
+            return Some(ForecastUpdate::Accumulating);
         }
 
         // Store 1-step-ahead prediction for next error calculation.
@@ -543,6 +546,34 @@ mod tests {
         // After fit, next point should be incremental
         let result = engine.process_point("cpu", &tags, &make_fields(55.0), 5_000_000_000);
         assert!(matches!(result, Some(ForecastUpdate::Incremental)));
+    }
+
+    #[test]
+    fn a_gap_too_long_to_bridge_fits_the_model_again() {
+        const S: i64 = 1_000_000_000;
+        let engine = ContinuousForecastEngine::new();
+        let arima = ModelType::Arima;
+        engine
+            .enable(ContinuousForecastConfig::new("cpu", arima).with_min_fit_points(30))
+            .unwrap();
+        let tags = make_tags("host1");
+        let write = |second: i64| {
+            let value = 50.0 + (second % 7) as f64;
+            engine.process_point("cpu", &tags, &make_fields(value), second * S)
+        };
+        for second in 0..30 {
+            write(second);
+        }
+        assert!(matches!(write(30), Some(ForecastUpdate::Incremental)));
+        assert!(matches!(
+            write(1_000_000),
+            Some(ForecastUpdate::Accumulating)
+        ));
+        assert!(matches!(write(1_000_001), Some(ForecastUpdate::InitialFit)));
+        assert!(matches!(
+            write(1_000_002),
+            Some(ForecastUpdate::Incremental)
+        ));
     }
 
     #[test]

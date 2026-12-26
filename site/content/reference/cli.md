@@ -65,8 +65,3 @@ connect to that server's `/mcp` endpoint instead.
 | `-c, --config PATH` | Database settings the directory needs, such as field-encryption keys; listen addresses are ignored |
 
 See [Use Chronix from an AI agent](@/guides/ai-agents.md).
-
-## Cluster binary
-
-Cluster mode is a separate, unpublished binary with extra role flags; see
-[Cluster (frozen)](@/reference/cluster.md).

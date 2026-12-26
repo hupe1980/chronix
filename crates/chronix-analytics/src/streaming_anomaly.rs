@@ -38,7 +38,8 @@ pub struct StreamingAnomalyConfig {
     pub field: Option<String>,
     /// Detector type to use.
     pub detector_type: DetectorType,
-    /// Anomaly threshold (meaning depends on detector type).
+    /// Anomaly threshold: multiples of the detector's own measure of spread
+    /// (σ, MAD or IQR). For CUSUM it is the decision threshold *h* in σ.
     pub threshold: f64,
     /// Whether streaming is enabled.
     pub enabled: bool,
@@ -134,9 +135,9 @@ impl SeriesState {
                     Some(config.threshold),
                 ))
             }
-            DetectorType::Cusum => {
-                Box::new(CusumDetector::new(None, None))
-            }
+            DetectorType::Cusum => Box::new(
+                CusumDetector::new(None, None).with_sigma_threshold(config.threshold),
+            ),
             // ForecastResidual requires a forecast model — fallback to ZScore
             DetectorType::ForecastResidual => {
                 warn!(
@@ -526,6 +527,42 @@ mod tests {
                     .is_some()
             });
             assert_eq!(started, Some(min_fit_points.max(10)), "{kind:?}");
+        }
+    }
+
+    /// The configured threshold decides, for every built-in detector.
+    #[test]
+    fn every_detector_type_uses_its_threshold() {
+        for kind in [
+            DetectorType::ZScore,
+            DetectorType::ModifiedZScore,
+            DetectorType::Iqr,
+            DetectorType::MovingAverageResidual,
+            DetectorType::DynamicThreshold,
+            DetectorType::Cusum,
+        ] {
+            let flags_a_jump = |threshold| {
+                let engine = StreamingAnomalyEngine::new();
+                engine
+                    .enable(StreamingAnomalyConfig::new("cpu", kind.clone(), threshold))
+                    .unwrap();
+                (0..60)
+                    .filter_map(|i| {
+                        let value = 50.0 + f64::from((i * 7) % 11) + f64::from(i / 59) * 60.0;
+                        engine.process_write(
+                            "cpu",
+                            &make_tags("a"),
+                            &make_fields(value),
+                            i64::from(i),
+                        )
+                    })
+                    .last()
+                    .unwrap()
+                    .score
+                    .is_anomaly
+            };
+            assert!(flags_a_jump(3.0), "{kind:?}");
+            assert!(!flags_a_jump(1000.0), "{kind:?}");
         }
     }
 

@@ -28,6 +28,14 @@ use crate::anomaly::traits::{
     AnomalyDetector, AnomalyScore, DetectorType, scale_floor, validate_lengths,
 };
 
+/// A common choice: one false alarm in about 170 points (ARL₀) with a slack of
+/// 0.5σ.
+const DEFAULT_H_SIGMAS: f64 = 4.0;
+
+fn default_h_sigmas() -> f64 {
+    DEFAULT_H_SIGMAS
+}
+
 /// Two-sided tabular CUSUM detector.
 ///
 /// Detects shifts in the mean of a time series by accumulating
@@ -41,6 +49,9 @@ pub struct CusumDetector {
     k: f64,
     /// Threshold set by the caller; `None` derives it at every fit.
     configured_h: Option<f64>,
+    /// Multiple of σ the threshold is derived with.
+    #[serde(default = "default_h_sigmas")]
+    h_sigmas: f64,
     /// Slack set by the caller; `None` derives it at every fit.
     configured_k: Option<f64>,
     /// Reference mean (μ₀), estimated during fit.
@@ -76,6 +87,7 @@ impl CusumDetector {
             h: h.unwrap_or(0.0),
             k: k.unwrap_or(0.0),
             configured_h: h.filter(|h| *h > 0.0),
+            h_sigmas: DEFAULT_H_SIGMAS,
             configured_k: k.filter(|k| *k > 0.0),
             target_mean: 0.0,
             target_std: 0.0,
@@ -84,6 +96,16 @@ impl CusumDetector {
             reset_after_alarm: true,
             fitted: false,
         }
+    }
+
+    /// Set the decision threshold as a multiple of σ, taken from the training
+    /// data at every [`fit`](AnomalyDetector::fit).
+    ///
+    /// It has no effect beside an `h` in the unit of the data.
+    #[must_use]
+    pub fn with_sigma_threshold(mut self, sigmas: f64) -> Self {
+        self.h_sigmas = sigmas;
+        self
     }
 
     /// Set whether cumulative sums are reset after each alarm.
@@ -125,9 +147,8 @@ impl AnomalyDetector for CusumDetector {
         // rounding error an alarm.
         self.target_std = scale_floor(variance.sqrt(), self.target_mean);
 
-        // 4σ is a common choice for ARL₀ ≈ 170, and 0.5σ detects shifts of
-        // about 1σ optimally.
-        self.h = self.configured_h.unwrap_or(4.0 * self.target_std);
+        // A slack of 0.5σ detects shifts of about 1σ optimally.
+        self.h = self.configured_h.unwrap_or(self.h_sigmas * self.target_std);
         self.k = self.configured_k.unwrap_or(0.5 * self.target_std);
 
         // Reset cumulative sums

@@ -1,8 +1,7 @@
-//! The server's command line, shared by every binary that runs it.
+//! The server's command line.
 //!
-//! [`ServerArgs`] is a `clap::Args` group: `chronixd` uses it as its whole
-//! command line, and `chronixd-cluster` flattens it beside its own flags, so
-//! the two binaries cannot drift apart.
+//! [`ServerArgs`] is a `clap::Args` group, so a binary that embeds the server
+//! can flatten it beside its own flags.
 
 use std::path::{Path, PathBuf};
 
@@ -200,7 +199,6 @@ fn print_resolved(config: &ServerConfig) {
         ("cold_archive", config.cold_archive.is_some()),
         ("kafka", config.kafka.is_some()),
         ("mqtt", config.mqtt.is_some()),
-        ("cluster", config.cluster.is_some()),
         ("tracing", config.tracing.is_some()),
     ]
     .into_iter()

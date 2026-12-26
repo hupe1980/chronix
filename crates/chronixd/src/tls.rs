@@ -21,10 +21,10 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+
 use tracing::warn;
 
-use crate::config::{ClusterTlsConfig, TlsConfig};
+use crate::config::TlsConfig;
 
 /// Install rustls's process-level crypto provider, once.
 ///
@@ -178,56 +178,6 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
     })?;
 
     Ok(key)
-}
-
-/// Load cluster mTLS client configuration from PEM files.
-///
-/// Returns a `tonic::transport::ClientTlsConfig` configured with:
-/// The CA certificate for verifying peer server certs
-/// The client identity (cert + key) for mutual authentication
-///
-/// # Errors
-///
-/// Returns an error if any PEM files cannot be read.
-pub fn load_cluster_client_tls(config: &ClusterTlsConfig) -> Result<ClientTlsConfig, TlsError> {
-    let ca_pem = std::fs::read(&config.ca_cert)
-        .map_err(|e| TlsError::Io(config.ca_cert.display().to_string(), e))?;
-    let cert_pem = std::fs::read(&config.cert)
-        .map_err(|e| TlsError::Io(config.cert.display().to_string(), e))?;
-    let key_pem = std::fs::read(&config.key)
-        .map_err(|e| TlsError::Io(config.key.display().to_string(), e))?;
-
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca_pem))
-        .identity(Identity::from_pem(cert_pem, key_pem));
-
-    Ok(tls)
-}
-
-/// Load cluster mTLS server configuration from PEM files.
-///
-/// Returns a `tonic::transport::ServerTlsConfig` configured with:
-/// The server identity (cert + key)
-/// The CA certificate for verifying client certs (mutual TLS)
-///
-/// # Errors
-///
-/// Returns an error if any PEM files cannot be read.
-pub fn load_cluster_server_tls(
-    config: &ClusterTlsConfig,
-) -> Result<tonic::transport::ServerTlsConfig, TlsError> {
-    let ca_pem = std::fs::read(&config.ca_cert)
-        .map_err(|e| TlsError::Io(config.ca_cert.display().to_string(), e))?;
-    let cert_pem = std::fs::read(&config.cert)
-        .map_err(|e| TlsError::Io(config.cert.display().to_string(), e))?;
-    let key_pem = std::fs::read(&config.key)
-        .map_err(|e| TlsError::Io(config.key.display().to_string(), e))?;
-
-    let tls = tonic::transport::ServerTlsConfig::new()
-        .identity(Identity::from_pem(cert_pem, key_pem))
-        .client_ca_root(Certificate::from_pem(ca_pem));
-
-    Ok(tls)
 }
 
 // ── Reloadable gRPC/Flight TLS ────────────────────────────────

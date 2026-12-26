@@ -205,7 +205,7 @@ fi
 # `.cedarschema` — which is also why this one is not limited to `*.rs`: a
 # guard's scope is part of its question, and the last scope that was too
 # narrow was this script's own.
-if grep -rnE '\b(ROADMAP|QUALITY|DECISIONS|RISKS|STORAGE|QUERY|SERVER|ARCHITECTURE|DATA_MODEL|OVERVIEW|SECURITY|ANALYTICS|STREAMING|ENCODING|CLUSTER|DESIGN_PARTNER|MARKET_LANDSCAPE)\.md\b' \
+if grep -rnE '\b(ROADMAP|QUALITY|DECISIONS|RISKS|STORAGE|QUERY|SERVER|ARCHITECTURE|DATA_MODEL|OVERVIEW|SECURITY|ANALYTICS|STREAMING|ENCODING|DESIGN_PARTNER|MARKET_LANDSCAPE)\.md\b' \
      crates 2>/dev/null; then
   note "a file inside a published crate names an architecture note, which is not published with it"
 fi
@@ -216,8 +216,6 @@ fi
 if grep -rnE '\b[DR][0-9]{1,3}\b' --include='Cargo.toml' crates 2>/dev/null; then
   note "a manifest cites a D/R identifier, which resolves only in concepts/"
 fi
-# Prose is scanned for `(D…)` and `see D…` only: the cluster pages draw R1, R2
-# and R3 as region names.
 if grep -rnE '\((D[0-9]{1,3}(, ?[DR][0-9]{1,3})*)\)|\bsee [DR][0-9]{1,3}\b' \
      README.md CONTRIBUTING.md site/content 2>/dev/null; then
   note "a published document cites a D/R identifier, which resolves only in concepts/"
@@ -240,7 +238,7 @@ for crate in $(unpublished_installs $PUBLISHED_REACHABLE); do
 done
 # The guard guards itself: a line naming an unpublished crate must be caught.
 selftest=$(mktemp)
-echo 'cargo install chronixd-cluster' > "$selftest"
+echo 'cargo install chronix-unpublished' > "$selftest"
 [ -n "$(unpublished_installs "$selftest")" ] \
   || note "the install-line check no longer catches an unpublished crate"
 rm -f "$selftest"
@@ -256,8 +254,8 @@ history_hits=$(
   { grep -rniE "$history_re" site/content README.md CONTRIBUTING.md \
       dashboards/README.md sdks/python/README.md 2>/dev/null || true
     grep -niE "$history_re" Cargo.toml crates/*/Cargo.toml 2>/dev/null || true
-    # Published crates only, and only their `src/`: tests, examples and the
-    # frozen tier are not rendered on docs.rs.
+    # Published crates only, and only their `src/`: tests and examples are
+    # not rendered on docs.rs.
     for c in $(scripts/publish-order.sh 2>/dev/null); do
       grep -rnE '^\s*//[!/]' --include='*.rs' "crates/$c/src" 2>/dev/null \
         | grep -iE "$history_re" || true
@@ -322,11 +320,10 @@ config_fields=$(
     | sed -E 's/^[[:space:]]+pub //; s/://' | sort -u
 )
 
-# The cluster tier is frozen; `guides/ingest.md` shows Telegraf's own output
-# config, which is not ours.
+# `guides/ingest.md` shows Telegraf's own output config, which is not ours.
 for page in $(find site/content -name '*.md' | sort); do
   case "$page" in
-    */cluster.md|*/ingest.md) continue ;;
+    */ingest.md) continue ;;
   esac
   [ -f "$page" ] || continue
   keys=$(awk '/^```toml/ {t=1; next} /^```/ {t=0} t' "$page" \
@@ -350,7 +347,7 @@ done
 echo "checking that documented settings are read…"
 for page in $(find site/content -name '*.md' | sort); do
   case "$page" in
-    */cluster.md|*/ingest.md) continue ;;
+    */ingest.md) continue ;;
   esac
   [ -f "$page" ] || continue
   keys=$(awk '/^```toml/ {t=1; next} /^```/ {t=0} t' "$page" \

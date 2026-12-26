@@ -337,11 +337,6 @@ write error. An encrypted column is refused by the Parquet export, the
 cold-tier archive and any rollup over its measurement. Full detail in
 [Security](@/reference/security.md#field-level-encryption).
 
-### Cluster
-
-`chronixd` refuses a `[cluster]` section. The section belongs to the separate,
-frozen `chronixd-cluster` binary; see [Cluster (frozen)](@/reference/cluster.md).
-
 ### Connectors
 
 ```toml

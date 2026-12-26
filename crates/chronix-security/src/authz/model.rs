@@ -80,14 +80,6 @@ pub enum ChronixAction {
     ManageConfig,
     /// Create, delete and inspect namespaces.
     ManageNamespaces,
-    /// Register, deregister and decommission cluster nodes.
-    ManageNodes,
-    /// Create regions and drive their state transitions.
-    ManageRegions,
-    /// Trigger cluster rebalancing.
-    ManageCluster,
-    /// Read cluster topology, routing and health.
-    ViewCluster,
 }
 
 impl ChronixAction {
@@ -101,10 +93,6 @@ impl ChronixAction {
         Self::ManageBackups,
         Self::ManageConfig,
         Self::ManageNamespaces,
-        Self::ManageNodes,
-        Self::ManageRegions,
-        Self::ManageCluster,
-        Self::ViewCluster,
     ];
 
     /// The Cedar action name, which is also its `Display`.
@@ -118,10 +106,6 @@ impl ChronixAction {
             Self::ManageBackups => "ManageBackups",
             Self::ManageConfig => "ManageConfig",
             Self::ManageNamespaces => "ManageNamespaces",
-            Self::ManageNodes => "ManageNodes",
-            Self::ManageRegions => "ManageRegions",
-            Self::ManageCluster => "ManageCluster",
-            Self::ViewCluster => "ViewCluster",
         }
     }
 

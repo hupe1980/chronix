@@ -16,8 +16,7 @@ cd "$(dirname "$0")/.."
 
 fail=0
 tmpflag=$(mktemp)
-# Aggregates whose members are each built on their own, and the frozen
-# cluster tier, which has its own compile-only job.
+# Aggregates whose members are each built on their own.
 EXEMPT_FEATURES="chronixd/all-connectors chronix/pipeline"
 note() { printf '%s\n' "$1" >&2; fail=1; }
 
@@ -114,6 +113,13 @@ for feats in "" "-F analytics"; do
     # shellcheck disable=SC2086
     if cargo tree -p chronix --no-default-features $feats -e normal -i chrono-tz >/dev/null 2>&1; then
         note "chrono-tz is in the embedded build (chronix --no-default-features $feats)."
+    fi
+done
+
+# The change feed alone carries no HTTP client or TLS stack.
+for dep in reqwest rustls rustls-platform-verifier; do
+    if cargo tree -p chronix --no-default-features --features streaming -e normal -i "$dep" >/dev/null 2>&1; then
+        note "$dep is in the streaming build without the webhook feature."
     fi
 done
 

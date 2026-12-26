@@ -1,6 +1,4 @@
-//! # chronix-multivariate
-//!
-//! Multi-series analysis for the Chronix time-series database.
+//! Multi-series analysis.
 //!
 //! ## Capabilities
 //!
@@ -13,7 +11,6 @@
 //! | Anomaly detection | [`MahalanobisDetector`], [`IsolationForestDetector`], [`PcaAnomalyDetector`] |
 //! | Forecasting | [`MultiLinearRegression`], [`VarModel`] |
 //! | Derived series | [`ArithmeticExpr`], [`LogReturnExpr`] |
-//! | Composite signals | [`CompositeSignalEngine`], [`CompositeSignalRule`] |
 //!
 //! ## Overview
 //!
@@ -23,26 +20,17 @@
 //!
 //! All multivariate anomaly detectors implement [`MultivariateAnomalyDetector`]
 //! and produce [`MultivariateAnomalyScore`] for uniform consumption.
-//!
-//! [`CompositeSignalEngine`] evaluates boolean rules over multiple series
-//! and emits signals via an async channel when conditions are met.
 
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
 
-mod composite;
 mod context;
 mod correlation;
 mod derived;
 mod error;
-/// Standalone Granger causality utilities.
 mod mv_anomaly;
 mod mv_forecast;
 
-pub use composite::{
-    AnalyticsResults, CompositeSignal, CompositeSignalEngine, CompositeSignalRule,
-    DEFAULT_SIGNAL_CHANNEL_CAPACITY, SignalReceiver, SignalSender, signal_channel,
-};
 pub use context::{ColumnarMatrix, MultiSeriesContext};
 pub use correlation::{
     CorrelationMethod, CrossCorrelationMatrix, KendallTau, LagCorrelation, PearsonCorrelation,

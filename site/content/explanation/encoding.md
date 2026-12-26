@@ -45,8 +45,7 @@ what remains:
 3. **Entropy coding.** It learns which ranges are common in this block and gives them
    short codes.
 
-That covers what used to take a codec for each of timestamps, counters, gauges and
-constants. One codec also means one decoder to secure, and no trial encoding: a flush
+These steps cover timestamps, counters, gauges and constants. One codec also means one decoder to secure, and no trial encoding: a flush
 encodes each block once.
 
 Values that are not decimals, such as the result of a sine, use their whole mantissa. No

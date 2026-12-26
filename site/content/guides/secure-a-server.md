@@ -245,8 +245,6 @@ A section that is absent is off; none of these has an `enabled` flag.
       typo is a refusal to start rather than a rule that never fires
 - [ ] Enable TLS — set `[tls] cert` and `[tls] key`
 - [ ] Require client certificates where the network is shared — set `[tls] client_ca`
-- [ ] Enable inter-node TLS (cluster builds) — set `[cluster.tls] ca_cert`,
-      `cert` and `key`
 - [ ] Enable audit logging — set `[audit] path`, and `hmac_key_env` so the
       chain is keyed rather than a recomputable hash
 - [ ] Use a dedicated CA for Chronix certificates

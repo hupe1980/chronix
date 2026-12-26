@@ -8,7 +8,7 @@
 //! - **Structured logging** via `tracing-subscriber` with `EnvFilter`
 //! - **JSON log format** for production deployments
 //! - **OpenTelemetry integration** (feature-gated `otlp`):
-//!   - W3C Trace Context propagation
+//!   - One span per request, continuing the caller's W3C trace
 //!   - OTLP gRPC export to an OpenTelemetry Collector
 //!   - Configurable sampling (ratio-based with always-on for errors)
 //!   - Trace-log correlation (trace/span IDs embedded in log output)
@@ -33,12 +33,8 @@
 
 mod config;
 mod init;
-mod propagation;
+mod request_span;
 
 pub use config::{LogFormat, OtlpConfig, SamplingStrategy, TracingConfig};
-#[cfg(feature = "otlp")]
-pub use init::replace_tracer_provider;
-pub use init::{TracingGuard, init_tracing, is_otel_active, update_log_filter};
-pub use propagation::{
-    extract_trace_context, inject_trace_context, make_trace_interceptor, with_trace_context,
-};
+pub use init::{TracingGuard, init_tracing, update_log_filter};
+pub(crate) use request_span::{rpc_span, trace_http};

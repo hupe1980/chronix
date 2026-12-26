@@ -52,22 +52,14 @@ pub fn pct_change(values: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Sliding first and second moments of the **non-NULL** values in a window,
-/// maintained by Welford add/remove.
+/// Mean and sum of squared deviations of the **non-NULL** values, by Welford.
 ///
-/// Welford rather than running sums of `x` and `x²`, because a metrics
-/// database's commonest series is a counter: values near 1e9 with a variance
-/// near 1 leave `Σx² − (Σx)²/n` with no significant digits at all. Welford
-/// never forms either square.
+/// Running sums of `x` and `x²` would lose every digit on a counter near 1e9
+/// with a variance near 1. A NULL (NaN) is not an observation, which matches
+/// `AVG(v) OVER (ROWS n PRECEDING)` in the same `SELECT`.
 ///
-/// `NULL` — a NaN in the caller's slice — is simply not an observation:
-/// nothing is added for it and nothing removed. That is what makes the whole
-/// family agree with `AVG(v) OVER (ROWS n PRECEDING)` sitting beside it in
-/// the same `SELECT`, and it is what the previous incremental form could not
-/// do. There, one NULL made `mean` and `m2` NaN, and every later row of the
-/// partition came out NULL too — until an exact recompute every 1024 steps
-/// silently healed it, so the damage ran to the next multiple of 1024 and a
-/// NULL at row 5 and one at row 1500 broke a different number of rows.
+/// Values are only ever added and [merged](Window::merge), never removed:
+/// taking a spike of 1e12 out again leaves its rounding error behind.
 #[derive(Debug, Default, Clone, Copy)]
 struct Moments {
     n: usize,
@@ -75,7 +67,19 @@ struct Moments {
     m2: f64,
 }
 
-impl Moments {
+/// An aggregate that [`rolling`] can slide.
+trait Window: Copy + Default {
+    /// The input of one row.
+    type Row: Copy;
+    /// Take in one row.
+    fn add(&mut self, row: Self::Row);
+    /// The aggregate over the rows of both sides (Chan, Golub and LeVeque).
+    fn merge(self, other: Self) -> Self;
+}
+
+impl Window for Moments {
+    type Row = f64;
+
     fn add(&mut self, x: f64) {
         if !x.is_finite() {
             return;
@@ -86,30 +90,28 @@ impl Moments {
         self.m2 += d * (x - self.mean);
     }
 
-    fn remove(&mut self, x: f64) {
-        if !x.is_finite() {
-            return;
+    fn merge(self, other: Self) -> Self {
+        if self.n == 0 {
+            return other;
         }
-        if self.n <= 1 {
-            *self = Self::default();
-            return;
+        if other.n == 0 {
+            return self;
         }
-        let prev_mean = self.mean;
-        self.n -= 1;
-        self.mean -= (x - prev_mean) / self.n as f64;
-        self.m2 -= (x - prev_mean) * (x - self.mean);
-        // Cancellation can leave a sum of squares just below zero.
-        if self.m2 < 0.0 {
-            self.m2 = 0.0;
+        let n = self.n + other.n;
+        let share = other.n as f64 / n as f64;
+        let d = other.mean - self.mean;
+        Self {
+            n,
+            mean: self.mean + d * share,
+            m2: self.m2 + other.m2 + d * d * share * self.n as f64,
         }
     }
+}
 
-    fn from_slice(xs: &[f64]) -> Self {
-        let mut m = Self::default();
-        for &x in xs {
-            m.add(x);
-        }
-        m
+impl Moments {
+    /// Mean, `NaN` with no observation.
+    fn mean(&self) -> f64 {
+        if self.n == 0 { f64::NAN } else { self.mean }
     }
 
     /// Sample standard deviation, `NaN` with fewer than two observations.
@@ -121,11 +123,45 @@ impl Moments {
     }
 }
 
-/// How often the sliding moments are rebuilt from the window exactly.
+/// `result` of every full trailing window of `window` rows; NAN before the
+/// first one.
 ///
-/// Welford's add/remove pair is self-correcting for the mean but not for
-/// `m2`, and a long series subtracts a great many times.
-const RECOMPUTE_INTERVAL: usize = 1024;
+/// The rows are cut into blocks of `window`. A window is then a suffix of one
+/// block and a prefix of the next, so it is one merge of two aggregates that
+/// hold nothing but its own rows (van Herk, Gil and Werman). Three operations
+/// a row whatever the window, and nothing is subtracted.
+fn rolling<W: Window>(
+    n: usize,
+    window: usize,
+    row: impl Fn(usize) -> W::Row,
+    result: impl Fn(&W) -> f64,
+) -> Vec<f64> {
+    let mut out = vec![f64::NAN; n];
+    if window == 0 || window > n {
+        return out;
+    }
+    // `suffix[k]` covers rows `k..window` of the block before the current one.
+    let mut suffix = vec![W::default(); window];
+    for start in (0..n).step_by(window) {
+        let mut prefix = W::default();
+        for k in 0..window.min(n - start) {
+            prefix.add(row(start + k));
+            if k + 1 == window {
+                out[start + k] = result(&prefix);
+            } else if start > 0 {
+                out[start + k] = result(&suffix[k + 1].merge(prefix));
+            }
+        }
+        if start + window < n {
+            let mut acc = W::default();
+            for k in (0..window).rev() {
+                acc.add(row(start + k));
+                suffix[k] = acc;
+            }
+        }
+    }
+    out
+}
 
 /// Rolling arithmetic mean of the non-NULL values in a trailing window.
 ///
@@ -135,53 +171,23 @@ const RECOMPUTE_INTERVAL: usize = 1024;
 /// answers the same question with the same NULL rule.
 #[must_use]
 pub fn rolling_mean(values: &[f64], window: usize) -> Vec<f64> {
-    let n = values.len();
-    if window == 0 || window > n {
-        return vec![f64::NAN; n];
-    }
-    let mut out = vec![f64::NAN; n];
-    let mut m = Moments::from_slice(&values[..window]);
-    out[window - 1] = if m.n == 0 { f64::NAN } else { m.mean };
-    for i in window..n {
-        m.remove(values[i - window]);
-        m.add(values[i]);
-        if (i - window + 1).is_multiple_of(RECOMPUTE_INTERVAL) {
-            m = Moments::from_slice(&values[i + 1 - window..=i]);
-        }
-        out[i] = if m.n == 0 { f64::NAN } else { m.mean };
-    }
-    out
+    rolling(values.len(), window, |i| values[i], Moments::mean)
 }
 
 /// Rolling sample standard deviation of the non-NULL values in a trailing
-/// window, by Welford's algorithm.
+/// window.
 ///
 /// Outputs NAN for the first `window - 1` rows and wherever the window holds
 /// fewer than two values (including `window == 1`): one reading has no
 /// measurable spread, which is what NULL says.
 #[must_use]
 pub fn rolling_std(values: &[f64], window: usize) -> Vec<f64> {
-    let n = values.len();
-    if window == 0 || window > n {
-        return vec![f64::NAN; n];
-    }
-    let mut out = vec![f64::NAN; n];
-    let mut m = Moments::from_slice(&values[..window]);
-    out[window - 1] = m.sample_std();
-    for i in window..n {
-        m.remove(values[i - window]);
-        m.add(values[i]);
-        if (i - window + 1).is_multiple_of(RECOMPUTE_INTERVAL) {
-            m = Moments::from_slice(&values[i + 1 - window..=i]);
-        }
-        out[i] = m.sample_std();
-    }
-    out
+    rolling(values.len(), window, |i| values[i], Moments::sample_std)
 }
 
-/// Sliding co-moments of the pairs in a window where **both** sides are
-/// non-NULL — pairwise-complete, as `PearsonCorrelation::compute` is over a
-/// whole partition.
+/// Co-moments of the pairs where **both** sides are non-NULL —
+/// pairwise-complete, as `PearsonCorrelation::compute` is over a whole
+/// partition.
 #[derive(Debug, Default, Clone, Copy)]
 struct CoMoments {
     n: usize,
@@ -192,8 +198,10 @@ struct CoMoments {
     cxy: f64,
 }
 
-impl CoMoments {
-    fn add(&mut self, x: f64, y: f64) {
+impl Window for CoMoments {
+    type Row = (f64, f64);
+
+    fn add(&mut self, (x, y): (f64, f64)) {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
@@ -208,50 +216,39 @@ impl CoMoments {
         self.cxy += dx * (y - self.my);
     }
 
-    fn remove(&mut self, x: f64, y: f64) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
+    fn merge(self, other: Self) -> Self {
+        if self.n == 0 {
+            return other;
         }
-        if self.n <= 1 {
-            *self = Self::default();
-            return;
+        if other.n == 0 {
+            return self;
         }
-        let (px, py) = (self.mx, self.my);
-        self.n -= 1;
-        let nf = self.n as f64;
-        self.mx -= (x - px) / nf;
-        self.my -= (y - py) / nf;
-        self.m2x -= (x - px) * (x - self.mx);
-        self.m2y -= (y - py) * (y - self.my);
-        self.cxy -= (x - px) * (y - self.my);
-        if self.m2x < 0.0 {
-            self.m2x = 0.0;
-        }
-        if self.m2y < 0.0 {
-            self.m2y = 0.0;
+        let n = self.n + other.n;
+        let share = other.n as f64 / n as f64;
+        let weight = share * self.n as f64;
+        let dx = other.mx - self.mx;
+        let dy = other.my - self.my;
+        Self {
+            n,
+            mx: self.mx + dx * share,
+            my: self.my + dy * share,
+            m2x: self.m2x + other.m2x + dx * dx * weight,
+            m2y: self.m2y + other.m2y + dy * dy * weight,
+            cxy: self.cxy + other.cxy + dx * dy * weight,
         }
     }
+}
 
-    fn from_slices(xs: &[f64], ys: &[f64]) -> Self {
-        let mut c = Self::default();
-        for (&x, &y) in xs.iter().zip(ys) {
-            c.add(x, y);
-        }
-        c
-    }
-
+impl CoMoments {
     /// Pearson correlation, `NaN` with fewer than two pairs or when either
     /// side has no spread — `0.0` there would assert "uncorrelated" where
     /// the truth is "there is nothing to correlate".
     fn correlation(&self) -> f64 {
-        if self.n < 2 {
+        let denom = self.m2x.sqrt() * self.m2y.sqrt();
+        if self.n < 2 || denom == 0.0 {
             return f64::NAN;
         }
-        let denom = (self.m2x * self.m2y).sqrt();
-        if denom < f64::EPSILON {
-            return f64::NAN;
-        }
-        self.cxy / denom
+        (self.cxy / denom).clamp(-1.0, 1.0)
     }
 }
 
@@ -261,22 +258,12 @@ impl CoMoments {
 /// fewer than two complete pairs.
 #[must_use]
 pub fn rolling_corr(a: &[f64], b: &[f64], window: usize) -> Vec<f64> {
-    let n = a.len().min(b.len());
-    if window < 2 || window > n {
-        return vec![f64::NAN; n];
-    }
-    let mut out = vec![f64::NAN; n];
-    let mut c = CoMoments::from_slices(&a[..window], &b[..window]);
-    out[window - 1] = c.correlation();
-    for i in window..n {
-        c.remove(a[i - window], b[i - window]);
-        c.add(a[i], b[i]);
-        if (i - window + 1).is_multiple_of(RECOMPUTE_INTERVAL) {
-            c = CoMoments::from_slices(&a[i + 1 - window..=i], &b[i + 1 - window..=i]);
-        }
-        out[i] = c.correlation();
-    }
-    out
+    rolling(
+        a.len().min(b.len()),
+        window,
+        |i| (a[i], b[i]),
+        CoMoments::correlation,
+    )
 }
 
 /// Z-score normalisation against the partition's own mean and sample
@@ -289,9 +276,10 @@ pub fn rolling_corr(a: &[f64], b: &[f64], window: usize) -> Vec<f64> {
 #[must_use]
 pub fn zscore(values: &[f64]) -> Vec<f64> {
     let n = values.len();
-    let m = Moments::from_slice(values);
+    let mut m = Moments::default();
+    values.iter().for_each(|&v| m.add(v));
     let std = m.sample_std();
-    if !std.is_finite() || std < f64::EPSILON {
+    if !std.is_finite() || std == 0.0 {
         return vec![f64::NAN; n];
     }
     values
@@ -420,6 +408,97 @@ mod tests {
             + (4.0_f64 - 10.0 / 3.0).powi(2))
             / 2.0;
         assert!(approx(r[2], expected.sqrt(), 1e-9));
+    }
+
+    /// A window that holds no spike answers as if there had never been one,
+    /// at every row and for every block alignment.
+    #[test]
+    fn a_spike_leaves_no_trace_in_later_windows() {
+        let wave = |i: usize| (i * 7 % 11) as f64 * 0.1;
+        let clean: Vec<f64> = (0..200).map(wave).collect();
+        let other: Vec<f64> = (0..200).map(|i| (i * 5 % 13) as f64 * 0.1).collect();
+        for window in [2, 3, 7, 10, 64] {
+            for at in [0, 9, 20, 77] {
+                let mut spiked = clean.clone();
+                spiked[at] = 1e15;
+                let after = at + window;
+                assert_eq!(
+                    rolling_mean(&spiked, window)[after..],
+                    rolling_mean(&clean, window)[after..]
+                );
+                assert_eq!(
+                    rolling_std(&spiked, window)[after..],
+                    rolling_std(&clean, window)[after..]
+                );
+                assert_eq!(
+                    rolling_corr(&spiked, &other, window)[after..],
+                    rolling_corr(&clean, &other, window)[after..]
+                );
+            }
+        }
+    }
+
+    /// Every window equals the same aggregate computed on its own.
+    #[test]
+    fn rolling_matches_each_window_computed_alone() {
+        let v: Vec<f64> = (0..97)
+            .map(|i| match i % 9 {
+                4 => f64::NAN,
+                _ => 1e9 + (i * 7 % 11) as f64,
+            })
+            .collect();
+        for window in [1, 2, 5, 32, 96, 97] {
+            let std = rolling_std(&v, window);
+            let mean = rolling_mean(&v, window);
+            for end in 0..v.len() {
+                if end + 1 < window {
+                    assert!(mean[end].is_nan() && std[end].is_nan());
+                    continue;
+                }
+                let w: Vec<f64> = v[end + 1 - window..=end]
+                    .iter()
+                    .copied()
+                    .filter(|x| x.is_finite())
+                    .collect();
+                let n = w.len() as f64;
+                let m = w.iter().map(|x| x - 1e9).sum::<f64>() / n;
+                let s = (w.iter().map(|x| (x - 1e9 - m).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+                if w.is_empty() {
+                    assert!(mean[end].is_nan());
+                } else {
+                    assert!((mean[end] - 1e9 - m).abs() < 1e-5);
+                }
+                if w.len() < 2 {
+                    assert!(std[end].is_nan());
+                } else {
+                    assert!((std[end] - s).abs() < 1e-6, "{window} {end}");
+                }
+            }
+        }
+    }
+
+    /// The unit a series is recorded in does not decide whether it has spread.
+    #[test]
+    fn small_units_are_not_constant() {
+        let v: Vec<f64> = (0..50).map(|i| (i * 7 % 11) as f64).collect();
+        let tiny: Vec<f64> = v.iter().map(|x| x * 1e-20).collect();
+        for (a, b) in [
+            (zscore(&v), zscore(&tiny)),
+            (rolling_corr(&v, &v, 5), rolling_corr(&tiny, &tiny, 5)),
+        ] {
+            for (x, y) in a.iter().zip(&b) {
+                assert!(
+                    (x - y).abs() < 1e-9 || (x.is_nan() && y.is_nan()),
+                    "{x} {y}"
+                );
+            }
+        }
+        assert!(
+            rolling_corr(&[0.1; 9], &v[..9], 4)
+                .iter()
+                .all(|c| c.is_nan())
+        );
+        assert!(zscore(&[0.1; 9]).iter().all(|z| z.is_nan()));
     }
 
     #[test]
