@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # Every publishable crate still packages, and carries its readme.
 #
-# The packaging step is otherwise exercised only on release day, which is the
-# worst time to find out it does not work: a release once stopped on its first
-# crate. `cargo package --list` runs the same checks a real publish does —
-# including the working-directory cleanliness check — without compiling or
-# uploading anything, so the whole sweep costs seconds on every commit.
+# `cargo package --list` makes the checks a publish does, including the clean
+# working directory, without compiling or uploading.
 #
 # There is **one** changelog, at the repository root. Crates do not carry a
 # copy; the README and the facade's rustdoc link it by absolute URL.

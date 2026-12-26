@@ -106,7 +106,7 @@ impl TokenBucket {
 
 /// Why [`TokenBucket::check_n`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
+pub enum BucketRefusal {
     /// The cost fits the bucket once it refills for this long.
     Wait(Duration),
     /// The cost is larger than the bucket can ever hold — retrying the same
@@ -119,13 +119,13 @@ impl TokenBucket {
     /// intervals and a tolerance of the whole burst.
     ///
     /// All or nothing — a refused request takes no tokens. `n` larger than
-    /// the burst is [`Refusal::Never`], which is what lets a caller tell "back
+    /// the burst is [`BucketRefusal::Never`], which is what lets a caller tell "back
     /// off" from "split this".
-    pub fn check_n(&self, n: u64) -> Result<(), Refusal> {
+    pub fn check_n(&self, n: u64) -> Result<(), BucketRefusal> {
         let tolerance = self.burst_ns.saturating_add(self.interval_ns);
         let cost = n.saturating_mul(self.interval_ns);
         if cost > tolerance {
-            return Err(Refusal::Never);
+            return Err(BucketRefusal::Never);
         }
         let now_ns = self.epoch.elapsed().as_nanos() as u64;
         let mut tat = self.tat_ns.load(Ordering::Acquire);
@@ -134,7 +134,7 @@ impl TokenBucket {
             let next_tat = effective_tat.saturating_add(cost);
             let ahead = next_tat - now_ns;
             if ahead > tolerance {
-                return Err(Refusal::Wait(Duration::from_nanos(ahead - tolerance)));
+                return Err(BucketRefusal::Wait(Duration::from_nanos(ahead - tolerance)));
             }
             match self.tat_ns.compare_exchange_weak(
                 tat,
@@ -230,8 +230,8 @@ impl NamespaceIngestLimiter {
         if let Some(bucket) = bucket {
             match bucket.check_n(points) {
                 Ok(()) => {}
-                Err(Refusal::Never) => return Err(IngestRefusal::BatchTooLarge),
-                Err(Refusal::Wait(wait)) => {
+                Err(BucketRefusal::Never) => return Err(IngestRefusal::BatchTooLarge),
+                Err(BucketRefusal::Wait(wait)) => {
                     let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
                     return Err(IngestRefusal::RetryAfterMs(ms));
                 }
@@ -594,7 +594,7 @@ mod tests {
         let b = bucket(1000);
         assert_eq!(b.check_n(600), Ok(()));
         // 400 left; 500 does not fit and must not consume the 400.
-        assert!(matches!(b.check_n(500), Err(Refusal::Wait(_))));
+        assert!(matches!(b.check_n(500), Err(BucketRefusal::Wait(_))));
         assert_eq!(b.check_n(400), Ok(()));
     }
 
@@ -602,7 +602,7 @@ mod tests {
     fn check_n_reports_the_wait_until_the_cost_fits() {
         let b = bucket(1000);
         assert_eq!(b.check_n(1000), Ok(()));
-        let Err(Refusal::Wait(wait)) = b.check_n(100) else {
+        let Err(BucketRefusal::Wait(wait)) = b.check_n(100) else {
             panic!("an empty bucket must ask for a wait");
         };
         // 100 points at 1000/s refill in ~100 ms.
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn check_n_larger_than_the_burst_is_never_admissible() {
         let b = bucket(1000);
-        assert_eq!(b.check_n(1001), Err(Refusal::Never));
+        assert_eq!(b.check_n(1001), Err(BucketRefusal::Never));
         // …and it took nothing.
         assert_eq!(b.check_n(1000), Ok(()));
     }

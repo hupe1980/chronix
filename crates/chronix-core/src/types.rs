@@ -516,6 +516,21 @@ pub enum FieldValue {
 }
 
 impl FieldValue {
+    /// Bytes the value holds on the heap.
+    #[must_use]
+    pub fn heap_size(&self) -> usize {
+        match self {
+            Self::String(s) => s.capacity(),
+            Self::Histogram(h) => {
+                std::mem::size_of_val(&**h)
+                    + std::mem::size_of_val(&*h.positive)
+                    + std::mem::size_of_val(&*h.negative)
+                    + std::mem::size_of_val(&*h.custom_values)
+            }
+            Self::F64(_) | Self::I64(_) | Self::U64(_) | Self::Bool(_) | Self::Decimal(_) => 0,
+        }
+    }
+
     /// Returns a human-readable type name for error messages.
     #[inline]
     #[must_use]
@@ -733,13 +748,18 @@ pub const RESERVED_COLUMN_NAMES: &[&str] =
 /// overhead on hot paths and making `clone()` allocation-free.
 #[derive(Debug, Serialize)]
 pub struct SeriesKey {
-    measurement: String,
+    #[serde(serialize_with = "serialize_str")]
+    measurement: Arc<str>,
     #[serde(serialize_with = "serialize_tags")]
     tags: Arc<Tags>,
     /// Pre-computed canonical string form.  Excluded from equality, hash,
     /// and serde because it is a pure function of (`measurement`, `tags`).
     #[serde(skip)]
     canonical: Arc<str>,
+}
+
+fn serialize_str<S: serde::Serializer>(value: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value)
 }
 
 /// Shadow struct for serde deserialization of `SeriesKey`.
@@ -759,7 +779,7 @@ impl<'de> serde::Deserialize<'de> for SeriesKey {
         let wire = SeriesKeyWire::deserialize(deserializer)?;
         let canonical = Self::compute_canonical(&wire.measurement, &wire.tags);
         Ok(Self {
-            measurement: wire.measurement,
+            measurement: wire.measurement.into(),
             tags: wire.tags,
             canonical,
         })
@@ -770,9 +790,8 @@ impl Clone for SeriesKey {
     fn clone(&self) -> Self {
         Self {
             measurement: self.measurement.clone(),
-            tags: self.tags.clone(),
-            // Arc<str> clone is just a reference count increment.
-            canonical: self.canonical.clone(),
+            tags: Arc::clone(&self.tags),
+            canonical: Arc::clone(&self.canonical),
         }
     }
 }
@@ -866,11 +885,7 @@ impl SeriesKey {
                     .map(|(k, v)| 1 + k.len() + 1 + v.len())
                     .sum::<usize>(),
         );
-        push_canonical(
-            &mut s,
-            measurement,
-            tags.as_slice().iter().map(|(k, v)| (&**k, &**v)),
-        );
+        push_canonical(&mut s, measurement, tags.iter().map(|(k, v)| (&**k, &**v)));
         Arc::from(s.as_str())
     }
 
@@ -910,7 +925,7 @@ impl SeriesKey {
         let canonical = Self::compute_canonical(&measurement, &tags);
 
         Ok(Self {
-            measurement,
+            measurement: measurement.into(),
             tags,
             canonical,
         })
@@ -1264,6 +1279,23 @@ impl TombstoneSet {
         })
     }
 
+    /// The inclusive time ranges of `canonical` that are masked in `segment`.
+    ///
+    /// [`is_tombstoned_in`](Self::is_tombstoned_in) for a pass that visits a
+    /// series' rows together and would otherwise look it up for each.
+    #[must_use]
+    pub fn masked_ranges(&self, canonical: &str, segment: u64) -> Vec<(i64, i64)> {
+        self.inner
+            .get(canonical)
+            .map_or_else(Vec::new, |tombstones| {
+                tombstones
+                    .iter()
+                    .filter(|t| t.segments.contains(&segment))
+                    .map(|t| t.time_range)
+                    .collect()
+            })
+    }
+
     /// Does any tombstone cover `(canonical, timestamp)` in any segment?
     ///
     /// For bookkeeping — deciding whether a re-materialised rollup bucket
@@ -1293,16 +1325,6 @@ impl TombstoneSet {
             }
         }
         n
-    }
-
-    /// Whether any tombstone exists for a series, at any timestamp.
-    ///
-    /// For bookkeeping only — reclaiming tombstones, reporting, tests. Using
-    /// it to filter rows is the bug described on
-    /// [`is_tombstoned_in`](Self::is_tombstoned_in).
-    #[must_use]
-    pub fn contains_series(&self, canonical: &str) -> bool {
-        self.inner.contains_key(canonical)
     }
 
     /// Iterate over every tombstone in the set.
@@ -1404,15 +1426,12 @@ pub struct SealedSection {
 
 /// Lifecycle state for a segment file.
 ///
-/// Tracks whether a segment is actively serving queries, being compacted,
-/// or has been soft-deleted and is waiting for garbage collection.
+/// Tracks whether a segment is actively serving queries, or has been soft-deleted and is waiting for garbage collection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SegmentState {
     /// Active — serving reads and writes.
     #[default]
     Active,
-    /// Being compacted — still serving reads.
-    Compacting,
     /// Soft-deleted — queued for garbage collection.
     SoftDeleted {
         /// When the segment was marked for deletion (millis since epoch).
@@ -1424,7 +1443,6 @@ impl std::fmt::Display for SegmentState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Active => write!(f, "Active"),
-            Self::Compacting => write!(f, "Compacting"),
             Self::SoftDeleted { deleted_at_ms } => {
                 write!(f, "SoftDeleted(at={deleted_at_ms})")
             }
@@ -1561,6 +1579,19 @@ impl Point {
             fields: sorted_fields,
             timestamp,
         })
+    }
+
+    /// Rebuild a point from parts that were a valid point before: the
+    /// memtable stores a point's series key and fields apart.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_stored(series_key: SeriesKey, fields: Fields, timestamp: Timestamp) -> Self {
+        debug_assert!(fields.is_sorted_by(|a, b| a.0 < b.0));
+        Self {
+            series_key,
+            fields,
+            timestamp,
+        }
     }
 
     /// Returns the series key for this point.
@@ -2316,7 +2347,7 @@ mod proptests {
         assert_eq!(removed.len(), 2);
         assert_eq!(set.tombstone_count(), 1);
         assert!(
-            !set.contains_series("cpu\0host=b"),
+            set.iter().all(|t| t.series_canonical != "cpu\0host=b"),
             "empty series entries are dropped"
         );
         // The survivor was issued against segment 2 and masks rows from it.

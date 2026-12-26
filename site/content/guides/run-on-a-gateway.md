@@ -4,71 +4,63 @@ description = "Fit Chronix on a 512 MB gateway: the small preset, memory budgets
 weight = 90
 +++
 
-For a memory-constrained gateway, start with `Chronix::open_small` (or `[database]` settings to match). Measure the full workload before choosing RAM. [Edge resource budget](@/guides/edge-budget.md). For a device handover, release other handles and call `db.erase()?` to remove its live local history. [Decommission an embedded store](@/guides/operate.md#decommission-an-embedded-store).
-
-## Workload Profiles
-
-Every engine knob lives under `[database]`. The defaults suit a workstation;
-these are the two directions worth moving in.
-
-### Ingestion-heavy
-
-High write throughput with periodic batch queries — IoT, infrastructure
-monitoring.
+On a memory-constrained gateway, open the database with `Chronix::open_small`. It presets
+small memtables, one compaction worker, serial reads and a log sync every five seconds for
+a box with 512 MB. For `chronixd`, set the same under `[database]`:
 
 ```toml
 [database]
-wal_fsync_policy = "periodic_5000" # fsync every 5 s, not every batch
-memtable_flush_threshold = 67108864 # Bytes, 64 MiB per flush
-max_memtable_memory = 268435456    # 256 MiB across all shards
-compaction_concurrency = 4         # More parallel compaction
-compression = "lz4"                # Cheapest to write
+memtable_flush_threshold = 8388608  # 8 MiB
+max_memtable_memory = 25165824      # 24 MiB
+wal_max_file_size = 8388608         # 8 MiB: a short replay after a crash
+wal_fsync_policy = "periodic_5000"
+cdc_capacity = 4096
+compaction_concurrency = 1
+parallelism = "serial"
 ```
 
-`per_write` and `per_batch` wait for the corresponding WAL sync before acknowledging a write or batch. `periodic_<ms>` allows an acknowledged batch to remain in the process buffer between syncs. Power-loss behavior also depends on the filesystem and storage controller honoring flushes. Flash wear depends on bytes written, the device and its write amplification. [Measure writes and recovery](@/guides/edge-budget.md).
+Then measure your own workload on the device, as [Edge budget](@/guides/edge-budget.md)
+describes.
 
-**An encrypted column costs nothing measurable on the write path.** Its
-values are sealed in the write-ahead log once per batch per key, and on
-`cargo bench --bench chronix_bench -- insert_batch_sealed` a 10 000-point
-batch takes 20.3 ms with or without an encrypted field (Apple M4 Pro,
-`per_batch` fsync): the fsync dominates, not the AES-GCM.
+## Fewer writes to flash
 
-### Query-heavy
+`wal_fsync_policy` decides when a write is acknowledged:
 
-Analytical queries over large ranges — dashboards, model training.
+| Policy | A power cut can lose | Syncs |
+|---|---|---|
+| `per_batch` (default) | nothing acknowledged | one per batch |
+| `periodic_5000` (`open_small`) | the last 5 seconds | one every 5 s |
 
-```toml
-[database]
-wal_fsync_policy = "per_batch"
-segment_cache_size = 536870912     # Bytes, 512 MiB cache budget
-enable_last_value_cache = true     # Sub-100 µs "latest value" reads
-compression = "zstd"               # Smaller segments, less I/O per scan
-zstd_level = 6
-float_encoding = "pco"             # Best ratio on real metric data
+If those five seconds matter, set `per_batch` and write larger batches: 50 readings in one
+batch cost one sync.
+
+[Encrypting a column](@/reference/security.md#field-level-encryption) adds no measurable
+cost to a write; the sync dominates.
+
+## Build for the CPU
+
+Rust's baseline for aarch64 Linux leaves out the CRC-32C instruction, which Chronix uses
+for every checksum. Every 64-bit Raspberry Pi and current ARM server has it. The released
+`chronixd` binaries use it; enable it in your own build:
+
+```sh
+RUSTFLAGS="-C target-feature=+crc" cargo build --release --target aarch64-unknown-linux-musl
 ```
 
-### Constrained gateway
-
-`Chronix::open_small()` presets all of this for a 512 MB box; the
-`gateway_footprint` example measures the result. See **Memory Tuning**
-below for what the budget actually contains.
-
-## Memory Tuning
+## Memory
 
 ### What the engine holds
 
-`DatabaseStatistics::resident_memory_bytes()` is the sum of four terms, each
+`DatabaseStatistics::resident_memory_bytes()` is the sum of three terms, each
 reported separately and each exported as a gauge:
 
 | Term | Gauge | Grows with |
 |---|---|---|
 | Memtables | `chronix_memtable_memory_bytes` | Unflushed rows; bounded by `max_memtable_memory` |
-| String interners | `chronix_interner_memory_bytes` | **Cardinality** — tag keys, tag values, measurement names |
 | WAL writer buffer | `chronix_wal_buffer_bytes` | Fixed |
 | Catalog, schemas, tombstones | `chronix_catalog_memory_bytes` | Segment count; reclaimed by compaction |
 
-Two things are deliberately *not* in that sum, because they are not the
-engine's to hold:
+Two things are not in that sum:
 
 - **A query's working set.** DataFusion allocates against its own pool,
   bounded by `per_query_memory_limit` (256 MiB by default). On a small box
@@ -78,54 +70,41 @@ engine's to hold:
   default, 4 096 under `open_small`. A deployment that never reads the CDC
   stream pays nothing for it.
 
-### A constrained gateway, measured
+### Measured
 
-`examples/gateway_footprint.rs` runs the design partner's workload — 50 series
+`examples/gateway_footprint.rs` runs a small gateway's workload — 50 series
 at 1 Hz for an hour, a 1 s → 1 min → 15 min rollup cascade, then the SQL and
 PromQL a dashboard would issue:
 
 ```text
-step                                     heap  memtable interner    WAL  catalog
-open_small                                0.1       0.0     0.00   0.06     0.00
-180 000 points written                   10.3       8.0     0.01   0.06     0.00
-flushed                                   0.2       0.0     0.00   0.06     0.00
-3300 rollup points materialised           1.4       0.8     0.02   0.06     0.00
-SQL group-by, 15-minute view, PromQL      1.6       0.8     0.02   0.06     0.00
+MiB                                      heap  memtable    WAL  catalog
+open_small                                0.1       0.0   0.06     0.00
+180 000 points written                    6.2       6.0   0.06     0.00
+flushed                                   0.2       0.0   0.06     0.00
+3300 rollup points materialised           1.1       0.8   0.06     0.00
+SQL group-by, 15-minute view, PromQL      1.3       0.8   0.06     0.00
 
-peak heap under 25 MiB
+peak heap 14.7 MiB
 ```
 
-The peak is the flush's Arrow batch plus the encoder's scratch, both
-transient. What settles is 1.6 MiB.
+The peak is the flush: one Arrow batch and the encoder's scratch space, both freed
+afterwards. The whole process, with SQL compiled in, stays near 61 MiB resident.
 
 ### A declared detector's pass
 
-`detector_pass` in `chronix_bench` times one maintenance pass at the same
-shape — a minute of 50 series at 1 Hz, 3 000 points scored and written as
-verdicts: **15.6 ms** with one baseline per series and **15.8 ms** with a
-Europe/Berlin quarter-hour season (`seasonal_15m_1d`) on an Apple M4 Pro.
-Placing a point in its slot costs a constant few zone lookups; nearly all of
-the pass is the verdict write — nine fields a point, one fsync. At one pass a
-minute that is a quarter of a thousandth of one core.
+Scoring one minute of 50 series at 1 Hz and writing the 3,000 verdicts takes about
+17 ms on an Apple M4 Pro, and 20 ms with a quarter-hour season in local time
+(`detector_pass` in `chronix_bench`). Writing the verdicts is most of it. At one pass a
+minute, that is 0.03 % of one core.
 
 ### Server-side budgets
 
-```text
-Write path  = memtable + WAL buffer + compaction buffers
-  max_memtable_memory      64–256 MB, depending on cardinality
-  compaction               ~128 MB per concurrent worker
+| Setting | Bounds | Start with |
+|---|---|---|
+| `max_memtable_memory` | Unflushed data | 64–256 MB; more with many series |
+| `per_query_memory_limit` | One query's working set | 64–256 MB |
+| `max_concurrent_queries` | How many of those exist at once | The cores you can spare |
+| `compaction_concurrency` | Parallel merges, each with its own buffers | 1 on a gateway |
 
-Read path   = segment cache + per-query pool
-  segment_cache_size       1–8 GB — larger means fewer disk reads
-  per_query_memory_limit   64–256 MB per concurrent query
-```
-
-## Numerical Precision
-
-### Kahan Compensated Summation
-
-All SIMD sum paths (scalar fallback, SSE2, AVX2, AVX-512, NEON) use Kahan
-compensated summation. This reduces floating-point rounding error from O(nε)
-(naive accumulation) to O(ε), ensuring accurate aggregation results even on
-very large series (millions of points). No configuration is required — Kahan
-summation is always active.
+Segment files are memory-mapped, so the operating system caches what is read
+often. That memory counts as resident but is given back under pressure.

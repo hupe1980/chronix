@@ -151,11 +151,10 @@ fn response(info: chronix::DetectorInfo, visible_name: String) -> DetectorRespon
 /// `GET /api/v1/detectors` — list declared detectors.
 pub async fn list_detectors_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Query(pagination): Query<PaginationParams>,
 ) -> Result<Json<PaginatedResponse<DetectorResponse>>, ServerError> {
-    let prefix =
-        crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(|ns| format!("{ns}/"));
+    let prefix = caller.scope.as_ref().map(|ns| format!("{ns}/"));
     let db = state.db.clone();
     let infos = tokio::task::spawn_blocking(move || db.detectors())
         .await
@@ -187,11 +186,10 @@ pub async fn list_detectors_handler(
 /// an identical re-declaration; `409` if the name holds a different one.
 pub async fn declare_detector_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(body): Json<DeclareDetectorRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let qualified = match &scope {
         None => body.name.clone(),
         Some(ns) => format!("{ns}/{}", body.name),
@@ -264,7 +262,7 @@ pub async fn declare_detector_handler(
     tracing::info!(detector = %qualified, "detector declared");
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::CreateDetector,
         qualified,
         chronix_security::audit::AuditDecision::Allow,
@@ -277,11 +275,13 @@ pub async fn declare_detector_handler(
 /// verdicts stay.
 pub async fn drop_detector_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let qualified = crate::namespace::qualify_rollup(&state, ns_ctx.as_ref().map(|e| &e.0), &name);
+    let qualified = match &caller.scope {
+        None => name,
+        Some(ns) => format!("{ns}/{name}"),
+    };
     let db = state.db.clone();
     let target = qualified.clone();
     tokio::task::spawn_blocking(move || db.drop_detector(&target))
@@ -291,7 +291,7 @@ pub async fn drop_detector_handler(
     tracing::info!(detector = %qualified, "detector dropped");
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::DropDetector,
         qualified,
         chronix_security::audit::AuditDecision::Allow,

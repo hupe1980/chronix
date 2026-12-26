@@ -24,9 +24,9 @@ The default build includes SQL, analytics and field encryption. Optional feature
 | `sql` | `db.sql()` on DataFusion, `EXPLAIN`, the SQL analytics functions; implies `analytics` | on |
 | `analytics` | Forecasting, anomaly detection, declared detectors, preprocessing | on |
 | `streaming` | The change-data-capture bus, `db.subscribe()`, triggers and webhook delivery | off |
-| `security` | API keys, JWT/OIDC, mTLS, Cedar authorization, namespaces, the audit chain | off |
+| `security` | API keys, JWT/OIDC, Cedar authorization, namespaces, the audit chain | off |
 | `field-encryption` | Per-column encryption at rest, sealed in the WAL too | on |
-| `pipeline` | CDC → triggers → delivery, streaming detection, continuous forecasting; implies `streaming` and `security` | off |
+| `pipeline` | CDC → triggers → delivery, streaming detection, continuous forecasting; implies `analytics`, `streaming` and `security` | off |
 | `object-store` | The Parquet cold tier on S3, GCS or Azure; implies `sql` | off |
 
 `default-features = false` gives a storage-and-query build without
@@ -81,9 +81,9 @@ What the program relies on:
   database and the last one dropped closes it. `db.sql` blocks on a private
   runtime; inside async code use `db.sql_async`.
 - **It maintains itself.** A built-in thread flushes memtables as they fill
-  and, every 30 s, compacts, materialises rollups and enforces retention.
-- **`open_small` is the gateway preset**: ≈ 48 MB of memory budgets, a periodic
-  WAL fsync that spares flash, serial reads. `Chronix::open(config)` takes a
+  and, every 60 s with this preset, compacts, materialises rollups and enforces retention.
+- **`open_small` is the gateway preset**: at most 24 MiB of unflushed
+  data, a WAL sync every five seconds to spare flash, serial reads. `Chronix::open(config)` takes a
   full [`ChronixConfig`](@/reference/configuration.md).
 
 ## Query three ways

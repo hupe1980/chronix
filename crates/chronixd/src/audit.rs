@@ -36,14 +36,3 @@ pub fn record(
     }
     logger.log(event);
 }
-
-/// The principal on a request, or `"anonymous"` when it carries none.
-///
-/// An unauthenticated attempt is still worth recording — a refusal with no
-/// principal is the shape a credential-stuffing run leaves behind.
-#[must_use]
-pub fn principal_of(extensions: &axum::http::Extensions) -> String {
-    extensions
-        .get::<chronix_security::auth::AuthContext>()
-        .map_or_else(|| "anonymous".to_string(), |c| c.principal.clone())
-}

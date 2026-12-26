@@ -42,8 +42,8 @@ Building from source requires Rust 1.95 or newer. Install the server with `cargo
 
 - **It runs inside your binary.** A file-locked directory, a crash-safe WAL and one
   maintenance thread that flushes, compacts, rolls up and enforces retention. The gateway
-  preset peaks **under 25 MiB** of heap for an hour of ingest and rollups. For longer
-  retention windows, measure RSS, disk usage and recovery on the target filesystem.
+  preset peaks at **15 MiB** of heap for an hour of ingest and rollups, 50 series at 1 Hz.
+  For longer retention windows, measure memory, disk and recovery on the target device.
   [Edge budget](https://hupe1980.github.io/chronix/guides/edge-budget/).
 - **Read a whole quarter with one timestamp.** Declare a tier at startup with
   `ensure_rollup`, then read a bucket by its start. Live and stored buckets have
@@ -55,8 +55,9 @@ Building from source requires Rust 1.95 or newer. Install the server with `cargo
   SQL and the server. Embedded applications can also register a forecast provider and
   compare it with a built-in model on held-out data. [Forecast providers](https://hupe1980.github.io/chronix/guides/forecast-provider/).
 - **Exact where exactness is the point.** A `Decimal` field type keeps meter registers and
-  prices exact through every write path, aggregate and wire format. Pcodec compresses
-  realistic meter data **5–29×**, and decimal registers up to **475×**.
+  prices exact through every write path, aggregate and wire format. Compression is lossless:
+  a voltage reading to a tenth takes **0.75 bytes** instead of 8.
+  [Encoding](https://hupe1980.github.io/chronix/explanation/encoding/).
 - **It speaks the protocols you run.** Prometheus remote write 1.0 and 2.0 and PromQL
   (conforming to Prometheus 3.16), OpenTelemetry OTLP, InfluxDB line protocol and Arrow
   Flight SQL — each tested with the bytes the real client sends.
@@ -64,7 +65,7 @@ Building from source requires Rust 1.95 or newer. Install the server with `cargo
   query, explain, forecast and detect anomalies in the database.
 - **You can look at it.** `/console` is a page in the binary: PromQL and SQL with
   completion, charts with the forecast band and anomalies drawn on, cardinality and query
-  plans — [the console](https://hupe1980.github.io/chronix/docs/console/).
+  plans — [the console](https://hupe1980.github.io/chronix/guides/console/).
 
 ## The server
 
@@ -100,8 +101,8 @@ The embedded build carries only what it names.
 | `chronix` | `analytics` | on | Forecasting, anomaly detection, declared detectors |
 | `chronix`, `chronix-engine` | `field-encryption` | on | Per-column AES-256-GCM |
 | `chronix` | `streaming` | off | Change feed, subscriptions, triggers and webhooks |
-| `chronix` | `security` | off | API keys, JWT, mTLS, Cedar policies, audit, namespaces |
-| `chronix` | `pipeline` | off | The real-time pipeline; implies `streaming` and `security` |
+| `chronix` | `security` | off | API keys, JWT/OIDC, Cedar policies, audit, namespaces |
+| `chronix` | `pipeline` | off | The real-time pipeline; implies `analytics`, `streaming` and `security` |
 | `chronix`, `chronix-engine` | `object-store` | off | Parquet cold tier on S3, GCS or Azure |
 | `chronixd` | `console` | on | The console at `/console` |
 | `chronixd` | `mcp` | on | The MCP server: `/mcp` and `chronixd mcp` |
@@ -130,9 +131,10 @@ segments were removed, deferred or failed. [Rust API](https://hupe1980.github.io
 
 ## Status
 
-Pre-1.0: a minor release may change the API, and the changelog lists every break. The on-disk
-format is **generation 2 and frozen** — a later release does nothing to a data directory. A
-directory written by chronix 0.7 or earlier is refused at open with the remedy in the message.
+Pre-1.0: a minor release may change the API or the on-disk format, and the changelog lists
+every break. The on-disk format is version 1 and changes in place until 1.0, which freezes it.
+There is no migration: export with the version that wrote the data and import into a new
+directory.
 
 Report suspected vulnerabilities through the [security policy](SECURITY.md).
 

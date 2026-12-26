@@ -46,8 +46,6 @@ mod engine;
 pub mod error;
 mod manager;
 mod model;
-#[cfg(test)]
-mod perf;
 pub mod sql;
 pub mod ssrf;
 

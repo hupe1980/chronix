@@ -591,13 +591,14 @@ impl Histogram {
         self.variance().sqrt()
     }
 
-    /// Every populated bucket, ascending by lower bound.
+    /// Every populated bucket as `(lower, upper, count)`, ascending.
     ///
     /// Negative buckets first (most negative first), then the zero bucket if
     /// populated, then positive. This is the order every rank calculation
     /// walks, and having exactly one function produce it is what stops
     /// `quantile` and `fraction` disagreeing about where a bucket starts.
-    fn ordered_buckets(&self) -> Vec<(f64, f64, f64)> {
+    #[must_use]
+    pub fn ordered_buckets(&self) -> Vec<(f64, f64, f64)> {
         let mut out: Vec<(f64, f64, f64)> = Vec::with_capacity(
             self.negative.len() + self.positive.len() + usize::from(self.zero_count > 0.0),
         );
@@ -800,52 +801,173 @@ impl Histogram {
         out
     }
 
+    /// Whether nothing has been observed.
+    fn is_empty(&self) -> bool {
+        self.count == 0.0
+            && self.zero_count == 0.0
+            && self.positive.is_empty()
+            && self.negative.is_empty()
+    }
+
+    /// Lower the resolution to `schema`, which must not be finer.
+    ///
+    /// Exact: every boundary of a coarser schema is a boundary of the finer
+    /// one, so whole buckets are added together.
+    fn coarsen(&mut self, schema: i8) {
+        let shift = u32::try_from(i32::from(self.schema) - i32::from(schema)).unwrap_or(0);
+        if shift == 0 {
+            return;
+        }
+        for side in [&mut self.positive, &mut self.negative] {
+            for b in side.iter_mut() {
+                b.index = (b.index.saturating_sub(1) >> shift) + 1;
+            }
+        }
+        self.schema = schema;
+        self.canonicalise();
+    }
+
+    /// Widen the zero bucket to at least `threshold`, moving the buckets it
+    /// swallows into it. A populated bucket that `threshold` falls inside is
+    /// swallowed whole, so the zero bucket may end up wider than asked for.
+    fn widen_zero_bucket(&mut self, threshold: f64) {
+        let mut to = threshold.max(self.zero_threshold);
+        let schema = self.schema;
+        loop {
+            let before = to;
+            for side in [&mut self.positive, &mut self.negative] {
+                side.retain(|b| {
+                    if Self::bound(schema, b.index.saturating_sub(1)) >= to {
+                        return true;
+                    }
+                    to = to.max(Self::bound(schema, b.index));
+                    self.zero_count += b.count;
+                    false
+                });
+            }
+            if to == before {
+                break;
+            }
+        }
+        self.zero_threshold = to;
+    }
+
+    /// Bring two histograms to one shape: the coarser of the two resolutions
+    /// and the wider of the two zero buckets.
+    fn reconcile(&mut self, other: &mut Self) -> Result<(), HistogramError> {
+        if self.has_custom_buckets() || other.has_custom_buckets() {
+            if self.schema != other.schema || self.custom_values != other.custom_values {
+                return Err(HistogramError::CustomValues(
+                    "histograms with different custom bucket boundaries cannot be combined",
+                ));
+            }
+            return Ok(());
+        }
+        let schema = self.schema.min(other.schema);
+        self.coarsen(schema);
+        other.coarsen(schema);
+        while self.zero_threshold != other.zero_threshold {
+            let to = self.zero_threshold.max(other.zero_threshold);
+            self.widen_zero_bucket(to);
+            other.widen_zero_bucket(to);
+        }
+        Ok(())
+    }
+
     /// Add `other` into `self`.
     ///
-    /// Defined only for histograms that share a schema and zero threshold —
-    /// two different resolutions cannot be added without re-bucketing, and
-    /// re-bucketing to the coarser of the two is a *decision* rather than
-    /// something to do silently inside `+`.
+    /// Exponential histograms of different resolutions are added at the
+    /// coarser one, and different zero buckets at the wider one; neither
+    /// loses an observation. An empty `self` takes `other`'s shape.
     ///
     /// # Errors
     ///
-    /// [`HistogramError::CustomValues`] when the schemas or boundaries differ.
+    /// [`HistogramError::CustomValues`] when either side has custom buckets
+    /// and the boundaries differ.
     pub fn merge(&mut self, other: &Self) -> Result<(), HistogramError> {
-        if self.schema != other.schema {
-            return Err(HistogramError::CustomValues(
-                "cannot merge histograms of different schemas without re-bucketing, \
-                 which changes the resolution and must be asked for explicitly",
-            ));
+        let hint = if self.reset_hint == ResetHint::Gauge || other.reset_hint == ResetHint::Gauge {
+            ResetHint::Gauge
+        } else {
+            ResetHint::Unknown
+        };
+        if self.is_empty() {
+            let sum = self.sum + other.sum;
+            *self = other.clone();
+            self.sum = sum;
+            self.reset_hint = hint;
+            return Ok(());
         }
-        if self.has_custom_buckets() && self.custom_values != other.custom_values {
-            return Err(HistogramError::CustomValues(
-                "cannot merge custom-bucket histograms with different boundaries",
-            ));
-        }
-        if self.count == 0.0 && self.positive.is_empty() && self.negative.is_empty() {
-            self.zero_threshold = other.zero_threshold;
-        } else if (self.zero_threshold - other.zero_threshold).abs() > f64::EPSILON {
-            return Err(HistogramError::CustomValues(
-                "cannot merge histograms with different zero thresholds: the zero \
-                 bucket would cover different intervals on either side",
-            ));
-        }
+        let mut other = other.clone();
+        self.reconcile(&mut other)?;
         self.count += other.count;
         self.sum += other.sum;
         self.zero_count += other.zero_count;
-        for (mine, theirs) in [
-            (&mut self.positive, &other.positive),
-            (&mut self.negative, &other.negative),
-        ] {
-            for b in theirs {
-                match mine.binary_search_by_key(&b.index, |x| x.index) {
-                    Ok(at) => mine[at].count += b.count,
-                    Err(at) => mine.insert(at, *b),
-                }
-            }
-        }
-        self.reset_hint = ResetHint::Unknown;
+        self.positive.append(&mut other.positive);
+        self.negative.append(&mut other.negative);
+        self.canonicalise();
+        self.reset_hint = hint;
         Ok(())
+    }
+
+    /// Subtract `other` from `self`; counts may go negative.
+    ///
+    /// The difference of two counters is a change, not a counter, so the
+    /// result is a gauge histogram.
+    ///
+    /// # Errors
+    ///
+    /// As [`merge`](Self::merge).
+    pub fn subtract(&mut self, other: &Self) -> Result<(), HistogramError> {
+        let mut negated = other.clone();
+        negated.scale(-1.0);
+        self.merge(&negated)?;
+        self.reset_hint = ResetHint::Gauge;
+        Ok(())
+    }
+
+    /// Multiply every count and the sum by `factor`.
+    pub fn scale(&mut self, factor: f64) {
+        self.count *= factor;
+        self.sum *= factor;
+        self.zero_count *= factor;
+        for b in self.positive.iter_mut().chain(&mut self.negative) {
+            b.count *= factor;
+        }
+        self.canonicalise();
+    }
+
+    /// Whether a counter reset lies between `previous` and `self`.
+    ///
+    /// The hint answers when the producer knew. Otherwise a reset is anything
+    /// a growing counter cannot do: a count or bucket that shrank, a finer
+    /// resolution, a narrower zero bucket, other custom boundaries.
+    #[must_use]
+    pub fn is_reset_after(&self, previous: &Self) -> bool {
+        match self.reset_hint {
+            ResetHint::Reset => return true,
+            ResetHint::NoReset | ResetHint::Gauge => return false,
+            ResetHint::Unknown => {}
+        }
+        if self.count < previous.count
+            || self.schema > previous.schema
+            || self.zero_threshold < previous.zero_threshold
+        {
+            return true;
+        }
+        let (mut now, mut before) = (self.clone(), previous.clone());
+        if now.reconcile(&mut before).is_err() || now.zero_threshold > self.zero_threshold {
+            return true;
+        }
+        let shrank = |now: &[Bucket], before: &[Bucket]| {
+            before.iter().any(|b| {
+                now.binary_search_by_key(&b.index, |n| n.index)
+                    .map_or(0.0, |at| now[at].count)
+                    < b.count
+            })
+        };
+        now.zero_count < before.zero_count
+            || shrank(&now.positive, &before.positive)
+            || shrank(&now.negative, &before.negative)
     }
 }
 

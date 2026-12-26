@@ -1,18 +1,8 @@
-//! Per-query memory tracking and budget enforcement.
+//! A memory budget for one query.
 //!
-//! The [`MemoryTracker`] provides a lightweight mechanism to enforce
-//! per-query memory limits. Query operators call `try_allocate` before
-//! materializing intermediate results; if the cumulative allocation
-//! exceeds the configured budget, the query fails with
-//! [`QueryError::QueryMemoryExceeded`] rather than causing OOM.
-//!
-//! # Incremental budget enforcement
-//!
-//! All query operators (aggregate, dedup, window) perform pre-allocation
-//! memory estimates before building results. For grouped aggregation,
-//! the budget is checked incrementally as new groups are created.
-//! For dedup and window, the estimated output size is checked before
-//! materialization. Full spill-to-disk is in the backlog.
+//! Aggregations and window functions reserve what they are about to allocate
+//! from a [`MemoryTracker`]; one that would exceed the budget fails with
+//! [`QueryError::QueryMemoryExceeded`] instead of exhausting the process.
 //!
 //! # Usage
 //!

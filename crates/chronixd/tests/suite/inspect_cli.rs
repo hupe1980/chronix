@@ -72,7 +72,7 @@ fn human_output_fits_80_columns() {
     );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.starts_with("data  closed cleanly · generation "),
+        text.starts_with("data  closed cleanly · format 1"),
         "{text}"
     );
     assert!(text.contains("series    50 · budget"), "{text}");

@@ -8,8 +8,8 @@ aliases = ["/internals/security-internals/"]
 Security in `chronixd` is enforced in layers on every request: TLS on the
 connection, authentication of the caller, authorization of the action on the
 namespace, then namespace scoping where the data is reached. Chosen columns are
-encrypted at rest, in segments and in the write-ahead log, and every decision is
-recorded in a tamper-evident audit chain. In the embedded library all of this
+encrypted at rest, in segments and in the write-ahead log, and what matters
+afterwards — changes and refusals — is recorded in a tamper-evident audit chain. In the embedded library all of this
 sits behind the `security` feature; `chronixd` always has it. How to set it up
 is in [Secure a server](@/guides/secure-a-server.md); every setting is in the
 [security reference](@/reference/security.md).
@@ -23,15 +23,25 @@ request ──▸ TLS ──▸ authenticate ──▸ credential's namespaces �
 
 | Credential | How it is checked |
 |---|---|
-| API key | Argon2 hash; carries its namespaces, its roles and an `admin` flag |
-| JWT | signature against a secret (HS256/384/512) or a public key (RS, PS, ES); claims map to roles and namespaces |
-| JWKS | the issuer's key set is fetched at start — an unreachable issuer fails the start — and cached; keys older than 24 h without a successful refresh are dropped and validation fails closed |
-| mTLS | a client certificate from the configured CA, optionally restricted to listed names |
+| API key | by its SHA-256 digest; carries its namespaces, its roles and an `admin` flag |
+| JWT | signature, expiry, and the configured issuer and audience; claims name the principal, roles, namespaces and `admin` |
 
-Chronix validates tokens; it does not issue them. A failing API key is limited
-per key prefix — 20 failures in 60 s and that key is refused for the window —
-with a global counter as a backstop against a distributed attempt, so one
-targeted key cannot lock out the others.
+A bearer token is looked up among the API keys first. If it is none of them and JWTs
+are configured, it is judged as a JWT and that verdict is final.
+
+**Why a plain digest is enough for a key.** A key is at least 16 characters and minted
+ones carry 256 random bits, so there is no dictionary to try against the digest, and
+slow password hashing would only make every request expensive. The raw key is never
+stored.
+
+**When the issuer is away.** Published signing keys are fetched at start — an unreachable
+issuer fails the start — renewed hourly, and again when a token names an unknown key, at
+most every 30 seconds. If renewal fails, the last set stays trusted for 24 hours. A token
+that cannot be judged because no key set is available gets `503`, not `401`: the
+credential may be fine.
+
+Chronix validates tokens; it does not issue them. A client certificate, when `[tls]
+client_ca` is set, protects the connection; it does not name a principal.
 
 ## Authorization
 
@@ -46,10 +56,11 @@ Two layers, both of which must allow a request:
 Configuring Cedar can therefore only narrow access, never widen it. Roles are
 names that policies give meaning to; there is no built-in role table.
 
-- **Every surface:** HTTP derives the action from the route, and each gRPC and
-  Flight SQL call names its own. MCP tools map to the action of the route they
-  mirror. A route without a classification is refused, and a test walks the
-  whole router to keep it that way.
+- **Every surface:** one gate decides for HTTP, gRPC and Flight SQL, in the same
+  order: the namespace exists, the credential may act in it, the policy allows the
+  action, the request rate is within quota. HTTP derives the action from the route;
+  each gRPC and Flight SQL call names its own; MCP tools take the action of the route
+  they mirror.
 - **Validated:** the entity types and actions are a Cedar schema compiled into
   the binary; a policy naming something the server never asks about is a
   startup error, not a rule that silently never fires.
@@ -85,19 +96,19 @@ bitmaps stay unencrypted — they reveal which rows have values, never what the
 values are — which keeps `/labels` exact without a key. A database opened
 without the key refuses to read the encrypted columns and names the key.
 
-Keys come from a file, the environment or a rotating provider. Rotation is by
-age (24 h by default) or by number of encryptions, which keeps AES-GCM within
-its random-nonce limit; previous keys are kept (five by default) so older data
-stays readable, and the oldest is zeroised when it leaves.
+Keys come from environment variables, one per key id. Declaring a second key id
+rotates: new segments use it, and segments written under the old one stay readable for as
+long as that key is still declared.
 
 ## The audit chain
 
-Writes, deletes, reads, administrative changes, policy loads, failed logins
-and quota changes are recorded as audit events. Each event carries the SHA-256
-hash of the previous one, so a removed or altered event breaks the chain, and
-`verify_hash_chain` finds where. Events are fsynced before the request
-completes and the chain continues across restarts. Sinks are a file, the
-tracing log, or memory for tests.
+Deletes, schema changes, exports, administrative actions, key and namespace changes,
+trigger and rollup changes, failed logins and every refusal are recorded as audit
+events. Each event carries the hash of the previous one, so a removed or altered event
+breaks the chain, and `verify_hash_chain` finds where. With `sync_each` (the default) an
+event is on disk before the request completes, and the chain continues across restarts.
+With `hmac_key_env` the hash is keyed, so somebody who can write the file still cannot
+forge it.
 
 ## Transport
 

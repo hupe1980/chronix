@@ -65,8 +65,9 @@ Content-Type: application/json
 ```
 
 Response: `200 OK` with the backup's `BackupManifest`, or `400` naming the
-segment that is missing or the wrong size. It reads only, so it is safe
-against the backups you are keeping.
+segment that is missing, damaged or the wrong size. It reads the whole backup
+against its checksums and writes nothing. A restore makes the same check
+before it writes anything.
 
 **Restore a backup:**
 ```

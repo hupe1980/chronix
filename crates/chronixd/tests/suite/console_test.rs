@@ -387,7 +387,8 @@ fn shq(s: &str) -> String {
 #[tokio::test]
 async fn copy_as_curl_returns_the_same_rows() {
     let base = format!("http://{}", demo_server());
-    let query = "SELECT device, avg(power_w) AS avg_w FROM pv GROUP BY device ORDER BY device";
+    // Not `avg`: the last digit of a parallel sum depends on its order.
+    let query = "SELECT device, max(power_w) AS max_w FROM pv GROUP BY device ORDER BY device";
     let body = serde_json::json!({ "query": query }).to_string();
     let curl = render(
         snippets()["curl"]["sql"].as_str().unwrap(),

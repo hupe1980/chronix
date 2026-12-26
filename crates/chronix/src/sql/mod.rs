@@ -7,10 +7,7 @@
 //! - Aggregate functions: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`
 //! - Time-series functions: `time_bucket()`, `first()`, `last()`, `rate()`, `irate()`
 //! - Window functions: `ROW_NUMBER`, `RANK`, `LAG`, `LEAD`, rolling aggregates
-//!
-//! `ASOF JOIN` is **not** SQL syntax — DataFusion's parser has none, and this
-//! crate adds none. It is a Rust API, [`execute_asof_join`], over two physical
-//! plans; see [`asof_join`] for the shape of a call.
+//! - `ASOF JOIN … MATCH_CONDITION (…)`: nearest-timestamp alignment
 //!
 //! Chronix measurements are registered as `DataFusion` tables via a custom
 //! catalog provider that dynamically reflects the database schema.
@@ -32,7 +29,6 @@
 /// had to pick one, so "read the schema, then write a query" failed.
 pub use chronix_core::TIME_COLUMN;
 
-pub mod asof_join;
 mod batch;
 #[cfg(feature = "object-store")]
 pub mod cold_tier;
@@ -44,7 +40,6 @@ mod functions;
 mod provider;
 pub mod readonly;
 
-pub use asof_join::{AsofJoinExec, execute_asof_join};
 #[cfg(feature = "object-store")]
 pub(crate) use batch::to_archive_batch;
 pub use context::{create_namespaced_session_context, create_session_context};

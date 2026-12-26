@@ -43,7 +43,11 @@ async fn start_flight_server_inner(
         .expect("chronix config");
     let db = Arc::new(Chronix::open(config).expect("open db"));
 
-    let flight_service = ChronixFlightSqlService::new(db.clone()).with_multi_tenancy(multi_tenancy);
+    let flight_service =
+        ChronixFlightSqlService::new(db.clone()).with_gate(chronixd::namespace::Gate {
+            multi_tenancy,
+            ..crate::tenant_gate(chronixd::rate_limit::NamespaceRateLimiter::new())
+        });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -267,6 +271,22 @@ async fn flight_sql_invalid_query() {
     let result = client.get_flight_info(descriptor).await;
 
     assert!(result.is_err(), "non-SELECT should be rejected");
+}
+
+#[tokio::test]
+async fn a_namespace_nobody_created_is_refused() {
+    let (mut client, _db, _tmp) = start_tenant_flight_server().await;
+    let command = CommandStatementQuery {
+        query: "SELECT 1".to_string(),
+        transaction_id: None,
+    };
+    let mut request = tonic::Request::new(FlightDescriptor::new_cmd(pack_any(&command)));
+    request
+        .metadata_mut()
+        .insert("x-namespace", "nobody".parse().unwrap());
+    let status = client.get_flight_info(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+    assert!(status.message().contains("nobody"), "{status}");
 }
 
 // ── DoGet with statement ticket ────────────────────────────────────────
@@ -495,7 +515,7 @@ async fn a_forged_statement_handle_cannot_change_tenant() {
     // back rather than on whether the measurement resolves at all — a
     // tenant that has never written `cpu` now gets "table not found", the
     // same answer as for a name nobody has ever used.
-    for (namespace, usage) in [("a", 1.0), ("b", 42.0)] {
+    for (namespace, usage) in [("tenant-a", 1.0), ("tenant-b", 42.0)] {
         db.insert(
             &Point::new(
                 SeriesKey::new(
@@ -518,11 +538,14 @@ async fn a_forged_statement_handle_cannot_change_tenant() {
 
     // A ticket forged for tenant `b`, sent on a request that says `a`.
     let forged = TicketStatementQuery {
-        statement_handle: "b\nSELECT * FROM cpu".to_string().into_bytes().into(),
+        statement_handle: "tenant-b\nSELECT * FROM cpu"
+            .to_string()
+            .into_bytes()
+            .into(),
     };
     let mut req = tonic::Request::new(arrow_flight::Ticket::new(pack_any(&forged)));
     req.metadata_mut()
-        .insert("x-namespace", "a".parse().unwrap());
+        .insert("x-namespace", "tenant-a".parse().unwrap());
 
     let result = client.do_get(req).await;
     assert!(
@@ -544,13 +567,13 @@ async fn a_forged_statement_handle_cannot_change_tenant() {
     let mut info_req = tonic::Request::new(FlightDescriptor::new_cmd(pack_any(&cmd)));
     info_req
         .metadata_mut()
-        .insert("x-namespace", "a".parse().unwrap());
+        .insert("x-namespace", "tenant-a".parse().unwrap());
     let info = client.get_flight_info(info_req).await.unwrap().into_inner();
     let ticket = info.endpoint[0].ticket.clone().unwrap();
     let mut get_req = tonic::Request::new(ticket);
     get_req
         .metadata_mut()
-        .insert("x-namespace", "a".parse().unwrap());
+        .insert("x-namespace", "tenant-a".parse().unwrap());
     let data = collect_flight_data(client.do_get(get_req).await.unwrap().into_inner()).await;
     let batches = flight_data_to_batches(&data).unwrap_or_default();
     assert_eq!(
@@ -596,7 +619,7 @@ async fn flight_get_tables_is_namespace_scoped() {
                 "secret_metric",
                 [(
                     chronix::chronix_core::NAMESPACE_TAG.to_string(),
-                    "a".to_string(),
+                    "tenant-a".to_string(),
                 )]
                 .into(),
             )
@@ -632,13 +655,13 @@ async fn flight_get_tables_is_namespace_scoped() {
         }
     };
 
-    let a = tables_for(&mut client, "a").await;
+    let a = tables_for(&mut client, "tenant-a").await;
     assert!(
         a.contains("secret_metric"),
         "the writing tenant must see its own measurement"
     );
 
-    let b = tables_for(&mut client, "b").await;
+    let b = tables_for(&mut client, "tenant-b").await;
     assert!(
         !b.contains("secret_metric"),
         "another tenant must not learn the measurement exists; got {b}"
@@ -842,21 +865,26 @@ async fn start_authorized_flight_server(
         engine.load_policies(policies).expect("policies load");
     }
 
-    let flight_service = ChronixFlightSqlService::new(db).with_authz(Some(Arc::new(engine)));
+    let flight_service = ChronixFlightSqlService::new(db).with_gate(chronixd::namespace::Gate {
+        authz: Some(Arc::new(engine)),
+        ..chronixd::namespace::Gate::open()
+    });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr: SocketAddr = listener.local_addr().expect("local_addr");
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let interceptor = auth_state.grpc_interceptor();
+    let flight_service = chronixd::auth::AuthState::grpc(
+        Some(auth_state),
+        flight_service.into_server(),
+        "flight",
+        None,
+    );
 
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(tonic::service::interceptor::InterceptedService::new(
-                flight_service.into_server(),
-                interceptor,
-            ))
+            .add_service(flight_service)
             .serve_with_incoming(incoming)
             .await
             .unwrap();

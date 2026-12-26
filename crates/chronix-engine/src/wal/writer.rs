@@ -39,7 +39,7 @@ pub(crate) fn wal_filename(seq_start: u64) -> String {
 ///
 /// # Group commit
 ///
-/// When using [`FsyncPolicy::PerBatch`], the [`append_durable`](Self::append_durable)
+/// When using [`FsyncPolicy::PerBatch`], the [`append_batch`](Self::append_batch)
 /// method enables group commit: concurrent callers write their records under the
 /// write lock, then coordinate so that a single `fsync` covers all pending
 /// writes. The first waiter becomes the *sync leader* and performs the flush;
@@ -129,9 +129,7 @@ struct WalWriterInner {
     /// ([`rewind_to_durable`](WalWriter::rewind_to_durable)).
     ///
     /// Recovery is to drop the writer and re-open via [`WalWriter::open`],
-    /// which validates existing records first;
-    /// [`clear_poison`](WalWriter::clear_poison) is the in-place version, for
-    /// an operator who has verified the WAL replays.
+    /// which validates existing records first.
     poisoned: bool,
     /// Cached count of WAL files in the directory. Maintained
     /// incrementally during rotation and truncation to avoid `readdir`
@@ -152,6 +150,27 @@ impl WalWriter {
     /// cannot be opened.
     #[allow(clippy::needless_pass_by_value)] // config is cheap and owned by the writer conceptually
     pub fn open(dir: impl Into<PathBuf>, config: WalConfig) -> Result<Self, WalError> {
+        Self::open_above(dir, config, 0)
+    }
+
+    /// [`open`](Self::open), never handing out a sequence number at or below
+    /// `floor`.
+    ///
+    /// `floor` is the catalog's WAL floor, and replay skips everything up to
+    /// it. The files alone do not say where to resume: a restored backup has
+    /// none, and a power cut can lose a tail the catalog already covers. A
+    /// record numbered below the floor would be acknowledged and then skipped
+    /// by the next replay.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn open_above(
+        dir: impl Into<PathBuf>,
+        config: WalConfig,
+        floor: u64,
+    ) -> Result<Self, WalError> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
 
@@ -160,8 +179,9 @@ impl WalWriter {
         // Seed the cached file count from disk at startup
         let initial_file_count = list_wal_files(&dir)?.len();
 
-        let next_seq = if max_seq > 0 { max_seq + 1 } else { 1 };
-        let file_start_seq = if start_seq > 0 { next_seq } else { 1 };
+        let last_seq = max_seq.max(floor);
+        let next_seq = last_seq + 1;
+        let file_start_seq = next_seq;
 
         let path = dir.join(wal_filename(file_start_seq));
         let (writer, file_size) = Self::create_wal_file(&path)?;
@@ -185,8 +205,8 @@ impl WalWriter {
                 file_start_seq,
                 file_size,
                 synced_offset: file_size,
-                synced_seq: if max_seq > 0 { max_seq } else { 0 },
-                max_written_seq: if max_seq > 0 { max_seq } else { 0 },
+                synced_seq: last_seq,
+                max_written_seq: last_seq,
                 poisoned: false,
                 cached_file_count,
             }),
@@ -209,37 +229,6 @@ impl WalWriter {
     /// unrecoverable I/O error.
     pub fn is_poisoned(&self) -> bool {
         self.inner.lock().poisoned
-    }
-
-    /// Clear the poison flag after operator-verified recovery.
-    ///
-    /// Re-opens the current WAL file for appending to ensure the
-    /// underlying file descriptor is in a known-good state. Returns
-    /// an error if the WAL file cannot be reopened.
-    ///
-    /// # Safety (logical)
-    ///
-    /// Call this only after verifying the WAL directory is intact
-    /// (e.g. via `WalReader` replay). Clearing poison on a
-    /// genuinely corrupt WAL risks silent data loss.
-    pub fn clear_poison(&self) -> Result<(), WalError> {
-        let mut inner = self.inner.lock();
-        if !inner.poisoned {
-            return Ok(());
-        }
-        // Re-open the file to get a fresh fd in a known state
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&inner.current_path)?;
-        let file_size = file.metadata()?.len();
-        inner.writer = BufWriter::with_capacity(WAL_BUF_CAPACITY, Self::sink(file));
-        inner.file_size = file_size;
-        inner.synced_offset = file_size;
-        inner.synced_seq = inner.max_written_seq;
-        inner.poisoned = false;
-        tracing::warn!("WAL poison flag cleared — writer resumed");
-        Ok(())
     }
 
     /// Append a single payload to the WAL.
@@ -293,9 +282,9 @@ impl WalWriter {
     /// sub-payloads survive (CRC valid) or none (CRC mismatch / truncation),
     /// guaranteeing all-or-nothing batch atomicity.
     ///
-    /// Uses the same group-commit pattern as `append_durable`:
-    /// the write lock is released before fsync, allowing concurrent writers to
-    /// proceed while the sync leader fsyncs for all pending records.
+    /// With [`FsyncPolicy::PerBatch`] this is a **group commit**: the write
+    /// lock is released before fsync, and one caller syncs for all pending
+    /// records.
     ///
     /// Returns the sequence number of the batch record.
     ///
@@ -364,78 +353,6 @@ impl WalWriter {
 
         // Phase 2: Group sync (PerBatch only) — amortises fsync across
         // concurrent callers instead of serializing through the mutex.
-        if self.config.fsync_policy == FsyncPolicy::PerBatch {
-            self.group_sync(seq, epoch_at_write)?;
-        }
-
-        Ok(seq)
-    }
-
-    /// Append a single payload and ensure it is durably committed.
-    ///
-    /// With [`FsyncPolicy::PerBatch`] this participates in **group commit**:
-    /// the calling thread writes its record and then either becomes the *sync
-    /// leader* (flushing and calling `fsync` for all pending records) or waits
-    /// for an in-progress sync to complete. This amortises the cost of `fsync`
-    /// across concurrent callers.
-    ///
-    /// With [`FsyncPolicy::PerWrite`] this behaves identically to
-    /// [`append`](Self::append).
-    ///
-    /// With [`FsyncPolicy::Periodic`] the record is written and then
-    /// **unconditionally** flushed + synced, because "durable" means the
-    /// caller requires the data to be on stable storage before returning
-    ///.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WalError`] on I/O failure, if the WAL is full, or if the
-    /// internal lock was poisoned.
-    pub fn append_durable(&self, payload: &[u8]) -> Result<u64, WalError> {
-        // Pre-compress outside the lock to reduce critical section duration.
-        let prepared: std::borrow::Cow<'_, [u8]> = if self.config.compress {
-            std::borrow::Cow::Owned(crate::wal::compress_wal_payload(payload))
-        } else {
-            std::borrow::Cow::Borrowed(payload)
-        };
-
-        // Phase 1: assign sequence AND write under the same lock to prevent
-        // out-of-order writes that would violate group_sync durability.
-        let seq;
-        let epoch_at_write;
-        {
-            let mut inner = self.inner.lock();
-
-            seq = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-            self.maybe_rotate(&mut inner, seq)?;
-            Self::write_record(
-                &mut inner,
-                seq,
-                &prepared,
-                false,
-                WalRecordType::Data,
-                &self.rewind_epoch,
-            )?;
-            // Read under `inner`, which a rewind also holds.
-            epoch_at_write = self.rewind_epoch.load(Ordering::SeqCst);
-
-            // PerWrite and Periodic: sync immediately while we still hold
-            // the lock. "Durable" must mean durable regardless of
-            // the fsync policy — this is the path a delete takes, where the
-            // caller has been told the record is on stable storage before it
-            // returns. The ordinary batch path above honours `Periodic`.
-            if matches!(
-                self.config.fsync_policy,
-                FsyncPolicy::PerWrite | FsyncPolicy::Periodic(_)
-            ) {
-                Self::flush_or_rewind(&mut inner, &self.rewind_epoch)?;
-                self.sync_locked(&mut inner)?;
-                return Ok(seq);
-            }
-        }
-        // Write lock released — other writers can proceed.
-
-        // Phase 2: group sync (PerBatch only).
         if self.config.fsync_policy == FsyncPolicy::PerBatch {
             self.group_sync(seq, epoch_at_write)?;
         }
@@ -767,19 +684,6 @@ impl WalWriter {
             }
         }
         Ok(total)
-    }
-
-    /// Emit WAL gauge metrics for monitoring lag and resource usage.
-    ///
-    /// Emits `chronix_wal_file_count`, `chronix_wal_total_bytes`, and
-    /// `chronix_wal_sequence_number` gauges.
-    pub fn emit_metrics(&self) {
-        let seq = self.current_sequence();
-        metrics::gauge!("chronix_wal_sequence_number").set(seq as f64);
-
-        let inner = self.inner.lock();
-        metrics::gauge!("chronix_wal_file_count").set(inner.cached_file_count as f64);
-        metrics::gauge!("chronix_wal_current_file_bytes").set(inner.file_size as f64);
     }
 
     /// Explicitly close the WAL writer, flushing all data to stable storage.
@@ -1218,8 +1122,7 @@ mod tests {
     /// retried them and failed, and the next record's `write_all` drove the
     /// partial-write recovery, which flushes before truncating — failing for
     /// the same reason — and **poisoned the writer**. From then on every
-    /// append returned `Poisoned`, permanently: nothing in the tree calls
-    /// `clear_poison`. A log rotation that freed a megabyte a second later
+    /// append returned `Poisoned`, permanently. A log rotation that freed a megabyte a second later
     /// did not help; the database needed a restart to store another point.
     #[test]
     fn a_full_disk_is_recoverable_without_a_restart() {
@@ -1228,19 +1131,21 @@ mod tests {
         let (wal, budget) = wal_with_full_disk_after(dir.path(), 128);
 
         let payload = vec![7u8; 32];
-        let first = wal.append_durable(&payload).expect("the first record fits");
+        let first = wal
+            .append_batch(&[&payload])
+            .expect("the first record fits");
 
         // The disk fills.
         budget.store(0, std::sync::atomic::Ordering::SeqCst);
         assert!(
-            wal.append_durable(&payload).is_err(),
+            wal.append_batch(&[&payload]).is_err(),
             "a record that cannot be made durable must not be acknowledged"
         );
 
         // Space comes back — a log rotated, an old segment was archived.
         budget.store(1 << 20, std::sync::atomic::Ordering::SeqCst);
         let recovered = wal
-            .append_durable(&payload)
+            .append_batch(&[&payload])
             .expect("the writer must accept records again once space returns");
         assert!(recovered > first);
 
@@ -1262,15 +1167,14 @@ mod tests {
     /// moment anything ≥ 5 is durable. A rewind puts a hole in it — 5 and 6
     /// can be discarded while 7 is written and synced afterwards — so without
     /// the epoch check the waiter on 5 would be told its record was made
-    /// durable after it had been thrown away. That is the same defect the
-    /// rewind exists to remove, reintroduced one level up.
+    /// durable after it had been thrown away.
     #[test]
     fn a_rewind_refuses_the_records_it_discarded() {
         let dir = TempDir::new().expect("tempdir");
         let (wal, budget) = wal_with_full_disk_after(dir.path(), 128);
         let payload = vec![7u8; 32];
 
-        let first = wal.append_durable(&payload).expect("the first fits");
+        let first = wal.append_batch(&[&payload]).expect("the first fits");
 
         // Buffer a record without syncing it, then fill the disk and force
         // the rewind that discards it.
@@ -1282,7 +1186,7 @@ mod tests {
         // Space returns and a later record is made durable, moving the
         // watermark past the discarded sequence.
         budget.store(1 << 20, std::sync::atomic::Ordering::SeqCst);
-        let later = wal.append_durable(&payload).expect("a later write");
+        let later = wal.append_batch(&[&payload]).expect("a later write");
         assert!(later > orphan);
 
         // The discarded record must not be in the file.
@@ -1314,10 +1218,6 @@ mod tests {
         assert!(!wal.is_poisoned());
         wal.inner.lock().poisoned = true;
         assert!(matches!(wal.append(b"x"), Err(WalError::Poisoned)));
-        // …and the recovery path exists and is reachable.
-        wal.clear_poison().expect("clear_poison reopens the file");
-        assert!(!wal.is_poisoned());
-        wal.append(b"x").expect("writes resume after recovery");
     }
 
     fn test_config() -> WalConfig {
@@ -1630,39 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn append_durable_single_thread() {
-        let dir = TempDir::new().unwrap();
-        let writer = WalWriter::open(dir.path(), test_config()).unwrap();
-
-        let seq1 = writer.append_durable(b"alpha").unwrap();
-        let seq2 = writer.append_durable(b"beta").unwrap();
-        assert_eq!(seq1, 1);
-        assert_eq!(seq2, 2);
-
-        // Records should be durable — readable immediately after replay.
-        let records = crate::wal::replay_all(dir.path()).unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].payload, b"alpha");
-        assert_eq!(records[1].payload, b"beta");
-    }
-
-    #[test]
-    fn append_durable_per_write() {
-        let dir = TempDir::new().unwrap();
-        let config = WalConfig {
-            fsync_policy: FsyncPolicy::PerWrite,
-            ..test_config()
-        };
-        let writer = WalWriter::open(dir.path(), config).unwrap();
-
-        let seq = writer.append_durable(b"important").unwrap();
-        assert_eq!(seq, 1);
-
-        let records = crate::wal::replay_all(dir.path()).unwrap();
-        assert_eq!(records.len(), 1);
-    }
-
-    #[test]
     fn group_commit_concurrent() {
         use std::sync::Arc;
         use std::thread;
@@ -1679,7 +1546,7 @@ mod tests {
                 thread::spawn(move || {
                     for i in 0..writes_per_thread {
                         let payload = format!("t{t}_w{i}");
-                        w.append_durable(payload.as_bytes()).unwrap();
+                        w.append_batch(&[payload.as_bytes()]).unwrap();
                     }
                 })
             })
@@ -1753,14 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_poison_noop_when_not_poisoned() {
-        let dir = TempDir::new().unwrap();
-        let writer = WalWriter::open(dir.path(), small_config()).unwrap();
-        writer.clear_poison().unwrap(); // should be no-op
-        assert!(!writer.is_poisoned());
-    }
-
-    #[test]
     fn poisoned_writer_rejects_writes() {
         let dir = TempDir::new().unwrap();
         let writer = WalWriter::open(dir.path(), small_config()).unwrap();
@@ -1777,44 +1636,5 @@ mod tests {
 
         let err = writer.append_batch(&[b"a" as &[u8]]).unwrap_err();
         assert!(matches!(err, WalError::Poisoned));
-    }
-
-    #[test]
-    fn clear_poison_restores_writes() {
-        let dir = TempDir::new().unwrap();
-        let writer = WalWriter::open(dir.path(), small_config()).unwrap();
-        writer.append(b"before").unwrap();
-
-        // Poison the writer
-        writer.inner.lock().poisoned = true;
-        assert!(writer.is_poisoned());
-        assert!(writer.append(b"fail").is_err());
-
-        // Clear poison
-        writer.clear_poison().unwrap();
-        assert!(!writer.is_poisoned());
-
-        // Writes should work again
-        writer.append(b"after").unwrap();
-    }
-
-    #[test]
-    fn clear_poison_data_survives_replay() {
-        let dir = TempDir::new().unwrap();
-        let writer = WalWriter::open(dir.path(), small_config()).unwrap();
-        writer.append(b"record-1").unwrap();
-        writer.sync().unwrap();
-
-        // Poison + clear cycle
-        writer.inner.lock().poisoned = true;
-        writer.clear_poison().unwrap();
-        writer.append(b"record-2").unwrap();
-        writer.sync().unwrap();
-
-        // Replay and verify both records are intact
-        let records = crate::wal::replay_all(dir.path()).unwrap();
-        assert!(records.len() >= 2);
-        assert_eq!(&records[0].payload, b"record-1");
-        assert_eq!(&records[1].payload, b"record-2");
     }
 }

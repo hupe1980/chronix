@@ -642,22 +642,6 @@ impl ArimaModel {
         let (rss, n) = self.usable_rss()?;
         crate::forecast::diagnostics::aicc(rss, n, self.n_params())
     }
-
-    /// Comprehensive model diagnostics.
-    ///
-    /// Requires both the original training values and the in-sample
-    /// predictions (fitted values) for the model.
-    #[must_use]
-    pub fn diagnostics(
-        &self,
-        actual: &[f64],
-        predicted: &[f64],
-    ) -> Option<crate::forecast::diagnostics::ModelDiagnostics> {
-        if !self.fitted {
-            return None;
-        }
-        crate::forecast::diagnostics::compute_diagnostics(actual, predicted, self.n_params(), None)
-    }
 }
 
 impl ForecastModel for ArimaModel {
@@ -2710,7 +2694,7 @@ mod tests {
         let r = model.predict(24).unwrap();
         let width = |h: usize| r.confidence_upper[h] - r.confidence_lower[h];
         // Strict growth, with the ψ-weight closed form: `>=` also passes for
-        // a constant-width interval, which is exactly the bug it missed.
+        // a constant-width interval.
         for h in 1..24 {
             assert!(
                 width(h) > width(h - 1),

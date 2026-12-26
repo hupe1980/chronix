@@ -33,6 +33,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chronix_engine::segment::SegmentReader;
 use tracing::{info, warn};
 
 use super::Chronix;
@@ -221,7 +222,19 @@ impl Chronix {
         };
         let manifest_json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| DbError::Internal(format!("manifest serialization: {e}")))?;
-        std::fs::write(target_dir.join(MANIFEST_NAME), manifest_json)?;
+        // Everything it describes has to be on the device before it is: a
+        // backup is often on removable media that is about to be unplugged,
+        // and the scheduler prunes the older copies as soon as this returns.
+        Self::sync_tree(target_dir)?;
+        let staged = target_dir.join(format!("{MANIFEST_NAME}.tmp"));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&staged)?;
+            file.write_all(manifest_json.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&staged, target_dir.join(MANIFEST_NAME))?;
+        super::physical_delete::sync_directory(target_dir)?;
         destination_lock.clear_record()?;
 
         metrics::histogram!("chronix_backup_duration_seconds")
@@ -259,10 +272,32 @@ impl Chronix {
         match std::fs::hard_link(src, dst) {
             Ok(()) => {}
             Err(_) => {
-                std::fs::copy(src, dst)?;
+                Self::copy_file(src, dst)?;
             }
         }
         Ok(std::fs::metadata(dst)?.len())
+    }
+
+    /// Copy a file and wait until its bytes are on the device.
+    fn copy_file(src: &Path, dst: &Path) -> Result<u64> {
+        let bytes = std::fs::copy(src, dst)?;
+        // Opened for writing: Windows refuses to flush a read-only handle.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dst)?
+            .sync_all()?;
+        Ok(bytes)
+    }
+
+    /// Make every directory entry under `dir`, and `dir` itself, durable.
+    fn sync_tree(dir: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                Self::sync_tree(&entry.path())?;
+            }
+        }
+        super::physical_delete::sync_directory(dir)
     }
 
     /// Remove `.csx` files and sidecars under `dir` that `keep` does not name.
@@ -298,12 +333,9 @@ impl Chronix {
     /// any other, because every path the catalog holds is relative to the
     /// data directory.
     ///
-    /// The copy is **verified**: every segment the restored catalog names has
-    /// to be present at its recorded size, and the file and byte counts have
-    /// to match the manifest. An incomplete backup is refused here rather
-    /// than opening as a database that fails at its first query — which is
-    /// what an unverified restore gives you, at the one moment nobody has a
-    /// second copy.
+    /// The backup is verified first, as by
+    /// [`verify_backup`](Self::verify_backup): an incomplete or damaged one is
+    /// refused and nothing is written.
     ///
     /// # Errors
     ///
@@ -361,6 +393,12 @@ impl Chronix {
                     Self::copy_dir_recursive(&src, &dst)?;
                 }
             }
+            Self::sync_tree(target_dir)?;
+            if let Some(parent) = target_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                super::physical_delete::sync_directory(parent)?;
+            }
             destination_lock.clear_record()?;
             Ok(())
         })();
@@ -376,22 +414,18 @@ impl Chronix {
         Ok(manifest)
     }
 
-    /// Check that a backup is complete, without restoring it.
+    /// Check a backup without restoring it.
     ///
-    /// Returns its [`BackupManifest`] if every segment the backup's own
-    /// catalog names is present at its recorded size and the count matches
-    /// the manifest — the same check [`restore`](Self::restore) runs, offered
-    /// on its own because the standing advice for any backup scheme is to
-    /// verify the ones you are keeping *before* you need them. A backup you
-    /// can only check by restoring it is one nobody checks.
-    ///
-    /// It reads; it writes nothing, and it needs no running database.
+    /// Every segment its catalog names must be there, have its recorded size
+    /// and match its checksums, and their number must match the manifest. This
+    /// reads the whole backup, needs no running database and no encryption
+    /// key, and writes nothing.
     ///
     /// # Errors
     ///
     /// [`DbError::InvalidRequest`] if the directory is not a backup, its
-    /// manifest is corrupt, or a segment is missing or the wrong size — with
-    /// the file named.
+    /// manifest is corrupt, or a segment is missing, damaged or the wrong size,
+    /// with the file named.
     pub fn verify_backup(backup_dir: &Path) -> Result<BackupManifest> {
         let manifest = Self::read_manifest(backup_dir)?;
         Self::verify(backup_dir, &manifest)?;
@@ -413,13 +447,14 @@ impl Chronix {
     }
 
     /// Check that `backup_dir` holds every segment its catalog names, at the
-    /// size the catalog records.
+    /// size the catalog records and with every block matching its checksum.
     fn verify(backup_dir: &Path, manifest: &BackupManifest) -> Result<()> {
         let catalog = chronix_engine::index::SegmentCatalog::open(catalog_dir_of(backup_dir))
             .map_err(|e| DbError::InvalidRequest(format!("backup catalog is unreadable: {e}")))?;
         let segments_dir = segments_dir_of(backup_dir);
         let mut missing: Vec<String> = Vec::new();
         let mut short: Vec<String> = Vec::new();
+        let mut damaged: Vec<String> = Vec::new();
         let entries = catalog.all_segments();
         for entry in &entries {
             let path = entry.file.resolve(&segments_dir);
@@ -431,8 +466,19 @@ impl Chronix {
                     m.len(),
                     entry.byte_size
                 )),
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Err(e) = SegmentReader::open(&path).and_then(|r| r.verify()) {
+                        damaged.push(format!("{}: {e}", entry.file));
+                    }
+                }
             }
+        }
+        if !damaged.is_empty() {
+            return Err(DbError::InvalidRequest(format!(
+                "damaged backup in {}: {}",
+                backup_dir.display(),
+                damaged.join("; ")
+            )));
         }
         if !missing.is_empty() || !short.is_empty() {
             return Err(DbError::InvalidRequest(format!(
@@ -496,7 +542,7 @@ impl Chronix {
                 files += f;
                 bytes += b;
             } else {
-                let b = std::fs::copy(&src_path, &dst_path)?;
+                let b = Self::copy_file(&src_path, &dst_path)?;
                 files += 1;
                 bytes += b;
             }

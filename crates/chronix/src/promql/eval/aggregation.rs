@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 use crate::promql::ast::{AggregationModifier, AggregationOp, Expr, PromQLValue, Sample, Series};
 
+use chronix_core::histogram::Histogram;
+
+use super::value::Value;
 use super::{EvalError, PromQLEvaluator, QueryParams};
 
 // ── PromQLEvaluator method ─────────────────────────────────────────────
@@ -52,6 +55,41 @@ impl PromQLEvaluator {
                 .flat_map(|s| s.samples.iter().map(|sample| sample.value))
                 .collect();
 
+            let histograms: Vec<&Histogram> = group
+                .iter()
+                .filter_map(|s| Some(s.histograms.first()?.histogram.as_ref()))
+                .collect();
+            if !histograms.is_empty() {
+                let value = match op {
+                    AggregationOp::Count => {
+                        Some(Value::Float((values.len() + histograms.len()) as f64))
+                    }
+                    AggregationOp::Group => Some(Value::Float(1.0)),
+                    AggregationOp::Sum | AggregationOp::Avg => {
+                        // A sum over floats and histograms is neither, and
+                        // unrelated bucket boundaries have no sum: such a
+                        // group has no result.
+                        if values.is_empty()
+                            && let Some(mut total) = sum_histograms(&histograms)
+                        {
+                            if op == AggregationOp::Avg {
+                                total.scale(1.0 / histograms.len() as f64);
+                            }
+                            result.push(
+                                Value::Histogram(Box::new(total)).into_series(labels, params.time),
+                            );
+                        }
+                        continue;
+                    }
+                    // The others order or compare numbers, and pass over
+                    // distributions.
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    result.push(value.into_series(labels, params.time));
+                    continue;
+                }
+            }
             if values.is_empty() {
                 continue;
             }
@@ -96,7 +134,11 @@ impl PromQLEvaluator {
             // Special handling for topk/bottomk
             if matches!(op, AggregationOp::Topk | AggregationOp::Bottomk) {
                 let k = param_val.unwrap_or(1.0).max(0.0) as usize;
-                let mut sorted: Vec<&Series> = group.clone();
+                let mut sorted: Vec<&Series> = group
+                    .iter()
+                    .copied()
+                    .filter(|s| !s.is_histogram())
+                    .collect();
                 // NaN ranks last for *both* — Prometheus's heap treats NaN as
                 // the worst value in either direction, so `topk(k, x)` returns
                 // a NaN only when fewer than `k` real values exist. A plain
@@ -178,6 +220,14 @@ impl PromQLEvaluator {
 }
 
 // ── Free functions ─────────────────────────────────────────────────────
+
+fn sum_histograms(all: &[&Histogram]) -> Option<Histogram> {
+    let mut total = (*all.first()?).clone();
+    for h in &all[1..] {
+        total.merge(h).ok()?;
+    }
+    Some(total)
+}
 
 pub(crate) fn compute_group_key(
     labels: &[(String, String)],

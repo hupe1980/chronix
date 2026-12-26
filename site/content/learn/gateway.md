@@ -34,7 +34,7 @@ db.declare_detector(
         .source("pv_ratio", "value")                         // a series you write
         .season(Season::new(berlin("15m")?, berlin("1d")?)?) // 14:00 vs 14:00
         .forgetting(7)     // a slot's past halves every week: follow the year
-        .min_samples(7)    // a week of points before a slot judges
+        .min_samples(14)   // two weeks of points before a slot judges
         .zscore(5.0)       // one quarter hour far outside its band
         .cusum(0.5, 8.0)   // or a persistent drop
         .build()?,
@@ -87,7 +87,8 @@ curve — declare the season in UTC: solar time does not move when the clocks
 do, so a chimney's shadow stays in the same UTC slots all year.
 
 - **Warm-up.** A slot scores nothing until it has seen `min_samples`
-  (default 3). Nothing is flagged on thin evidence. `warming_slots` in
+  (default 3). A spread estimated from a handful of points is rough and raises
+  false alarms, so give a z-score test 14 or more. `warming_slots` in
   `detectors()` counts the slots that have data and are not there yet — the
   answer to "why are there no verdicts?".
 - **Outliers do not teach.** A point the z-score test flags is not folded
@@ -95,8 +96,8 @@ do, so a chimney's shadow stays in the same UTC slots all year.
   next one.
 - **Slow change.** `.forgetting(n)` halves the weight of what a slot learned
   every `n` periods — exactly once per calendar period — so a baseline
-  follows the year. A slot fed once a period then holds about `1.44·n + 0.5`
-  points, so keep `min_samples` below that or it never judges.
+  follows the year. A slot left alone until almost nothing of it remains starts
+  over with its warm-up.
 - **One baseline per series**, or per combination of `.group_by([...])`
   tags. `.where_tag(k, v)` confines a detector to some rows of its source.
 

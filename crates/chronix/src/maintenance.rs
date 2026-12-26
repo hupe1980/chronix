@@ -7,15 +7,6 @@
 //! garbage collection, retention. The embedded caller starts nothing;
 //! `chronixd` starts nothing either.
 //!
-//! Before this thread existed, flushes were signalled to a scheduler that
-//! only a caller could start — and `chronixd` never started it, so a
-//! memtable grew until admission control refused writes, and stayed refused
-//! until a 30-second compaction tick (backing off to four minutes when idle)
-//! happened to flush it. An embedded database with no scheduler at all
-//! never flushed, compacted, materialised or expired anything, whatever its
-//! configuration said. "No background daemons required" meant "no
-//! background work happens".
-//!
 //! The thread holds only a `Weak` reference, so it never keeps a database
 //! alive; it takes a handle for the duration of each pass and lets go.
 
@@ -167,7 +158,13 @@ fn one_pass(
 
     if !interval.is_zero() && last_pass.elapsed() >= interval {
         *last_pass = Instant::now();
-        match db.compact() {
+        if let Err(e) = db.flush_closed_shards() {
+            if matches!(e, crate::error::DbError::Closed) {
+                return true;
+            }
+            warn!(error = %e, "maintenance: flush failed");
+        }
+        match db.merge_segments() {
             Ok(tasks) if tasks > 0 => debug!(tasks, "maintenance: compacted"),
             Ok(_) => {}
             Err(crate::error::DbError::Closed) => return true,

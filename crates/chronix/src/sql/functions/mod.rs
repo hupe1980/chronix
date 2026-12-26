@@ -108,8 +108,12 @@ pub(crate) fn register_udfs(
     ctx.register_udwf(PartitionWindowUdf::<analytics::MultivariateAnomalyKernel>::udf());
 
     // ── Aggregate ───────────────────────────────────────────────────
-    ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::FirstUdaf::new()));
-    ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::LastUdaf::new()));
+    ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::EndValueUdaf::new(
+        aggregates::End::First,
+    )));
+    ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::EndValueUdaf::new(
+        aggregates::End::Last,
+    )));
     ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::RateUdaf::new()));
     ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::IRateUdaf::new()));
     ctx.register_udaf(AggregateUDF::new_from_impl(aggregates::ForecastUdaf::new(

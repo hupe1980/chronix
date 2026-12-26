@@ -27,7 +27,7 @@ default = ["field-encryption"]
 ## AES-256-GCM encryption support in the segment layer.
 field-encryption = ["dep:aes-gcm"]
 ## S3/GCS/Azure object storage backend for cold-data tiering.
-object-store = ["dep:object_store", "dep:url", "dep:parquet", "dep:futures"]
+object-store = ["dep:object_store", "dep:url", "dep:parquet", "dep:futures", "dep:tokio"]
 
 [dependencies]
 chronix-core.workspace = true
@@ -50,8 +50,9 @@ memmap2.workspace = true
 crossbeam-skiplist.workspace = true
 dashmap.workspace = true
 parking_lot.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 futures = { workspace = true, optional = true }
+# Only the object-store backend is asynchronous.
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"], optional = true }
 
 # Serialization
 postcard.workspace = true

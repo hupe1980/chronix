@@ -13,10 +13,6 @@
 //! how many rows were aggregated — a `SELECT avg(x)` over a week of 1 s data
 //! produces its single row without ever holding the week.
 //!
-//! The whole-slice entry points ([`aggregate_batch`], [`aggregate_grouped`],
-//! [`aggregate_grouped_streaming`]) are conveniences for callers that already
-//! hold their input.
-//!
 //! The *output* is still a single `RecordBatch`, so a group-by over a very
 //! high-cardinality column is bounded by the group count rather than the row
 //! count. Pass a [`MemoryTracker`](crate::memory::MemoryTracker) to fail early
@@ -27,7 +23,6 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray, UInt64Array,
 };
-use arrow::compute::kernels::aggregate as arrow_agg;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
@@ -381,400 +376,6 @@ impl DecimalTrack {
     }
 }
 
-/// Generate a typed aggregation function that applies `AggFn` to an Arrow
-/// primitive array and returns the result as `Option<f64>`.
-///
-/// For `Float64Array` values are used directly; for integer types they are
-/// cast to `f64` via the `$conv` expression.
-macro_rules! impl_aggregate {
-    ($name:ident, $arr_ty:ty, $conv:expr) => {
-        #[allow(clippy::cast_precision_loss)]
-        fn $name(values: &$arr_ty, function: AggFn) -> Option<f64> {
-            // COUNT on empty input returns 0 (SQL semantics), not NULL.
-            if values.is_empty() {
-                return if function == AggFn::Count {
-                    Some(0.0)
-                } else {
-                    None
-                };
-            }
-            match function {
-                // O(1) non-null count via Arrow metadata instead
-                // of iterating all values.
-                AggFn::Count => Some((values.len() - values.null_count()) as f64),
-                AggFn::Sum => arrow_agg::sum(values).map($conv),
-                AggFn::Min => arrow_agg::min(values).map($conv),
-                AggFn::Max => arrow_agg::max(values).map($conv),
-                AggFn::Avg => {
-                    let sum = arrow_agg::sum(values).map($conv)?;
-                    let count = values.len() - values.null_count();
-                    if count == 0 {
-                        None
-                    } else {
-                        Some(sum / count as f64)
-                    }
-                }
-                AggFn::First => values.iter().flatten().next().map($conv),
-                AggFn::Last => values.iter().flatten().last().map($conv),
-            }
-        }
-    };
-}
-
-impl_aggregate!(aggregate_f64, Float64Array, |v| v);
-impl_aggregate!(aggregate_i64, Int64Array, |v| v as f64);
-impl_aggregate!(aggregate_u64, UInt64Array, |v| v as f64);
-
-/// Apply aggregation to a `RecordBatch` without grouping.
-///
-/// Returns a single-row `RecordBatch` with one column per field per function.
-///
-/// # Errors
-///
-/// Returns an error if the batch is empty or columns have unexpected types.
-pub fn aggregate_batch(
-    batch: &RecordBatch,
-    functions: &[AggFn],
-    field_columns: &[&str],
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<RecordBatch> {
-    let mut result_fields = Vec::new();
-    let mut result_columns: Vec<ArrayRef> = Vec::new();
-
-    // Extract timestamp column for timestamp-aware First/Last.
-    let ts_col = batch
-        .column_by_name(chronix_core::TIME_COLUMN)
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-    for &field_name in field_columns {
-        let col = batch
-            .column_by_name(field_name)
-            .ok_or_else(|| QueryError::Validation(format!("column '{field_name}' not found")))?;
-
-        for func in functions {
-            let func_name = format!("{field_name}_{}", agg_fn_name(*func));
-            let value = aggregate_column_ts(col, *func, ts_col);
-            let (field, array) = agg_result_column(&func_name, &[value])?;
-            result_fields.push(field);
-            result_columns.push(array);
-        }
-    }
-
-    if result_fields.is_empty() {
-        return Err(QueryError::Validation("no columns to aggregate".into()));
-    }
-
-    let schema = Arc::new(Schema::new(result_fields));
-    let batch = RecordBatch::try_new(schema, result_columns)?;
-    if let Some(tracker) = memory_tracker {
-        tracker.try_allocate(batch.get_array_memory_size())?;
-    }
-    Ok(batch)
-}
-
-/// Apply aggregation with group-by support.
-///
-/// Groups rows by the specified tag columns, then applies each aggregation
-/// function to each field column within each group.
-///
-/// # Vectorized design
-///
-/// Uses a single-pass incremental accumulator approach instead of
-/// per-group `compute::take()` + scalar aggregation. Each row is
-/// processed exactly once with zero intermediate array allocations:
-///
-/// 1. Hash group keys (FNV-1a, zero-copy)
-/// 2. Look up or create `IncrementalAccumulator` per (group, field)
-/// 3. Update accumulator with the row's value and timestamp
-/// 4. Finalize all accumulators into result arrays
-///
-/// This eliminates O(N_groups × N_fields) `compute::take()` allocations
-/// and replaces them with O(1) accumulator updates per row. One
-/// accumulator per (group, field) supports all `AggFn` variants
-/// simultaneously.
-///
-/// # Errors
-///
-/// Returns an error if columns are not found.
-pub fn aggregate_grouped(
-    batch: &RecordBatch,
-    functions: &[AggFn],
-    field_columns: &[&str],
-    group_by: &[&str],
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<RecordBatch> {
-    if group_by.is_empty() {
-        return aggregate_batch(batch, functions, field_columns, memory_tracker);
-    }
-
-    // Build group keys by combining group-by column values
-    let group_cols: Vec<&StringArray> = group_by
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or_else(|| {
-                    QueryError::Validation(format!(
-                        "group-by column '{name}' not found or not string"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Pre-resolve field columns and extract typed arrays ONCE.
-    let field_cols: Vec<&dyn Array> = field_columns
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .map(std::convert::AsRef::as_ref)
-                .ok_or_else(|| QueryError::Validation(format!("column '{name}' not found")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Pre-downcast to eliminate per-row dynamic dispatch.
-    let typed_cols: Vec<TypedColumn<'_>> = field_cols
-        .iter()
-        .map(|c| TypedColumn::from_array(*c))
-        .collect();
-
-    let ts_col = batch
-        .column_by_name(chronix_core::TIME_COLUMN)
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-    // One accumulator per (group, field_column) — a single
-    // IncrementalAccumulator tracks count/sum/min/max/first/last
-    // simultaneously, so we never need separate accumulators per function.
-    let num_fields = field_columns.len();
-
-    // Per-group state: key + one accumulator per field column.
-    let mut groups: Vec<(Vec<Option<&str>>, Vec<IncrementalAccumulator>)> = Vec::new();
-    let mut group_index: std::collections::HashMap<u64, Vec<usize>> =
-        std::collections::HashMap::new();
-
-    for row in 0..batch.num_rows() {
-        let ts: Option<i64> = ts_col.and_then(|t| {
-            if t.is_null(row) {
-                None
-            } else {
-                Some(t.value(row))
-            }
-        });
-
-        // Hash the group key without allocating Strings
-        let mut hasher = fnv::FnvHasher::default();
-        for col in &group_cols {
-            if col.is_null(row) {
-                std::hash::Hash::hash(&0u8, &mut hasher);
-            } else {
-                std::hash::Hash::hash(&1u8, &mut hasher);
-                std::hash::Hash::hash(col.value(row), &mut hasher);
-            }
-        }
-        let hash = std::hash::Hasher::finish(&hasher);
-
-        // Build a zero-copy key for collision checking
-        let key: Vec<Option<&str>> = group_cols
-            .iter()
-            .map(|col| {
-                if col.is_null(row) {
-                    None
-                } else {
-                    Some(col.value(row))
-                }
-            })
-            .collect();
-
-        // Find or create the group
-        let bucket = group_index.entry(hash).or_default();
-        // Cap chain length to prevent hash-collision DoS.
-        if bucket.len() >= 1024 {
-            return Err(QueryError::Validation(
-                "group-by hash chain length exceeded limit (possible collision attack)".into(),
-            ));
-        }
-        let gidx = {
-            let mut found = None;
-            for &idx in bucket.iter() {
-                if groups[idx].0 == key {
-                    found = Some(idx);
-                    break;
-                }
-            }
-            match found {
-                Some(idx) => idx,
-                None => {
-                    // Check memory budget before adding a new group.
-                    if let Some(tracker) = memory_tracker {
-                        let estimated_group_bytes = 24 + group_by.len() * 16  // key Vec header + elements
-                            + num_fields * std::mem::size_of::<IncrementalAccumulator>()
-                            + 64; // HashMap entry overhead
-                        tracker.try_allocate(estimated_group_bytes)?;
-                    }
-                    let idx = groups.len();
-                    let accs = (0..num_fields)
-                        .map(|_| IncrementalAccumulator::new())
-                        .collect();
-                    groups.push((key, accs));
-                    bucket.push(idx);
-                    idx
-                }
-            }
-        };
-
-        // Update one accumulator per field — single pass, no
-        // intermediate array allocations. TypedColumn pre-downcast eliminates
-        // per-row dynamic dispatch.
-        for (fi, typed) in typed_cols.iter().enumerate() {
-            if let Some(v) = typed.value_num(row) {
-                groups[gidx].1[fi].update(v, ts);
-            }
-        }
-    }
-
-    // Build result schema
-    let mut result_fields: Vec<Field> = group_by
-        .iter()
-        .map(|name| Field::new(*name, DataType::Utf8, true))
-        .collect();
-
-    // Build result arrays
-    let num_groups = groups.len();
-    let mut result_columns: Vec<ArrayRef> = Vec::new();
-
-    // Group-by value columns.
-    for col_idx in 0..group_by.len() {
-        let vals: Vec<Option<&str>> = groups.iter().map(|(key, _)| key[col_idx]).collect();
-        let arr: StringArray = vals.into_iter().collect();
-        result_columns.push(Arc::new(arr));
-    }
-
-    // Finalize accumulators — each IncrementalAccumulator
-    // produces results for any requested AggFn in O(1). The output column's
-    // type follows the results, so an aggregate over a decimal column stays
-    // a decimal.
-    for (fi, &field_name) in field_columns.iter().enumerate() {
-        for func in functions {
-            let func_name = format!("{field_name}_{}", agg_fn_name(*func));
-            let vals: Vec<AggResult> = (0..num_groups)
-                .map(|gi| groups[gi].1[fi].finalize(*func))
-                .collect();
-            let (field, array) = agg_result_column(&func_name, &vals)?;
-            result_fields.push(field);
-            result_columns.push(array);
-        }
-    }
-    debug_assert_eq!(num_fields, field_columns.len());
-
-    let schema = Arc::new(Schema::new(result_fields));
-    let batch = RecordBatch::try_new(schema, result_columns)?;
-    if let Some(tracker) = memory_tracker {
-        tracker.try_allocate(batch.get_array_memory_size())?;
-    }
-    Ok(batch)
-}
-
-/// Aggregate a single column using the given function.
-///
-/// Timestamp-aware column aggregation.
-#[allow(clippy::cast_precision_loss)]
-fn aggregate_column_ts(col: &dyn Array, func: AggFn, timestamps: Option<&Int64Array>) -> AggResult {
-    // For First/Last with a timestamp column, find the index of the
-    // min/max timestamp and return the value at that index.
-    if let Some(ts) = timestamps
-        && matches!(func, AggFn::First | AggFn::Last)
-    {
-        return first_last_by_ts(col, ts, func);
-    }
-
-    // A decimal column is folded exactly, through the same accumulator the
-    // streaming path uses, rather than through the `f64` kernels.
-    if let TypedColumn::Decimal(a, scale) = TypedColumn::from_array(col) {
-        // With no timestamp column, First and Last mean array position —
-        // the same fallback the `f64` path takes. The accumulator cannot
-        // answer them here because it is fed no timestamps, and asking it
-        // anyway returned its zero-initialised slot rather than a value.
-        if matches!(func, AggFn::First | AggFn::Last) {
-            let mut present = (0..a.len()).filter(|&i| !a.is_null(i));
-            let idx = if func == AggFn::First {
-                present.next()
-            } else {
-                present.next_back()
-            };
-            return idx.map_or(AggResult::Null, |i| AggResult::Decimal {
-                mantissa: a.value(i),
-                scale,
-            });
-        }
-        let mut acc = IncrementalAccumulator::new();
-        for i in 0..a.len() {
-            if !a.is_null(i) {
-                acc.update(Num::Dec(a.value(i), scale), None);
-            }
-        }
-        return acc.finalize(func);
-    }
-
-    let value = if let Some(f64_col) = col.as_any().downcast_ref::<Float64Array>() {
-        aggregate_f64(f64_col, func)
-    } else if let Some(i64_col) = col.as_any().downcast_ref::<Int64Array>() {
-        aggregate_i64(i64_col, func)
-    } else if let Some(u64_col) = col.as_any().downcast_ref::<UInt64Array>() {
-        aggregate_u64(u64_col, func)
-    } else {
-        match func {
-            AggFn::Count => Some((col.len() - col.null_count()) as f64),
-            _ => None,
-        }
-    };
-    value.map_or(AggResult::Null, AggResult::F64)
-}
-
-/// Return the value at the row with the minimum (First) or maximum (Last)
-/// timestamp.  Works for any numeric column type.
-#[allow(clippy::cast_precision_loss)]
-fn first_last_by_ts(col: &dyn Array, ts: &Int64Array, func: AggFn) -> AggResult {
-    let find_idx = |cmp: fn(i64, i64) -> bool| -> Option<usize> {
-        let mut best_idx: Option<usize> = None;
-        let mut best_ts: i64 = 0;
-        for i in 0..ts.len() {
-            if ts.is_null(i) || col.is_null(i) {
-                continue;
-            }
-            let t = ts.value(i);
-            if best_idx.is_none() || cmp(t, best_ts) {
-                best_idx = Some(i);
-                best_ts = t;
-            }
-        }
-        best_idx
-    };
-
-    let idx = match func {
-        AggFn::First => find_idx(|t, best| t < best),
-        // Use `>=` so that on ties, the last row encountered wins.
-        // This makes Last deterministic: for a given input order, the
-        // latest-inserted row at the max timestamp is always selected.
-        AggFn::Last => find_idx(|t, best| t >= best),
-        _ => return AggResult::Null,
-    };
-    let Some(idx) = idx else {
-        return AggResult::Null;
-    };
-
-    // Extract the value at the selected index.
-    match TypedColumn::from_array(col).value_num(idx) {
-        Some(Num::F64(v)) => AggResult::F64(v),
-        Some(Num::Dec(mantissa, scale)) => AggResult::Decimal { mantissa, scale },
-        None => AggResult::Null,
-    }
-}
-
-// take_indices() removed — grouped aggregation now uses
-// IncrementalAccumulator per (group, field) in a single pass,
-// eliminating per-group compute::take() allocations.
-
 /// Human-readable function name for column naming.
 #[must_use]
 pub fn agg_fn_name(func: AggFn) -> &'static str {
@@ -800,7 +401,8 @@ enum TypedColumn<'a> {
     UInt64(&'a UInt64Array),
     /// An exact decimal column, with the scale off its Arrow type.
     Decimal(&'a Decimal128Array, u8),
-    Other,
+    /// Not a number: it can be counted, and nothing else.
+    Other(&'a dyn Array),
 }
 
 impl<'a> TypedColumn<'a> {
@@ -816,7 +418,7 @@ impl<'a> TypedColumn<'a> {
             // as 0 rather than aborting the whole aggregate.
             Self::Decimal(a, u8::try_from(a.scale()).unwrap_or(0))
         } else {
-            Self::Other
+            Self::Other(arr)
         }
     }
 
@@ -872,7 +474,7 @@ impl<'a> TypedColumn<'a> {
                     )
                 }
             }
-            Self::Other => None,
+            Self::Other(_) => None,
         }
     }
 }
@@ -882,6 +484,8 @@ impl<'a> TypedColumn<'a> {
 #[derive(Debug, Clone)]
 struct IncrementalAccumulator {
     count: u64,
+    /// A number was seen, so there is something to sum or compare.
+    numeric: bool,
     sum: f64,
     min: f64,
     max: f64,
@@ -901,6 +505,7 @@ impl IncrementalAccumulator {
     fn new() -> Self {
         Self {
             count: 0,
+            numeric: false,
             sum: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
@@ -914,9 +519,21 @@ impl IncrementalAccumulator {
         }
     }
 
+    /// Fold in row `row` of `column`, if it holds a value.
+    fn push(&mut self, column: &TypedColumn<'_>, row: usize, timestamp: Option<i64>) {
+        if let Some(value) = column.value_num(row) {
+            self.update(value, timestamp);
+        } else if let TypedColumn::Other(array) = column
+            && !array.is_null(row)
+        {
+            self.count += 1;
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn update(&mut self, value: Num, timestamp: Option<i64>) {
         self.count += 1;
+        self.numeric = true;
         match value {
             Num::F64(v) => {
                 self.sum += v;
@@ -948,13 +565,10 @@ impl IncrementalAccumulator {
                 }
             }
         }
-        // Skip First/Last tracking when timestamp is null (consistent
-        // with the non-grouped `first_last_by_ts` path which also skips
-        // null-timestamp rows).
+        // A row without a timestamp is neither first nor last.
         if let Some(ts) = timestamp {
             let first = ts < self.first_ts || !self.first_set;
-            // Use `>=` so that on ties, the last row encountered wins
-            // (consistent with the non-grouped `first_last_by_ts` path).
+            // `>=`: on a tie the row that came last wins.
             let last = ts >= self.last_ts || !self.last_set;
             if first {
                 self.first_ts = ts;
@@ -1004,6 +618,12 @@ impl IncrementalAccumulator {
         if func == AggFn::Count {
             return AggResult::F64(self.count as f64);
         }
+        if !self.numeric
+            || (func == AggFn::First && !self.first_set)
+            || (func == AggFn::Last && !self.last_set)
+        {
+            return AggResult::Null;
+        }
         if let Some(track) = self.decimal.as_deref() {
             return match func {
                 AggFn::Sum => track.sum_result(),
@@ -1017,6 +637,8 @@ impl IncrementalAccumulator {
         }
         match func {
             AggFn::Sum => AggResult::F64(self.sum),
+            // Nothing but NaN was seen: there is no smallest number.
+            AggFn::Min | AggFn::Max if self.min > self.max => AggResult::F64(f64::NAN),
             AggFn::Min => AggResult::F64(self.min),
             AggFn::Max => AggResult::F64(self.max),
             AggFn::Avg => AggResult::F64(self.sum / self.count as f64),
@@ -1025,246 +647,6 @@ impl IncrementalAccumulator {
             AggFn::Count => unreachable!("handled above"),
         }
     }
-}
-
-/// Aggregation strategy chosen based on estimated group-key cardinality.
-///
-/// When cardinality metadata is available from segment column
-/// statistics, the engine selects the strategy that minimises overhead:
-///
-/// - **Hash**: O(N) single-pass with FNV-1a hash table. Best for high
-///   cardinality (many distinct groups) where sort cost dominates.
-/// - **Sort**: Sort on group-by columns via Arrow `sort_to_indices`, then
-///   linear scan over contiguous runs. Best for low cardinality where the
-///   sort is cheap and avoids hash-table memory overhead. Produces sorted
-///   output — advantageous for downstream ORDER BY.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggregationStrategy {
-    /// FNV-1a hash-table grouping (default).
-    Hash,
-    /// Sort group-by columns first, then linear-scan contiguous runs.
-    Sort,
-}
-
-/// Cardinality threshold below which sort-based aggregation is preferred.
-/// Empirically, sort wins when group count is ≤ ~1024 because the O(N log N)
-/// sort cost is offset by better cache locality, no hash collisions, and
-/// sorted output for free.
-const SORT_CARDINALITY_THRESHOLD: usize = 1024;
-
-/// Choose an aggregation strategy based on estimated cardinality.
-///
-/// - `None` → Hash (conservative default, universal).
-/// - `Some(c)` where `c ≤ SORT_CARDINALITY_THRESHOLD` → Sort.
-/// - `Some(c)` where `c > SORT_CARDINALITY_THRESHOLD` → Hash.
-#[must_use]
-pub fn choose_strategy(estimated_cardinality: Option<usize>) -> AggregationStrategy {
-    match estimated_cardinality {
-        Some(c) if c <= SORT_CARDINALITY_THRESHOLD => AggregationStrategy::Sort,
-        _ => AggregationStrategy::Hash,
-    }
-}
-
-/// Sort-based group-by aggregation.
-///
-/// Sorts the batch on group-by columns, then iterates over contiguous runs
-/// of equal keys, accumulating into `IncrementalAccumulator` per field.
-/// Produces output in sorted group-key order.
-///
-/// Preferred for low-cardinality group-by where sort cost is small and the
-/// sorted output is often useful for downstream processing.
-///
-/// # Errors
-///
-/// Returns an error if required columns are missing.
-pub fn aggregate_sorted(
-    batch: &RecordBatch,
-    functions: &[AggFn],
-    field_columns: &[&str],
-    group_by: &[&str],
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<RecordBatch> {
-    use arrow::row::{RowConverter, SortField};
-
-    if group_by.is_empty() {
-        return aggregate_batch(batch, functions, field_columns, memory_tracker);
-    }
-
-    // Build Arrow SortFields for group-by columns.
-    let group_arrays: Vec<ArrayRef> = group_by
-        .iter()
-        .map(|name| {
-            batch.column_by_name(name).cloned().ok_or_else(|| {
-                QueryError::Validation(format!("group-by column '{name}' not found"))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let sort_fields: Vec<SortField> = group_arrays
-        .iter()
-        .map(|a| SortField::new(a.data_type().clone()))
-        .collect();
-
-    let converter = RowConverter::new(sort_fields)?;
-    let rows = converter.convert_columns(&group_arrays)?;
-
-    // Build sort indices from row-encoded keys.
-    let mut indices: Vec<u32> = (0..batch.num_rows() as u32).collect();
-    indices.sort_by(|&a, &b| rows.row(a as usize).cmp(&rows.row(b as usize)));
-
-    // Pre-resolve field columns.
-    let field_cols: Vec<&dyn Array> = field_columns
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .map(std::convert::AsRef::as_ref)
-                .ok_or_else(|| QueryError::Validation(format!("column '{name}' not found")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let typed_cols: Vec<TypedColumn<'_>> = field_cols
-        .iter()
-        .map(|c| TypedColumn::from_array(*c))
-        .collect();
-
-    let ts_col = batch
-        .column_by_name(chronix_core::TIME_COLUMN)
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-    let group_cols: Vec<&StringArray> = group_by
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or_else(|| {
-                    QueryError::Validation(format!(
-                        "group-by column '{name}' not found or not string"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    let num_fields = field_columns.len();
-    let mut groups: Vec<(Vec<Option<String>>, Vec<IncrementalAccumulator>)> = Vec::new();
-
-    // Linear scan over sorted indices — contiguous equal keys form groups.
-    let mut run_start = 0usize;
-    while run_start < indices.len() {
-        let anchor_row = rows.row(indices[run_start] as usize);
-        let mut run_end = run_start + 1;
-        while run_end < indices.len() && rows.row(indices[run_end] as usize) == anchor_row {
-            run_end += 1;
-        }
-
-        // Extract group key from the first row in the run.
-        let first_idx = indices[run_start] as usize;
-        let key: Vec<Option<String>> = group_cols
-            .iter()
-            .map(|col| {
-                if col.is_null(first_idx) {
-                    None
-                } else {
-                    Some(col.value(first_idx).to_owned())
-                }
-            })
-            .collect();
-
-        if let Some(tracker) = memory_tracker {
-            let est = 24
-                + group_by.len() * 48
-                + num_fields * std::mem::size_of::<IncrementalAccumulator>()
-                + 64;
-            tracker.try_allocate(est)?;
-        }
-
-        let mut accs: Vec<IncrementalAccumulator> = (0..num_fields)
-            .map(|_| IncrementalAccumulator::new())
-            .collect();
-
-        for &idx in &indices[run_start..run_end] {
-            let row = idx as usize;
-            let ts: Option<i64> = ts_col.and_then(|t| {
-                if t.is_null(row) {
-                    None
-                } else {
-                    Some(t.value(row))
-                }
-            });
-            for (fi, typed) in typed_cols.iter().enumerate() {
-                if let Some(v) = typed.value_num(row) {
-                    accs[fi].update(v, ts);
-                }
-            }
-        }
-
-        groups.push((key, accs));
-        run_start = run_end;
-    }
-
-    // Build result schema and arrays.
-    let mut result_fields: Vec<Field> = group_by
-        .iter()
-        .map(|name| Field::new(*name, DataType::Utf8, true))
-        .collect();
-    let num_groups = groups.len();
-    let mut result_columns: Vec<ArrayRef> = Vec::new();
-
-    for col_idx in 0..group_by.len() {
-        let vals: Vec<Option<&str>> = groups
-            .iter()
-            .map(|(key, _)| key[col_idx].as_deref())
-            .collect();
-        let arr: StringArray = vals.into_iter().collect();
-        result_columns.push(Arc::new(arr));
-    }
-
-    for (fi, &field_name) in field_columns.iter().enumerate() {
-        for func in functions {
-            let func_name = format!("{field_name}_{}", agg_fn_name(*func));
-            let vals: Vec<AggResult> = (0..num_groups)
-                .map(|gi| groups[gi].1[fi].finalize(*func))
-                .collect();
-            let (field, array) = agg_result_column(&func_name, &vals)?;
-            result_fields.push(field);
-            result_columns.push(array);
-        }
-    }
-    debug_assert_eq!(num_fields, field_columns.len());
-
-    let schema = Arc::new(Schema::new(result_fields));
-    let batch = RecordBatch::try_new(schema, result_columns)?;
-    if let Some(tracker) = memory_tracker {
-        tracker.try_allocate(batch.get_array_memory_size())?;
-    }
-    Ok(batch)
-}
-
-/// Streaming group-by aggregation over multiple `RecordBatch`es.
-///
-/// Convenience wrapper over [`StreamingAggregator`] for callers that already
-/// hold every batch. Prefer pushing batches into the aggregator directly when
-/// they arrive from a lazy source — that is what keeps peak memory
-/// proportional to the number of *groups* rather than the number of rows.
-///
-/// # Errors
-///
-/// Returns an error if required columns are missing or `batches` is empty.
-pub fn aggregate_grouped_streaming(
-    batches: &[RecordBatch],
-    functions: &[AggFn],
-    field_columns: &[&str],
-    group_by: &[&str],
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<RecordBatch> {
-    if batches.is_empty() {
-        return Err(QueryError::Validation("no batches to aggregate".into()));
-    }
-    let mut agg = StreamingAggregator::new(functions, field_columns, group_by);
-    for batch in batches {
-        agg.push(batch, memory_tracker)?;
-    }
-    agg.finish(memory_tracker)
 }
 
 /// Constant-memory aggregation state that batches are pushed into.
@@ -1282,35 +664,13 @@ pub struct StreamingAggregator {
     functions: Vec<AggFn>,
     field_columns: Vec<String>,
     group_by: Vec<String>,
-    state: AggState,
-}
-
-enum AggState {
-    /// One accumulator set per distinct group key.
-    Grouped {
-        groups: Vec<(Vec<Option<String>>, Vec<IncrementalAccumulator>)>,
-        /// Group-key hash → candidate indices into `groups` (collision chain).
-        index: std::collections::HashMap<u64, Vec<usize>>,
-    },
-    /// Whole dataset is one group — folded with Arrow kernels per batch.
-    Ungrouped(UngroupedState),
-}
-
-/// Per-field partial state for the ungrouped fold.
-struct UngroupedState {
-    counts: Vec<u64>,
-    sums: Vec<f64>,
-    mins: Vec<f64>,
-    maxs: Vec<f64>,
-    first_ts: Vec<i64>,
-    first_val: Vec<f64>,
-    first_set: Vec<bool>,
-    last_ts: Vec<i64>,
-    last_val: Vec<f64>,
-    last_set: Vec<bool>,
-    needs_first_last: bool,
-    /// The exact track per field, allocated only for decimal columns.
-    decimals: Vec<Option<Box<DecimalTrack>>>,
+    /// One accumulator per field for each distinct group key. Without a
+    /// group-by there is one group, whose key is empty.
+    groups: Vec<(Vec<Option<String>>, Vec<IncrementalAccumulator>)>,
+    /// Group-key hash → candidate indices into `groups` (collision chain).
+    index: std::collections::HashMap<u64, Vec<usize>>,
+    /// Rows folded so far: "when" a row happened, if it does not say.
+    rows: i64,
 }
 
 impl StreamingAggregator {
@@ -1318,35 +678,21 @@ impl StreamingAggregator {
     /// `group_by` (empty for a whole-dataset aggregate).
     #[must_use]
     pub fn new(functions: &[AggFn], field_columns: &[&str], group_by: &[&str]) -> Self {
-        let num_fields = field_columns.len();
-        let state = if group_by.is_empty() {
-            AggState::Ungrouped(UngroupedState {
-                counts: vec![0; num_fields],
-                sums: vec![0.0; num_fields],
-                mins: vec![f64::INFINITY; num_fields],
-                maxs: vec![f64::NEG_INFINITY; num_fields],
-                first_ts: vec![i64::MAX; num_fields],
-                first_val: vec![0.0; num_fields],
-                first_set: vec![false; num_fields],
-                last_ts: vec![i64::MIN; num_fields],
-                last_val: vec![0.0; num_fields],
-                last_set: vec![false; num_fields],
-                needs_first_last: functions
-                    .iter()
-                    .any(|f| matches!(f, AggFn::First | AggFn::Last)),
-                decimals: (0..num_fields).map(|_| None).collect(),
-            })
-        } else {
-            AggState::Grouped {
-                groups: Vec::new(),
-                index: std::collections::HashMap::new(),
-            }
-        };
+        let owned = |names: &[&str]| names.iter().map(|s| (*s).to_string()).collect();
+        let mut groups = Vec::new();
+        if group_by.is_empty() {
+            groups.push((
+                Vec::new(),
+                vec![IncrementalAccumulator::new(); field_columns.len()],
+            ));
+        }
         Self {
             functions: functions.to_vec(),
-            field_columns: field_columns.iter().map(|s| (*s).to_string()).collect(),
-            group_by: group_by.iter().map(|s| (*s).to_string()).collect(),
-            state,
+            field_columns: owned(field_columns),
+            group_by: owned(group_by),
+            groups,
+            index: std::collections::HashMap::new(),
+            rows: 0,
         }
     }
 
@@ -1361,44 +707,138 @@ impl StreamingAggregator {
         batch: &RecordBatch,
         memory_tracker: Option<&crate::memory::MemoryTracker>,
     ) -> Result<()> {
-        let field_columns: Vec<&str> = self.field_columns.iter().map(String::as_str).collect();
-        match &mut self.state {
-            AggState::Ungrouped(st) => {
-                st.push(batch, &field_columns);
-                Ok(())
+        let columns: Vec<Option<TypedColumn<'_>>> = self
+            .field_columns
+            .iter()
+            .map(|name| {
+                batch
+                    .column_by_name(name)
+                    .map(|c| TypedColumn::from_array(c.as_ref()))
+            })
+            .collect();
+        let times = batch
+            .column_by_name(chronix_core::TIME_COLUMN)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+        // First and Last mean position when the input has no timestamps.
+        let base = self.rows;
+        let time_of = |row: usize| match times {
+            Some(t) => (!t.is_null(row)).then(|| t.value(row)),
+            None => Some(base.saturating_add(i64::try_from(row).unwrap_or(i64::MAX))),
+        };
+        self.rows = base.saturating_add(i64::try_from(batch.num_rows()).unwrap_or(i64::MAX));
+
+        if self.group_by.is_empty() {
+            let accumulators = &mut self.groups[0].1;
+            for (acc, column) in accumulators.iter_mut().zip(&columns) {
+                if let Some(column) = column {
+                    for row in 0..batch.num_rows() {
+                        acc.push(column, row, time_of(row));
+                    }
+                }
             }
-            AggState::Grouped { groups, index } => {
-                let group_by: Vec<&str> = self.group_by.iter().map(String::as_str).collect();
-                push_grouped(
-                    batch,
-                    &field_columns,
-                    &group_by,
-                    groups,
-                    index,
-                    memory_tracker,
-                )
+            return Ok(());
+        }
+
+        let keys: Vec<Option<&StringArray>> = self
+            .group_by
+            .iter()
+            .map(|name| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            })
+            .collect();
+        for row in 0..batch.num_rows() {
+            let group = self.group_of(&keys, row, memory_tracker)?;
+            let time = time_of(row);
+            for (acc, column) in self.groups[group].1.iter_mut().zip(&columns) {
+                if let Some(column) = column {
+                    acc.push(column, row, time);
+                }
             }
         }
+        Ok(())
+    }
+
+    /// The group `row` belongs to, created if it is new.
+    fn group_of(
+        &mut self,
+        keys: &[Option<&StringArray>],
+        row: usize,
+        memory_tracker: Option<&crate::memory::MemoryTracker>,
+    ) -> Result<usize> {
+        let key = || {
+            keys.iter()
+                .map(|c| c.filter(|c| !c.is_null(row)).map(|c| c.value(row)))
+        };
+        let mut hasher = fnv::FnvHasher::default();
+        for part in key() {
+            std::hash::Hash::hash(&part, &mut hasher);
+        }
+        let hash = std::hash::Hasher::finish(&hasher);
+
+        // The hash only selects a bucket. The full key is compared, so a
+        // collision cannot merge two series.
+        let groups = &mut self.groups;
+        let bucket = self.index.entry(hash).or_default();
+        if let Some(&found) = bucket
+            .iter()
+            .find(|&&i| groups[i].0.iter().map(Option::as_deref).eq(key()))
+        {
+            return Ok(found);
+        }
+        if let Some(tracker) = memory_tracker {
+            let estimated_bytes = keys.len() * 48 // owned strings
+                + self.field_columns.len() * std::mem::size_of::<IncrementalAccumulator>()
+                + 48; // index entry and vector headers
+            tracker.try_allocate(estimated_bytes)?;
+        }
+        groups.push((
+            key().map(|part| part.map(String::from)).collect(),
+            vec![IncrementalAccumulator::new(); self.field_columns.len()],
+        ));
+        bucket.push(groups.len() - 1);
+        Ok(groups.len() - 1)
     }
 
     /// Finalise the accumulated state into a result batch.
     ///
     /// # Errors
     ///
-    /// Returns an error if the result batch cannot be built or the optional
-    /// `memory_tracker` budget is exceeded.
+    /// Returns an error if there is nothing to aggregate, the result batch
+    /// cannot be built, or the optional `memory_tracker` budget is exceeded.
     pub fn finish(
         self,
         memory_tracker: Option<&crate::memory::MemoryTracker>,
     ) -> Result<RecordBatch> {
-        let field_columns: Vec<&str> = self.field_columns.iter().map(String::as_str).collect();
-        let batch = match self.state {
-            AggState::Ungrouped(st) => st.finish(&self.functions, &field_columns)?,
-            AggState::Grouped { groups, .. } => {
-                let group_by: Vec<&str> = self.group_by.iter().map(String::as_str).collect();
-                finish_grouped(&groups, &self.functions, &field_columns, &group_by)?
+        if self.field_columns.is_empty() || self.functions.is_empty() {
+            return Err(QueryError::Validation("no columns to aggregate".into()));
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        let mut columns: Vec<ArrayRef> = Vec::new();
+        for (i, name) in self.group_by.iter().enumerate() {
+            fields.push(Field::new(name, DataType::Utf8, true));
+            columns.push(Arc::new(
+                self.groups
+                    .iter()
+                    .map(|(key, _)| key[i].as_deref())
+                    .collect::<StringArray>(),
+            ));
+        }
+        for (i, name) in self.field_columns.iter().enumerate() {
+            for func in &self.functions {
+                let values: Vec<AggResult> = self
+                    .groups
+                    .iter()
+                    .map(|(_, accumulators)| accumulators[i].finalize(*func))
+                    .collect();
+                let (field, column) =
+                    agg_result_column(&format!("{name}_{}", agg_fn_name(*func)), &values)?;
+                fields.push(field);
+                columns.push(column);
             }
-        };
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
         if let Some(tracker) = memory_tracker {
             tracker.try_allocate(batch.get_array_memory_size())?;
         }
@@ -1406,389 +846,57 @@ impl StreamingAggregator {
     }
 }
 
-/// Fold one batch into the grouped accumulator state.
-fn push_grouped(
-    batch: &RecordBatch,
-    field_columns: &[&str],
-    group_by: &[&str],
-    groups: &mut Vec<(Vec<Option<String>>, Vec<IncrementalAccumulator>)>,
-    group_index: &mut std::collections::HashMap<u64, Vec<usize>>,
-    memory_tracker: Option<&crate::memory::MemoryTracker>,
-) -> Result<()> {
-    let num_fields = field_columns.len();
-
-    let group_cols: Vec<Option<&StringArray>> = group_by
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        })
-        .collect();
-
-    let ts_col = batch
-        .column_by_name(chronix_core::TIME_COLUMN)
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-    // Resolve field columns for this batch — pre-downcast once.
-    let typed_cols: Vec<Option<TypedColumn<'_>>> = field_columns
-        .iter()
-        .map(|name| {
-            batch
-                .column_by_name(name)
-                .map(|c| TypedColumn::from_array(c.as_ref()))
-        })
-        .collect();
-
-    for row in 0..batch.num_rows() {
-        let ts: Option<i64> = ts_col.and_then(|t| {
-            if t.is_null(row) {
-                None
-            } else {
-                Some(t.value(row))
-            }
-        });
-
-        // Hash the group key.
-        let mut hasher = fnv::FnvHasher::default();
-        for col in &group_cols {
-            match col {
-                Some(c) if !c.is_null(row) => {
-                    std::hash::Hash::hash(&1u8, &mut hasher);
-                    std::hash::Hash::hash(c.value(row), &mut hasher);
-                }
-                _ => std::hash::Hash::hash(&0u8, &mut hasher),
-            }
-        }
-        let hash = std::hash::Hasher::finish(&hasher);
-
-        let key: Vec<Option<&str>> = group_cols
-            .iter()
-            .map(|col| match col {
-                Some(c) if !c.is_null(row) => Some(c.value(row)),
-                _ => None,
-            })
-            .collect();
-
-        // Find or create the group. The hash is only a bucket selector — the
-        // full key is compared, so a collision cannot merge two series.
-        let bucket = group_index.entry(hash).or_default();
-        let gidx = {
-            let mut found = None;
-            for &idx in bucket.iter() {
-                let existing: Vec<Option<&str>> =
-                    groups[idx].0.iter().map(|o| o.as_deref()).collect();
-                if existing == key {
-                    found = Some(idx);
-                    break;
-                }
-            }
-            match found {
-                Some(idx) => idx,
-                None => {
-                    // Check memory budget before adding a new group.
-                    if let Some(tracker) = memory_tracker {
-                        let estimated_bytes = group_by.len() * 48  // owned Strings
-                            + num_fields * std::mem::size_of::<IncrementalAccumulator>()
-                            + 48; // HashMap entry + Vec overhead
-                        tracker.try_allocate(estimated_bytes)?;
-                    }
-                    let idx = groups.len();
-                    let owned_key: Vec<Option<String>> =
-                        key.iter().map(|o| o.map(String::from)).collect();
-                    let accs = (0..num_fields)
-                        .map(|_| IncrementalAccumulator::new())
-                        .collect();
-                    groups.push((owned_key, accs));
-                    bucket.push(idx);
-                    idx
-                }
-            }
-        };
-
-        // Update one accumulator per field — single pass, no
-        // redundant accumulator updates across function variants.
-        for (fi, typed) in typed_cols.iter().enumerate() {
-            if let Some(v) = typed.and_then(|tc| tc.value_num(row)) {
-                groups[gidx].1[fi].update(v, ts);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Build the result batch from grouped accumulator state.
-fn finish_grouped(
-    groups: &[(Vec<Option<String>>, Vec<IncrementalAccumulator>)],
-    functions: &[AggFn],
-    field_columns: &[&str],
-    group_by: &[&str],
-) -> Result<RecordBatch> {
-    let num_groups = groups.len();
-    let mut result_fields: Vec<Field> = group_by
-        .iter()
-        .map(|name| Field::new(*name, DataType::Utf8, true))
-        .collect();
-    let mut result_columns: Vec<ArrayRef> = Vec::new();
-
-    // Group-by value columns.
-    for col_idx in 0..group_by.len() {
-        let vals: Vec<Option<&str>> = groups
-            .iter()
-            .map(|(key, _)| key[col_idx].as_deref())
-            .collect();
-        let arr: StringArray = vals.into_iter().collect();
-        result_columns.push(Arc::new(arr));
-    }
-
-    // Aggregation result columns — one accumulator per field.
-    for (fi, &field_name) in field_columns.iter().enumerate() {
-        for func in functions {
-            let name = format!("{field_name}_{}", agg_fn_name(*func));
-            let vals: Vec<AggResult> = (0..num_groups)
-                .map(|gi| groups[gi].1[fi].finalize(*func))
-                .collect();
-            let (field, array) = agg_result_column(&name, &vals)?;
-            result_fields.push(field);
-            result_columns.push(array);
-        }
-    }
-
-    let schema = Arc::new(Schema::new(result_fields));
-    RecordBatch::try_new(schema, result_columns).map_err(Into::into)
-}
-
-impl UngroupedState {
-    /// Fold one batch, using Arrow SIMD kernels for count/sum/min/max.
-    /// First/Last still require a linear scan to find the row at the
-    /// min/max timestamp.
-    #[allow(clippy::cast_precision_loss)]
-    fn push(&mut self, batch: &RecordBatch, field_columns: &[&str]) {
-        let ts_col = batch
-            .column_by_name(chronix_core::TIME_COLUMN)
-            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-        for (fi, &field_name) in field_columns.iter().enumerate() {
-            let Some(col) = batch.column_by_name(field_name) else {
-                continue;
-            };
-
-            // Vectorized count via O(1) Arrow metadata.
-            self.counts[fi] += (col.len() - col.null_count()) as u64;
-
-            // Vectorized Sum/Min/Max using Arrow SIMD kernels.
-            let typed = TypedColumn::from_array(col.as_ref());
-            match typed {
-                TypedColumn::Float64(a) => {
-                    if let Some(s) = arrow_agg::sum(a) {
-                        self.sums[fi] += s;
-                    }
-                    if let Some(m) = arrow_agg::min(a)
-                        && m < self.mins[fi]
-                    {
-                        self.mins[fi] = m;
-                    }
-                    if let Some(m) = arrow_agg::max(a)
-                        && m > self.maxs[fi]
-                    {
-                        self.maxs[fi] = m;
-                    }
-                }
-                TypedColumn::Int64(a) => {
-                    if let Some(s) = arrow_agg::sum(a) {
-                        self.sums[fi] += s as f64;
-                    }
-                    if let Some(m) = arrow_agg::min(a)
-                        && (m as f64) < self.mins[fi]
-                    {
-                        self.mins[fi] = m as f64;
-                    }
-                    if let Some(m) = arrow_agg::max(a)
-                        && (m as f64) > self.maxs[fi]
-                    {
-                        self.maxs[fi] = m as f64;
-                    }
-                }
-                TypedColumn::UInt64(a) => {
-                    if let Some(s) = arrow_agg::sum(a) {
-                        self.sums[fi] += s as f64;
-                    }
-                    if let Some(m) = arrow_agg::min(a)
-                        && (m as f64) < self.mins[fi]
-                    {
-                        self.mins[fi] = m as f64;
-                    }
-                    if let Some(m) = arrow_agg::max(a)
-                        && (m as f64) > self.maxs[fi]
-                    {
-                        self.maxs[fi] = m as f64;
-                    }
-                }
-                TypedColumn::Decimal(a, scale) => {
-                    // No Arrow kernel here: `sum` over `Decimal128` wraps on
-                    // overflow, and a wrapped total is a wrong answer rather
-                    // than a slow one. One checked pass instead.
-                    let track =
-                        self.decimals[fi].get_or_insert_with(|| Box::new(DecimalTrack::new(scale)));
-                    for i in 0..a.len() {
-                        if a.is_null(i) {
-                            continue;
-                        }
-                        match track.align(a.value(i), scale) {
-                            Some(m) => {
-                                match track.sum.checked_add(m) {
-                                    Some(sum) => track.sum = sum,
-                                    None => track.overflow = true,
-                                }
-                                if m < track.min {
-                                    track.min = m;
-                                }
-                                if m > track.max {
-                                    track.max = m;
-                                }
-                            }
-                            None => track.overflow = true,
-                        }
-                    }
-                }
-                TypedColumn::Other => {}
-            }
-
-            // First/Last: find value at the row with min/max timestamp.
-            // This is inherently a scatter operation (argmin/argmax + value
-            // lookup), so a single linear scan per batch is optimal.
-            if self.needs_first_last
-                && let Some(ts) = ts_col
-            {
-                let n = ts.len().min(col.len());
-                for i in 0..n {
-                    if ts.is_null(i) || col.is_null(i) {
-                        continue;
-                    }
-                    let t = ts.value(i);
-                    if let Some(v) = typed.value_num(i) {
-                        let first = t < self.first_ts[fi] || !self.first_set[fi];
-                        // `>=` so last-encountered wins on ties.
-                        let last = t >= self.last_ts[fi] || !self.last_set[fi];
-                        if first {
-                            self.first_ts[fi] = t;
-                            self.first_set[fi] = true;
-                        }
-                        if last {
-                            self.last_ts[fi] = t;
-                            self.last_set[fi] = true;
-                        }
-                        match v {
-                            Num::F64(x) => {
-                                if first {
-                                    self.first_val[fi] = x;
-                                }
-                                if last {
-                                    self.last_val[fi] = x;
-                                }
-                            }
-                            Num::Dec(mantissa, scale) => {
-                                let track = self.decimals[fi]
-                                    .get_or_insert_with(|| Box::new(DecimalTrack::new(scale)));
-                                if let Some(m) = track.align(mantissa, scale) {
-                                    if first {
-                                        track.first = m;
-                                    }
-                                    if last {
-                                        track.last = m;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// One field's result for one function, exact where the column is.
-    #[allow(clippy::cast_precision_loss)]
-    fn finalize(&self, fi: usize, func: AggFn) -> AggResult {
-        if self.counts[fi] == 0 {
-            return if func == AggFn::Count {
-                AggResult::F64(0.0)
-            } else {
-                AggResult::Null
-            };
-        }
-        // A count is a count whatever the column holds.
-        if func == AggFn::Count {
-            return AggResult::F64(self.counts[fi] as f64);
-        }
-        if let Some(track) = self.decimals[fi].as_deref() {
-            return match func {
-                AggFn::Sum => track.sum_result(),
-                AggFn::Avg => track.avg_result(self.counts[fi]),
-                AggFn::Min => track.at(track.min),
-                AggFn::Max => track.at(track.max),
-                AggFn::First => {
-                    if self.first_set[fi] {
-                        track.at(track.first)
-                    } else {
-                        AggResult::Null
-                    }
-                }
-                AggFn::Last => {
-                    if self.last_set[fi] {
-                        track.at(track.last)
-                    } else {
-                        AggResult::Null
-                    }
-                }
-                AggFn::Count => unreachable!("handled above"),
-            };
-        }
-        match func {
-            AggFn::Sum => AggResult::F64(self.sums[fi]),
-            AggFn::Min => AggResult::F64(self.mins[fi]),
-            AggFn::Max => AggResult::F64(self.maxs[fi]),
-            AggFn::Avg => AggResult::F64(self.sums[fi] / self.counts[fi] as f64),
-            AggFn::First => {
-                if self.first_set[fi] {
-                    AggResult::F64(self.first_val[fi])
-                } else {
-                    AggResult::Null
-                }
-            }
-            AggFn::Last => {
-                if self.last_set[fi] {
-                    AggResult::F64(self.last_val[fi])
-                } else {
-                    AggResult::Null
-                }
-            }
-            AggFn::Count => unreachable!("handled above"),
-        }
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn finish(&self, functions: &[AggFn], field_columns: &[&str]) -> Result<RecordBatch> {
-        let mut result_fields = Vec::new();
-        let mut result_columns: Vec<ArrayRef> = Vec::new();
-        for (fi, &field_name) in field_columns.iter().enumerate() {
-            for func in functions {
-                let name = format!("{field_name}_{}", agg_fn_name(*func));
-                let value = self.finalize(fi, *func);
-                let (field, array) = agg_result_column(&name, &[value])?;
-                result_fields.push(field);
-                result_columns.push(array);
-            }
-        }
-
-        let schema = Arc::new(Schema::new(result_fields));
-        RecordBatch::try_new(schema, result_columns).map_err(Into::into)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn aggregate_grouped(
+        batch: &RecordBatch,
+        functions: &[AggFn],
+        fields: &[&str],
+        group_by: &[&str],
+        tracker: Option<&crate::memory::MemoryTracker>,
+    ) -> Result<RecordBatch> {
+        let mut agg = StreamingAggregator::new(functions, fields, group_by);
+        agg.push(batch, tracker)?;
+        agg.finish(tracker)
+    }
+
+    fn aggregate_batch(
+        batch: &RecordBatch,
+        functions: &[AggFn],
+        fields: &[&str],
+        tracker: Option<&crate::memory::MemoryTracker>,
+    ) -> Result<RecordBatch> {
+        aggregate_grouped(batch, functions, fields, &[], tracker)
+    }
+
+    /// One column, folded in array order.
+    fn fold(col: &ArrayRef, func: AggFn) -> AggResult {
+        let column = TypedColumn::from_array(col.as_ref());
+        let mut acc = IncrementalAccumulator::new();
+        for row in 0..col.len() {
+            acc.push(&column, row, Some(row as i64));
+        }
+        acc.finalize(func)
+    }
+
+    #[test]
+    fn an_integer_sum_past_64_bits_does_not_wrap() {
+        let col: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX]));
+        let AggResult::F64(sum) = fold(&col, AggFn::Sum) else {
+            panic!("a sum is a number")
+        };
+        assert!((sum - 2.0 * i64::MAX as f64).abs() < 1.0);
+    }
+
+    #[test]
+    fn strings_are_counted_and_not_summed() {
+        let col: ArrayRef = Arc::new(StringArray::from(vec![Some("on"), None, Some("off")]));
+        assert_eq!(fold(&col, AggFn::Count), AggResult::F64(2.0));
+        assert_eq!(fold(&col, AggFn::Sum), AggResult::Null);
+        assert_eq!(fold(&col, AggFn::Last), AggResult::Null);
+    }
 
     // ── Exact decimals ─────────────────────────────────────────────
 
@@ -1804,14 +912,14 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            aggregate_column_ts(col.as_ref(), AggFn::First, None),
+            fold(&col, AggFn::First),
             AggResult::Decimal {
                 mantissa: 111,
                 scale: 2
             }
         );
         assert_eq!(
-            aggregate_column_ts(col.as_ref(), AggFn::Last, None),
+            fold(&col, AggFn::Last),
             AggResult::Decimal {
                 mantissa: 333,
                 scale: 2
@@ -1823,10 +931,7 @@ mod tests {
                 .with_precision_and_scale(38, 2)
                 .unwrap(),
         );
-        assert_eq!(
-            aggregate_column_ts(empty.as_ref(), AggFn::First, None),
-            AggResult::Null
-        );
+        assert_eq!(fold(&empty, AggFn::First), AggResult::Null);
     }
 
     #[test]
@@ -1838,13 +943,10 @@ mod tests {
                 .with_precision_and_scale(38, 0)
                 .unwrap(),
         );
-        assert_eq!(
-            aggregate_column_ts(col.as_ref(), AggFn::Sum, None),
-            AggResult::Null
-        );
+        assert_eq!(fold(&col, AggFn::Sum), AggResult::Null);
         // Min and max are untouched by the sum's overflow.
         assert_eq!(
-            aggregate_column_ts(col.as_ref(), AggFn::Max, None),
+            fold(&col, AggFn::Max),
             AggResult::Decimal {
                 mantissa: widest,
                 scale: 0
@@ -2419,186 +1521,4 @@ mod tests {
     }
 
     // ── Sort-based aggregation tests ─────────────────
-
-    #[test]
-    fn sort_aggregate_matches_hash() {
-        let batch = test_batch();
-        let hash_result = aggregate_grouped(
-            &batch,
-            &[AggFn::Sum, AggFn::Count, AggFn::Min, AggFn::Max, AggFn::Avg],
-            &["value"],
-            &["host"],
-            None,
-        )
-        .unwrap();
-        let sort_result = aggregate_sorted(
-            &batch,
-            &[AggFn::Sum, AggFn::Count, AggFn::Min, AggFn::Max, AggFn::Avg],
-            &["value"],
-            &["host"],
-            None,
-        )
-        .unwrap();
-
-        // Same number of groups.
-        assert_eq!(hash_result.num_rows(), sort_result.num_rows());
-
-        // Collect results by host for order-independent comparison.
-        let hash_hosts = hash_result
-            .column_by_name("host")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let sort_hosts = sort_result
-            .column_by_name("host")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-
-        for host in &["a", "b"] {
-            let hi = (0..hash_result.num_rows())
-                .find(|&i| hash_hosts.value(i) == *host)
-                .unwrap();
-            let si = (0..sort_result.num_rows())
-                .find(|&i| sort_hosts.value(i) == *host)
-                .unwrap();
-
-            for col_name in &[
-                "value_sum",
-                "value_count",
-                "value_min",
-                "value_max",
-                "value_avg",
-            ] {
-                let hv = hash_result
-                    .column_by_name(col_name)
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap()
-                    .value(hi);
-                let sv = sort_result
-                    .column_by_name(col_name)
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .unwrap()
-                    .value(si);
-                assert!(
-                    (hv - sv).abs() < f64::EPSILON,
-                    "mismatch for host={host} col={col_name}: hash={hv}, sort={sv}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sort_aggregate_first_last() {
-        let batch = test_batch();
-        let result = aggregate_sorted(
-            &batch,
-            &[AggFn::First, AggFn::Last],
-            &["value"],
-            &["host"],
-            None,
-        )
-        .unwrap();
-
-        let host_col = result
-            .column_by_name("host")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        let first_col = result
-            .column_by_name("value_first")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        let last_col = result
-            .column_by_name("value_last")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-
-        for i in 0..result.num_rows() {
-            match host_col.value(i) {
-                "a" => {
-                    // ts=[100,200,500] vals=[10,20,50] → first=10, last=50
-                    assert!((first_col.value(i) - 10.0).abs() < f64::EPSILON);
-                    assert!((last_col.value(i) - 50.0).abs() < f64::EPSILON);
-                }
-                "b" => {
-                    // ts=[300,400] vals=[30,40] → first=30, last=40
-                    assert!((first_col.value(i) - 30.0).abs() < f64::EPSILON);
-                    assert!((last_col.value(i) - 40.0).abs() < f64::EPSILON);
-                }
-                other => panic!("unexpected host: {other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn sort_aggregate_produces_sorted_output() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(chronix_core::TIME_COLUMN, DataType::Int64, false),
-            Field::new("region", DataType::Utf8, false),
-            Field::new("value", DataType::Float64, false),
-        ]));
-        let ts = Int64Array::from(vec![100, 200, 300]);
-        let regions = StringArray::from(vec!["eu", "us", "ap"]);
-        let values = Float64Array::from(vec![1.0, 2.0, 3.0]);
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![Arc::new(ts), Arc::new(regions), Arc::new(values)],
-        )
-        .unwrap();
-
-        let result =
-            aggregate_sorted(&batch, &[AggFn::Sum], &["value"], &["region"], None).unwrap();
-
-        let region_col = result
-            .column_by_name("region")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        // Sort-based aggregation should produce sorted group keys.
-        let regions: Vec<&str> = (0..result.num_rows())
-            .map(|i| region_col.value(i))
-            .collect();
-        assert_eq!(
-            regions,
-            vec!["ap", "eu", "us"],
-            "output should be sorted by group key"
-        );
-    }
-
-    #[test]
-    fn choose_strategy_defaults_to_hash() {
-        assert_eq!(choose_strategy(None), AggregationStrategy::Hash);
-        assert_eq!(choose_strategy(Some(2000)), AggregationStrategy::Hash);
-    }
-
-    #[test]
-    fn choose_strategy_low_cardinality_uses_sort() {
-        assert_eq!(choose_strategy(Some(5)), AggregationStrategy::Sort);
-        assert_eq!(choose_strategy(Some(1024)), AggregationStrategy::Sort);
-    }
-
-    #[test]
-    fn sort_aggregate_no_group_by_delegates() {
-        let batch = test_batch();
-        let result = aggregate_sorted(&batch, &[AggFn::Sum], &["value"], &[], None).unwrap();
-        let col = result
-            .column(0)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        assert!((col.value(0) - 150.0).abs() < f64::EPSILON);
-    }
 }

@@ -336,6 +336,9 @@ impl DetectorDeclaration {
         if self.source_measurement.is_empty() || self.field.is_empty() {
             return bad("a detector needs a source: .source(\"measurement\", \"field\")".into());
         }
+        for measurement in [&self.source_measurement, &self.output_measurement] {
+            chronix_core::SeriesKey::validate_name(measurement, "measurement name")?;
+        }
         if self.zscore.is_none() && self.cusum.is_none() {
             return bad(
                 "a detector needs a test: .zscore(threshold), .cusum(k, h), or both".into(),
@@ -439,7 +442,9 @@ impl DetectorBuilder {
         self
     }
 
-    /// Samples a slot needs before it is scored (default 3).
+    /// Samples a slot needs before it is scored (default 3). A z-score test
+    /// wants 14 or more: a spread estimated from a few points is rough and
+    /// raises false alarms.
     pub fn min_samples(mut self, n: u32) -> Self {
         self.min_samples = n;
         self

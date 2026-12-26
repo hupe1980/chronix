@@ -127,6 +127,7 @@ pub async fn run_with(
     // is one whose alert cannot be tested before the incident.
     metrics::counter!("chronix_auth_failures_total", "protocol" => "http").absolute(0);
     metrics::counter!("chronix_auth_failures_total", "protocol" => "grpc").absolute(0);
+    metrics::counter!("chronix_auth_failures_total", "protocol" => "flight").absolute(0);
     metrics::counter!("chronix_namespace_denied_total").absolute(0);
     metrics::counter!("chronix_authz_denied_total").absolute(0);
 
@@ -158,12 +159,7 @@ pub async fn run_with(
     }
 
     // ── Connector manager ───────────────────────────────────────────────
-    let connector_manager = Arc::new(
-        crate::connector::ConnectorManager::new(db.clone())
-            .with_ingest_limiter(namespace_ingest_limiter.clone())
-            .with_max_start_retries(config.server.connector_start_retries)
-            .with_start_retry_backoff_ms(config.server.connector_start_retry_backoff_ms),
-    );
+    let connector_manager = Arc::new(crate::connector::ConnectorManager::new());
 
     reject_unbuildable_sections(&config)?;
 
@@ -180,25 +176,25 @@ pub async fn run_with(
 
     // Register configured connectors
     if let Some(ref kafka_cfg) = config.kafka {
-        let consumer = crate::kafka::KafkaConsumer::new_arc(
+        let consumer = crate::kafka::KafkaConsumer::new(
             "kafka-default",
             kafka_cfg.clone(),
             db.clone(),
             config.server.multi_tenancy,
-        )
-        .with_ingest_limiter(namespace_ingest_limiter.clone());
-        connector_manager.register(consumer).await;
+            namespace_ingest_limiter.clone(),
+        );
+        connector_manager.register(Arc::new(consumer)).await;
     }
 
     if let Some(ref mqtt_cfg) = config.mqtt {
-        let subscriber = crate::mqtt::MqttSubscriber::new_arc(
+        let subscriber = crate::mqtt::MqttSubscriber::new(
             "mqtt-default",
             mqtt_cfg.clone(),
             db.clone(),
             config.server.multi_tenancy,
-        )
-        .with_ingest_limiter(namespace_ingest_limiter.clone());
-        connector_manager.register(subscriber).await;
+            namespace_ingest_limiter.clone(),
+        );
+        connector_manager.register(Arc::new(subscriber)).await;
     }
 
     // Start all registered connectors
@@ -221,30 +217,17 @@ pub async fn run_with(
     // record of runtime key changes belongs with the data it guards, not
     // beside the config file that only *declares* keys.
     let auth_dir = db.data_dir().join("auth");
-    let mut auth_state = config
+    let auth_state = config
         .auth
         .as_ref()
-        .map(|c| crate::auth::AuthState::from_config_at(c, Some(&auth_dir)))
+        .map(|c| crate::auth::AuthState::open(c, config.server.multi_tenancy, Some(&auth_dir)))
         .transpose()
         .map_err(|e| ServerError::Internal(format!("auth configuration error: {e}")))?;
-
-    // Fetch the issuer's published keys before serving. A configured JWKS
-    // URL that is never fetched is worse than none: the server starts, and
-    // then rejects every token the issuer signs.
-    if let (Some(state), Some(url)) = (
-        auth_state.as_mut(),
-        config
-            .auth
-            .as_ref()
-            .and_then(|a| a.jwt.as_ref())
-            .and_then(|j| j.jwks_url.as_deref()),
-    ) {
-        state
-            .attach_jwks(url, std::time::Duration::from_secs(3600))
+    if let Some(auth) = &auth_state {
+        auth.load_issuer_keys()
             .await
-            .map_err(|e| ServerError::Internal(format!("JWKS error: {e}")))?;
+            .map_err(|e| ServerError::Internal(format!("auth configuration error: {e}")))?;
     }
-    let auth_state = auth_state;
 
     // ── Authorization engine (optional) ──────────────────────────────────
     let authz_engine = if let Some(ref policy_dir) = config.server.authz_policy_dir {
@@ -385,9 +368,6 @@ pub async fn run_with(
         // does not know, so the rows were still on disk and nothing could
         // ask for them. `open()` existed the whole time.
         namespace_registry: Arc::new(namespace_registry),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         sql_plan_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
         authz_engine: authz_engine.clone(),
         audit_logger: audit_logger.clone(),
@@ -422,12 +402,6 @@ pub async fn run_with(
         None
     };
 
-    let tonic_tls = if let Some(ref tls_cfg) = config.tls {
-        Some(crate::tls::load_tonic_tls_config(tls_cfg)?)
-    } else {
-        None
-    };
-
     // Build reloadable TLS acceptor for gRPC/Flight SQL.
     // The resolver is shared with the TLS watcher so cert rotations
     // automatically apply to gRPC and Flight SQL connections.
@@ -439,26 +413,10 @@ pub async fn run_with(
     };
 
     // ── HTTP server (axum) ─────────────────────────────────────────────
-    // Create gRPC/Flight auth interceptors BEFORE moving auth_state into
-    // the HTTP router, ensuring protocol auth parity.
-    // Wire audit_logger into gRPC interceptors for auth failure logging.
-    let grpc_auth_interceptor = auth_state.as_ref().map(|a| {
-        if let Some(ref al) = audit_logger {
-            a.grpc_interceptor_with_audit(Arc::clone(al))
-        } else {
-            a.grpc_interceptor()
-        }
-    });
-    let flight_auth_interceptor = auth_state.as_ref().map(|a| {
-        if let Some(ref al) = audit_logger {
-            a.grpc_interceptor_with_audit(Arc::clone(al))
-        } else {
-            a.grpc_interceptor()
-        }
-    });
-
     // ── Extensions ─────────────────────────────────────────────────────
     // Started in order; a failure stops the ones already running, in reverse.
+    let (gate, query_limits) = (state.gate(), state.query_limits());
+    let write_dedup_cache = state.write_dedup_cache.clone();
     let ext_ctx = ExtensionContext {
         db: Arc::clone(&db),
         config: Arc::new(config.clone()),
@@ -489,7 +447,7 @@ pub async fn run_with(
         &metrics_path,
         metrics_handle,
         config.server.max_body_size,
-        auth_state,
+        auth_state.clone(),
         extension_routes,
     );
 
@@ -546,9 +504,8 @@ pub async fn run_with(
             let _shutdown_guard = shutdown_guard;
             info!(%http_addr, "HTTP server listening");
             // `axum::serve`'s graceful shutdown waits for every open connection
-            // without a deadline, and `/api/v1/cdc/stream` and the annotations SSE
-            // stream do not end on their own, so one subscriber would hold the process
-            // open for ever. This path carries `shutdown_timeout` like TLS, gRPC and
+            // without a deadline, and `/api/v1/cdc/stream` does not end on its own, so
+            // one subscriber would hold the process open for ever. This path carries `shutdown_timeout` like TLS, gRPC and
             // Flight SQL do.
             tokio::select! {
                 res = axum::serve(http_listener, app).with_graceful_shutdown(drain_signal) => res,
@@ -567,66 +524,45 @@ pub async fn run_with(
     };
 
     // ── gRPC server (tonic) ────────────────────────────────────────────
-    let grpc_service = ChronixGrpcService::with_streaming_config(
-        db.clone(),
-        start_time,
-        config.server.stream_batch_size,
-        config.server.stream_batch_interval_ms,
-        config.server.dedup_window_secs,
-    )
-    .with_multi_tenancy(config.server.multi_tenancy)
-    .with_authz(authz_engine.clone())
-    .with_audit(audit_logger.clone())
-    .with_limiters(
-        namespace_rate_limiter.clone(),
-        namespace_ingest_limiter.clone(),
-    )
-    .with_max_dedup_entries(config.server.max_dedup_entries)
-    .with_sql_limits(
-        config.server.sql_query_timeout_secs,
-        config.server.sql_max_rows,
-    )
-    .with_write_timeout(std::time::Duration::from_secs(
-        config.server.write_timeout_secs,
-    ));
-    let tonic_tls_grpc = tonic_tls.clone();
-    let grpc_tls_acceptor_grpc = grpc_tls_acceptor.clone();
-    let grpc_keepalive_secs = config.server.grpc_keepalive_secs;
-    let grpc_keepalive_timeout_secs = config.server.grpc_keepalive_timeout_secs;
+    let write_timeout = std::time::Duration::from_secs(config.server.write_timeout_secs);
+    let grpc_service = ChronixGrpcService::new(db.clone(), start_time)
+        .with_gate(gate.clone())
+        .with_query_limits(query_limits.clone())
+        .with_ingest_limiter(namespace_ingest_limiter.clone())
+        .with_dedup(write_dedup_cache)
+        .with_stream_batches(
+            config.server.stream_batch_size,
+            std::time::Duration::from_millis(config.server.stream_batch_interval_ms),
+        )
+        .with_write_timeout(write_timeout);
+    let grpc_service = crate::auth::AuthState::grpc(
+        auth_state.clone(),
+        proto::chronix_service_server::ChronixServiceServer::new(grpc_service),
+        "grpc",
+        audit_logger.clone(),
+    );
+    let listener_settings = TonicListener {
+        tls: grpc_tls_acceptor,
+        keepalive: std::time::Duration::from_secs(config.server.grpc_keepalive_secs),
+        keepalive_timeout: std::time::Duration::from_secs(
+            config.server.grpc_keepalive_timeout_secs,
+        ),
+        drain_timeout: shutdown_timeout,
+        shutdown: shutdown.clone(),
+    };
+    let grpc_settings = listener_settings.clone();
     let grpc_reflection_enabled = config.server.grpc_reflection;
-    let grpc_drain_timeout = shutdown_timeout;
-
-    let grpc_shutdown = shutdown.clone();
     let grpc_guard = shutdown.guard();
     let grpc_handle = tokio::spawn(async move {
         let _shutdown_guard = grpc_guard;
-        let shutdown = grpc_shutdown;
         let (health_reporter, health_service) = tonic_health::server::health_reporter();
         health_reporter
             .set_serving::<proto::chronix_service_server::ChronixServiceServer<ChronixGrpcService>>(
             )
             .await;
 
-        // When using manual TLS (hot-reloadable), do NOT set
-        // tonic's built-in TLS — we handle it at the connection level.
-        let mut builder = tonic::transport::Server::builder();
-        if grpc_tls_acceptor_grpc.is_none()
-            && let Some(tls) = tonic_tls_grpc
-        {
-            builder = builder.tls_config(tls).map_err(std::io::Error::other)?;
-        }
-
-        // Keepalive configuration
-        if grpc_keepalive_secs > 0 {
-            builder = builder
-                .http2_keepalive_interval(Some(std::time::Duration::from_secs(grpc_keepalive_secs)))
-                .http2_keepalive_timeout(Some(std::time::Duration::from_secs(
-                    grpc_keepalive_timeout_secs,
-                )));
-        }
-
         info!(%grpc_addr, "gRPC server listening");
-        let mut router = builder.add_service(health_service);
+        let mut router = grpc_settings.builder().add_service(health_service);
 
         // Only expose reflection when explicitly enabled (off by default
         // to avoid leaking the service schema in production).
@@ -638,206 +574,31 @@ pub async fn run_with(
             router = router.add_service(reflection_service);
         }
 
-        // Apply auth interceptor for protocol parity with HTTP
-        if let Some(interceptor) = grpc_auth_interceptor {
-            router = router.add_service(
-                proto::chronix_service_server::ChronixServiceServer::with_interceptor(
-                    grpc_service,
-                    interceptor,
-                ),
-            );
-        } else {
-            router = router.add_service(proto::chronix_service_server::ChronixServiceServer::new(
-                grpc_service,
-            ));
-        }
-
-        if let Some(acceptor) = grpc_tls_acceptor_grpc {
-            // Manual TLS with hot-reloadable cert resolver.
-            // TLS handshakes are spawned concurrently so a slow client
-            // does not block accepting new connections.
-            let (tx, rx) = tokio::sync::mpsc::channel::<
-                Result<crate::tls::GrpcTlsStream, std::io::Error>,
-            >(128);
-
-            tokio::spawn(async move {
-                loop {
-                    match grpc_listener.accept().await {
-                        Ok((tcp, addr)) => {
-                            let acc = acceptor.clone();
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                match acc.accept(tcp).await {
-                                    Ok(tls) => {
-                                        let _ = tx
-                                            .send(Ok(crate::tls::GrpcTlsStream::new(tls, addr)))
-                                            .await;
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            %addr,
-                                            "gRPC TLS handshake failed"
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            error!(error = %e, "gRPC TCP accept error");
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
-            let drain_deadline = shutdown.wait();
-            tokio::select! {
-                res = router.serve_with_incoming_shutdown(incoming, shutdown.wait()) => {
-                    res.map_err(std::io::Error::other)
-                }
-                _ = async {
-                    drain_deadline.await;
-                    tokio::time::sleep(grpc_drain_timeout).await;
-                } => {
-                    warn!(timeout = ?grpc_drain_timeout, "gRPC drain timeout exceeded, forcing shutdown");
-                    Ok(())
-                }
-            }
-        } else {
-            let incoming =
-                tonic::transport::server::TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
-            let drain_deadline = shutdown.wait();
-            tokio::select! {
-                res = router.serve_with_incoming_shutdown(incoming, shutdown.wait()) => {
-                    res.map_err(std::io::Error::other)
-                }
-                _ = async {
-                    drain_deadline.await;
-                    tokio::time::sleep(grpc_drain_timeout).await;
-                } => {
-                    warn!(timeout = ?grpc_drain_timeout, "gRPC drain timeout exceeded, forcing shutdown");
-                    Ok(())
-                }
-            }
-        }
+        grpc_settings
+            .serve("gRPC", router.add_service(grpc_service), grpc_listener)
+            .await
     });
 
     // ── Flight SQL server ──────────────────────────────────────────────
-    let flight_drain_timeout = shutdown_timeout;
     let flight_service = ChronixFlightSqlService::new(db.clone())
-        .with_multi_tenancy(config.server.multi_tenancy)
-        .with_authz(authz_engine.clone())
-        .with_audit(audit_logger.clone())
-        .with_limiters(
-            namespace_rate_limiter.clone(),
-            namespace_ingest_limiter.clone(),
-        )
-        .with_limits(
-            std::time::Duration::from_secs(config.server.sql_query_timeout_secs),
-            config.server.sql_max_rows,
-        )
-        .with_query_slots(query_slots.clone())
-        .with_write_timeout(std::time::Duration::from_secs(
-            config.server.write_timeout_secs,
-        ));
-
-    let flight_shutdown = shutdown.clone();
+        .with_gate(gate)
+        .with_query_limits(query_limits)
+        .with_ingest_limiter(namespace_ingest_limiter.clone())
+        .with_write_timeout(write_timeout);
+    let flight_service = crate::auth::AuthState::grpc(
+        auth_state.clone(),
+        flight_service.into_server(),
+        "flight",
+        audit_logger.clone(),
+    );
     let flight_guard = shutdown.guard();
     let flight_handle = tokio::spawn(async move {
         let _shutdown_guard = flight_guard;
-        let shutdown = flight_shutdown;
-        // When using manual TLS (hot-reloadable), do NOT set
-        // tonic's built-in TLS — we handle it at the connection level.
-        let mut builder = tonic::transport::Server::builder();
-        if grpc_tls_acceptor.is_none()
-            && let Some(tls) = tonic_tls
-        {
-            builder = builder.tls_config(tls).map_err(std::io::Error::other)?;
-        }
-
         info!(%flight_addr, "Flight SQL server listening");
-
-        // Build the tonic Router with or without auth interceptor.
-        let router = if let Some(interceptor) = flight_auth_interceptor {
-            let svc = tonic::service::interceptor::InterceptedService::new(
-                flight_service.into_server(),
-                interceptor,
-            );
-            builder.add_service(svc)
-        } else {
-            builder.add_service(flight_service.into_server())
-        };
-
-        if let Some(acceptor) = grpc_tls_acceptor {
-            // Manual TLS with hot-reloadable cert resolver.
-            let (tx, rx) = tokio::sync::mpsc::channel::<
-                Result<crate::tls::GrpcTlsStream, std::io::Error>,
-            >(128);
-
-            tokio::spawn(async move {
-                loop {
-                    match flight_listener.accept().await {
-                        Ok((tcp, addr)) => {
-                            let acc = acceptor.clone();
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                match acc.accept(tcp).await {
-                                    Ok(tls) => {
-                                        let _ = tx
-                                            .send(Ok(crate::tls::GrpcTlsStream::new(tls, addr)))
-                                            .await;
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            %addr,
-                                            "Flight SQL TLS handshake failed"
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            error!(error = %e, "Flight SQL TCP accept error");
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let incoming = tokio_stream::wrappers::ReceiverStream::new(rx);
-            let drain_deadline = shutdown.wait();
-            tokio::select! {
-                res = router.serve_with_incoming_shutdown(incoming, shutdown.wait()) => {
-                    res.map_err(std::io::Error::other)
-                }
-                _ = async {
-                    drain_deadline.await;
-                    tokio::time::sleep(flight_drain_timeout).await;
-                } => {
-                    warn!(timeout = ?flight_drain_timeout, "Flight SQL drain timeout exceeded, forcing shutdown");
-                    Ok(())
-                }
-            }
-        } else {
-            let incoming = tonic::transport::server::TcpIncoming::from(flight_listener)
-                .with_nodelay(Some(true));
-            let drain_deadline = shutdown.wait();
-            tokio::select! {
-                res = router.serve_with_incoming_shutdown(incoming, shutdown.wait()) => {
-                    res.map_err(std::io::Error::other)
-                }
-                _ = async {
-                    drain_deadline.await;
-                    tokio::time::sleep(flight_drain_timeout).await;
-                } => {
-                    warn!(timeout = ?flight_drain_timeout, "Flight SQL drain timeout exceeded, forcing shutdown");
-                    Ok(())
-                }
-            }
-        }
+        let router = listener_settings.builder().add_service(flight_service);
+        listener_settings
+            .serve("Flight SQL", router, flight_listener)
+            .await
     });
 
     // ── Startup banner ─────────────────────────────────────────────────
@@ -987,9 +748,9 @@ pub fn build_router_with(
         // Health / Readiness — un-versioned so probes work without
         // knowing the API version.
         .route("/health", get(http::health_handler))
-        .route("/healthz", get(http::health_handler))  // k8s alias
+        .route("/healthz", get(http::health_handler)) // k8s alias
         .route("/ready", get(http::ready_handler))
-        .route("/readyz", get(http::ready_handler))    // k8s alias
+        .route("/readyz", get(http::ready_handler)) // k8s alias
         // Prometheus metrics endpoint.
         // Authentication is controlled by `metrics_require_auth` (default: true).
         // When `false`, the metrics path is auto-added to `auth.exempt_paths`
@@ -1022,6 +783,7 @@ pub fn build_router_with(
                         // and reported `Running` on the API.
                         if let Some(manager) = &state.connector_manager {
                             manager.refresh_gauges().await;
+                            return handle.render() + &manager.render_partition_lag().await;
                         }
                         handle.render()
                     }
@@ -1041,7 +803,10 @@ pub fn build_router_with(
         // is the Prometheus API, where a Grafana Prometheus data source pointed at
         // the base URL looks for it.
         .route("/api/v1/chronix/query", post(http::query_handler))
-        .route("/api/v1/chronix/query/explain", post(http::query_explain_handler))
+        .route(
+            "/api/v1/chronix/query/explain",
+            post(http::query_explain_handler),
+        )
         .route("/api/v1/chronix/sql", post(http::sql_handler))
         .route(
             "/api/v1/chronix/promql/explain",
@@ -1070,11 +835,17 @@ pub fn build_router_with(
             get(http::prom_series_handler).post(http::prom_series_handler),
         )
         .route("/api/v1/metadata", get(http::prom_metadata_handler))
-        .route("/api/v1/status/buildinfo", get(http::prom_buildinfo_handler))
+        .route(
+            "/api/v1/status/buildinfo",
+            get(http::prom_buildinfo_handler),
+        )
         .route("/api/v1/status/tsdb", get(http::prom_status_tsdb_handler))
         .route("/api/v1/rules", get(http::prom_empty_rules_handler))
         .route("/api/v1/alerts", get(http::prom_empty_alerts_handler))
-        .route("/api/v1/query_exemplars", get(http::prom_empty_exemplars_handler))
+        .route(
+            "/api/v1/query_exemplars",
+            get(http::prom_empty_exemplars_handler),
+        )
         // The old prefix stays as an alias, so a deployment that configured
         // it explicitly keeps working.
         .route(
@@ -1108,23 +879,32 @@ pub fn build_router_with(
             get(http::get_trigger_handler).delete(http::drop_trigger_handler),
         )
         .route("/api/v1/signals", get(http::list_signals_handler))
-        // Grafana annotations
-        .route("/api/v1/annotations", get(http::annotations_handler))
-        .route("/api/v1/annotations/stream", get(http::annotations_stream_handler))
         // CDC streaming (Server-Sent Events)
         .route("/api/v1/cdc/stream", get(http::cdc_stream_handler))
         // Dashboard export
-        .route("/api/v1/dashboards/export", get(http::export_dashboards_handler))
+        .route(
+            "/api/v1/dashboards/export",
+            get(http::export_dashboards_handler),
+        )
         // Wire protocols: Prometheus remote write/read
-        .route("/api/v1/prom/write", post(crate::wire::prometheus::remote_write_handler))
-        .route("/api/v1/prom/read", post(crate::wire::prometheus::remote_read_handler))
+        .route(
+            "/api/v1/prom/write",
+            post(crate::wire::prometheus::remote_write_handler),
+        )
+        .route(
+            "/api/v1/prom/read",
+            post(crate::wire::prometheus::remote_read_handler),
+        )
         // Wire protocols: OTLP metrics
         // OTLP — at the path the Collector derives. `otlphttp` appends
         // `/v1/metrics` to its configured endpoint, so a server that only
         // listens on `/api/v1/otlp/metrics` needs the exporter's
         // `metrics_endpoint` overridden, which no default configuration does.
         .route("/v1/metrics", post(crate::wire::otlp::otlp_metrics_handler))
-        .route("/api/v1/otlp/metrics", post(crate::wire::otlp::otlp_metrics_handler))
+        .route(
+            "/api/v1/otlp/metrics",
+            post(crate::wire::otlp::otlp_metrics_handler),
+        )
         // Management
         .route("/api/v1/measurements", get(http::list_measurements_handler))
         .route(
@@ -1146,58 +926,38 @@ pub fn build_router_with(
         .route("/api/v1/delete", post(http::delete_handler))
         // Bulk delete
         .route("/api/v1/delete_batch", post(http::delete_batch_handler))
-        .route("/api/v1/rollups", get(http::list_rollups_handler).post(http::create_rollup_handler))
+        .route(
+            "/api/v1/rollups",
+            get(http::list_rollups_handler).post(http::create_rollup_handler),
+        )
         .route(
             "/api/v1/rollups/{name}/refresh",
             post(http::refresh_rollup_handler),
         )
-        .route("/api/v1/rollups/{name}", delete(http::delete_rollup_handler))
+        .route(
+            "/api/v1/rollups/{name}",
+            delete(http::delete_rollup_handler),
+        )
         .route(
             "/api/v1/detectors",
             get(http::list_detectors_handler).post(http::declare_detector_handler),
         )
-        .route("/api/v1/detectors/{name}", delete(http::drop_detector_handler))
         .route(
-            "/api/v1/export/parquet",
-            post(http::export_parquet_handler),
+            "/api/v1/detectors/{name}",
+            delete(http::drop_detector_handler),
         )
+        .route("/api/v1/export/parquet", post(http::export_parquet_handler))
         // Connectors
-        .route(
-            "/api/v1/connectors",
-            get(http::list_connectors_handler),
-        )
+        .route("/api/v1/connectors", get(http::list_connectors_handler))
         // OpenAPI specification
-        .route(
-            "/api/v1/openapi.json",
-            get(crate::openapi::openapi_handler),
-        )
+        .route("/api/v1/openapi.json", get(crate::openapi::openapi_handler))
         // ── Administration ──────────────────────────────────────────
         // Each group carries the capability it needs, so a credential can be
-        // granted backups without also being able to mint API keys. They all
-        // asked for `Admin` once, which is why nine granular capabilities
-        // existed in the model and were requested by nothing.
+        // granted backups without also being able to mint API keys.
         //
         // `capability_layer` is per group rather than one layer over
         // `/api/v1/admin`: an action derived from a path prefix is a mapping
         // that drifts from the routes, and this cannot.
-        .merge(admin_group(
-            &state,
-            chronix_security::authz::ChronixAction::ManageModels,
-            axum::Router::new()
-                .route(
-                    "/api/v1/admin/analytics/models",
-                    get(crate::admin::list_models_handler),
-                )
-                .route(
-                    "/api/v1/admin/analytics/models/{measurement}/{name}",
-                    get(crate::admin::get_model_handler)
-                        .delete(crate::admin::delete_model_handler),
-                )
-                .route(
-                    "/api/v1/admin/analytics/retrain",
-                    post(crate::admin::retrain_handler),
-                ),
-        ))
         .merge(admin_group(
             &state,
             chronix_security::authz::ChronixAction::ManageKeys,
@@ -1359,10 +1119,7 @@ pub fn build_router_with(
                 warn!("CORS configured with wildcard origin — not recommended for production");
                 CorsLayer::permissive()
             } else {
-                let origins: Vec<_> = cors_origins
-                    .iter()
-                    .filter_map(|o| o.parse().ok())
-                    .collect();
+                let origins: Vec<_> = cors_origins.iter().filter_map(|o| o.parse().ok()).collect();
                 CorsLayer::new()
                     .allow_origin(AllowOrigin::list(origins))
                     .allow_methods([
@@ -1372,11 +1129,7 @@ pub fn build_router_with(
                         Method::DELETE,
                         Method::OPTIONS,
                     ])
-                    .allow_headers([
-                        header::AUTHORIZATION,
-                        header::CONTENT_TYPE,
-                        header::ACCEPT,
-                    ])
+                    .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
             }
         })
         // The body limit is applied to the *decompressed* body, so the
@@ -1545,6 +1298,63 @@ pub struct ShutdownGuard(Shutdown);
 impl Drop for ShutdownGuard {
     fn drop(&mut self) {
         self.0.trigger();
+    }
+}
+
+/// How the gRPC and Flight SQL listeners serve.
+#[derive(Clone)]
+struct TonicListener {
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    /// Zero turns HTTP/2 keepalive off.
+    keepalive: std::time::Duration,
+    keepalive_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
+    shutdown: Shutdown,
+}
+
+impl TonicListener {
+    fn builder(&self) -> tonic::transport::Server {
+        let builder = tonic::transport::Server::builder();
+        if self.keepalive.is_zero() {
+            return builder;
+        }
+        builder
+            .http2_keepalive_interval(Some(self.keepalive))
+            .http2_keepalive_timeout(Some(self.keepalive_timeout))
+    }
+
+    /// Serve until shutdown, then drain for at most the configured time.
+    async fn serve(
+        self,
+        name: &'static str,
+        router: tonic::transport::server::Router,
+        listener: tokio::net::TcpListener,
+    ) -> std::io::Result<()> {
+        let stop = self.shutdown.wait();
+        let serving = async {
+            match self.tls {
+                Some(acceptor) => {
+                    let incoming = crate::tls::accept_tls(name, listener, acceptor);
+                    router.serve_with_incoming_shutdown(incoming, stop).await
+                }
+                None => {
+                    let incoming = tonic::transport::server::TcpIncoming::from(listener)
+                        .with_nodelay(Some(true));
+                    router.serve_with_incoming_shutdown(incoming, stop).await
+                }
+            }
+        };
+        let stopped = self.shutdown.wait();
+        tokio::select! {
+            result = serving => result.map_err(std::io::Error::other),
+            () = async {
+                stopped.await;
+                tokio::time::sleep(self.drain_timeout).await;
+            } => {
+                warn!(timeout = ?self.drain_timeout, "{name} drain timeout exceeded, forcing shutdown");
+                Ok(())
+            }
+        }
     }
 }
 

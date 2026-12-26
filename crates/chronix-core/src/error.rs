@@ -139,12 +139,6 @@ pub enum WalError {
     /// The WAL writer's file is in an unknown state after a failed `fsync`
     /// or a failed rewind, and every write is refused until the database is
     /// reopened.
-    ///
-    /// The message names **reopening**, not `clear_poison()`. It named the
-    /// latter for a long time, and no user of the `chronix` facade can call
-    /// it: it is a `chronix-engine` method the facade does not re-export. An
-    /// error that tells the operator to do something they cannot do is worse
-    /// than one that says nothing.
     #[error(
         "WAL writer is poisoned after a failed fsync — the file's contents \
          are unknown; close and reopen the database to recover"

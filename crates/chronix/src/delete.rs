@@ -14,8 +14,6 @@
 //!     .build();
 //! ```
 
-use std::collections::BTreeMap;
-
 use chronix_core::SeriesKey;
 
 use crate::error::{DbError, Result};
@@ -123,24 +121,6 @@ impl DeleteRequest {
             self.time_end.unwrap_or(i64::MAX),
         )
     }
-
-    /// Build a `SeriesKey` from the measurement and tag filters.
-    ///
-    /// Returns `None` if no tag filters are set (delete applies to all series
-    /// in the measurement).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the series key cannot be constructed.
-    pub fn series_key(&self) -> Result<Option<SeriesKey>> {
-        if self.tag_filters.is_empty() {
-            return Ok(None);
-        }
-        let tags: BTreeMap<String, String> = self.tag_filters.iter().cloned().collect();
-        let key = SeriesKey::new(&self.measurement, tags)
-            .map_err(|e| DbError::InvalidRequest(format!("invalid series key: {e}")))?;
-        Ok(Some(key))
-    }
 }
 
 /// Fluent builder for constructing delete requests.
@@ -199,11 +179,12 @@ impl DeleteBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the measurement is not specified.
+    /// Returns an error without a measurement, or with a name none can have.
     pub fn build(self) -> Result<DeleteRequest> {
         let measurement = self
             .measurement
-            .ok_or_else(|| DbError::Internal("delete requires a measurement".into()))?;
+            .ok_or_else(|| DbError::InvalidRequest("a delete needs a measurement".into()))?;
+        chronix_core::SeriesKey::validate_name(&measurement, "measurement name")?;
 
         Ok(DeleteRequest {
             measurement,
@@ -234,32 +215,9 @@ mod tests {
     }
 
     #[test]
-    fn builder_no_tags() {
-        let req = DeleteBuilder::new()
-            .measurement("cpu")
-            .range(0, i64::MAX)
-            .build()
-            .unwrap();
-
-        assert!(req.series_key().unwrap().is_none());
-    }
-
-    #[test]
     fn builder_missing_measurement_errors() {
         let result = DeleteBuilder::new().tag("host", "srv-1").build();
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn builder_series_key_from_tags() {
-        let req = DeleteBuilder::new()
-            .measurement("cpu")
-            .tag("host", "srv-1")
-            .build()
-            .unwrap();
-
-        let key = req.series_key().unwrap().unwrap();
-        assert_eq!(key.measurement(), "cpu");
     }
 
     #[test]

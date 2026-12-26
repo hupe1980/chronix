@@ -1,47 +1,13 @@
-//! Field-level encryption for columnar segment blocks.
+//! Encryption of single field columns: AES-256-GCM, block by block.
 //!
-//! Provides per-column AES-256-GCM encryption with per-block random nonces.
-//! Each encrypted block is stored as `[12-byte nonce][ciphertext + 16-byte tag]`.
+//! Every block has its own random nonce. The column's name and the segment's
+//! creation time are authenticated with it, so a block moved to another column
+//! or file does not decrypt. The statistics of an encrypted column are left
+//! out, because a smallest and largest value would reveal what the column
+//! hides; a query therefore cannot skip row groups by its values.
 //!
-//! # Security Properties
-//!
-//! - **Per-block random nonces**: every column block gets a fresh 12-byte nonce
-//!   from `OsRng`, preventing nonce reuse even if the same data is written twice.
-//! - **Authenticated encryption**: AES-256-GCM provides both confidentiality
-//!   and integrity. Tampered ciphertext is detected and rejected.
-//! - **Stats suppression**: encrypted columns have their min/max/sum/distinct
-//!   statistics zeroed to prevent information leakage via zone maps.
-//! - **Bloom filter suppression**: tag columns with encryption skip bloom
-//!   filter construction.
-//!
-//! # Performance Tradeoff: Statistics Suppression
-//!
-//! Encrypting a column **suppresses all zone-map statistics** (min, max, sum,
-//! distinct count). This is a deliberate security measure — publishing
-//! plaintext min/max values would leak information about the encrypted data.
-//!
-//! **Consequence:** Predicate pushdown cannot prune row groups based on
-//! encrypted columns. Queries that filter primarily on an encrypted column
-//! will read and decrypt every segment instead of skipping non-matching
-//! row groups. This can cause **significant read amplification** when most
-//! data would otherwise be pruned (e.g., 10× for a 90%-selective filter).
-//!
-//! **Mitigation strategies:**
-//!
-//! 1. **Filter on non-encrypted columns first.** Time-range and plaintext
-//!    tag filters still benefit from zone-map pruning and bloom filters.
-//!    Apply encrypted-column predicates as a post-decryption filter.
-//!
-//! 2. **Encrypt only sensitive fields.** Keep frequently-filtered columns
-//!    (e.g., `host`, `region`) in plaintext and encrypt only payload
-//!    fields (e.g., `patient_id`, `credit_card`).
-//!
-//! 3. **Partition by sensitive dimension.** If you need to filter on an
-//!    encrypted tag, consider using it as a partition key so that each
-//!    segment contains exactly one distinct value.
-//!
-//! For a full discussion see the [encryption section](../../docs/security.md)
-//! in the user guide.
+//! Only fields can be encrypted. A tag is part of the series key, which the
+//! indexes store in plain text.
 //!
 //! # Key Management
 //!
@@ -242,8 +208,6 @@ pub(crate) fn encrypt_block(
         detail: format!("invalid encryption key: {e}"),
     })?;
 
-    // `aead` no longer re-exports an OS generator, and `generate_nonce` went
-    // with it; the 96 bits come from the same source either way.
     let mut nonce_bytes = [0u8; NONCE_SIZE];
     fill_random(&mut nonce_bytes);
     let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| SegmentError::CorruptFile {

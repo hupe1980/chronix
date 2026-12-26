@@ -11,7 +11,7 @@ use arrow::array::{Array, BooleanArray, Int64Array, StringArray, TimestampNanose
 use arrow::record_batch::RecordBatch;
 use chronix_core::{SegmentFile, SeriesKey};
 use chronix_engine::index::{CatalogColumnStats, SegmentCatalogEntry, series_index};
-use chronix_engine::segment::{SegmentWriter, SegmentWriterConfig, metadata::roles};
+use chronix_engine::segment::{SegmentWriter, metadata::roles};
 use chronix_engine::wal::{WalReader, decode_batch_payload, list_wal_files, scan_headers};
 
 use super::Chronix;
@@ -562,20 +562,6 @@ impl Chronix {
                     return Err(invalid("selected segment could not be retired"));
                 }
             } else {
-                let config = SegmentWriterConfig {
-                    compress: self.config.compression != chronix_core::CompressionCodec::None,
-                    compression_codec: self.config.compression,
-                    float_encoding: self.config.float_encoding,
-                    zstd_level: self.config.zstd_level,
-                    zstd_dict_training: self.config.zstd_dict_training,
-                    #[cfg(feature = "field-encryption")]
-                    field_encryption: self
-                        .field_encryption
-                        .as_ref()
-                        .map(|e| e.writer.clone())
-                        .unwrap_or_default(),
-                    ..Default::default()
-                };
                 let parent = old
                     .parent()
                     .ok_or_else(|| invalid("segment has no parent"))?;
@@ -596,11 +582,14 @@ impl Chronix {
                 // The two engine writers truncate these private stages then rename them.
                 private_stage(&shard, &name.with_extension("csx.tmp"))?;
                 private_stage(&shard, &name.with_extension("series.tmp"))?;
-                let meta = SegmentWriter::new(&new, config)?.finalize_batch(
-                    &survivors,
+                let mut writer = SegmentWriter::create(
+                    &new,
+                    self.segment_writer.clone(),
                     &entry.measurement,
-                    &tags,
+                    survivors.schema_ref(),
                 )?;
+                writer.write(&survivors)?;
+                let meta = writer.finish()?;
                 series_index::write(
                     &new,
                     &meta.series_keys,
@@ -643,7 +632,6 @@ impl Chronix {
             if old.try_exists()? || series_index::sidecar_path(&old).try_exists()? {
                 return Err(invalid("retired segment or sidecar survives"));
             }
-            self.segment_cache.invalidate_segment(entry.segment_id);
             receipt.segments.push(entry.file.as_relative().to_owned());
         }
         Ok(())
@@ -668,7 +656,8 @@ fn create_replacement(parent: &Path, extension: &str) -> Result<(PathBuf, std::f
     }
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+/// Make a directory's entries durable.
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();

@@ -162,7 +162,13 @@ async fn kafka_line_protocol_end_to_end() {
         vec![topic.to_string()],
         ConnectorFormat::LineProtocol,
     );
-    let consumer = KafkaConsumer::new_arc("kafka-lp-test", config, db.clone(), false);
+    let consumer = KafkaConsumer::new(
+        "kafka-lp-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     consumer.start().await.expect("consumer start");
 
@@ -238,7 +244,13 @@ async fn kafka_json_end_to_end() {
 
     let (db, _tmp) = open_test_db();
     let config = make_kafka_config(&bootstrap, vec![topic.to_string()], ConnectorFormat::Json);
-    let consumer = KafkaConsumer::new_arc("kafka-json-test", config, db.clone(), false);
+    let consumer = KafkaConsumer::new(
+        "kafka-json-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     consumer.start().await.expect("consumer start");
 
@@ -310,7 +322,13 @@ async fn kafka_multi_topic_mapping() {
 
     let (db, _tmp) = open_test_db();
     let config = make_kafka_config(&bootstrap, topics, ConnectorFormat::LineProtocol);
-    let consumer = KafkaConsumer::new_arc("kafka-multi-test", config, db.clone(), false);
+    let consumer = KafkaConsumer::new(
+        "kafka-multi-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     consumer.start().await.expect("consumer start");
 
@@ -398,7 +416,13 @@ async fn kafka_decode_error_resilience() {
         vec![topic.to_string()],
         ConnectorFormat::LineProtocol,
     );
-    let consumer = KafkaConsumer::new_arc("kafka-error-test", config, db.clone(), false);
+    let consumer = KafkaConsumer::new(
+        "kafka-error-test",
+        config,
+        db.clone(),
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     consumer.start().await.expect("consumer start");
 
@@ -456,7 +480,13 @@ async fn kafka_connector_lifecycle_live() {
         ConnectorFormat::Json,
     );
     create_topics(&bootstrap, &["lifecycle-test"]).await;
-    let consumer = KafkaConsumer::new_arc("kafka-lifecycle", config, db, false);
+    let consumer = KafkaConsumer::new(
+        "kafka-lifecycle",
+        config,
+        db,
+        false,
+        chronixd::rate_limit::NamespaceIngestLimiter::new(),
+    );
 
     assert_eq!(consumer.status().await, ConnectorStatus::Stopped);
 
@@ -513,8 +543,7 @@ async fn kafka_retries_a_refused_batch() {
     );
     let limiter = chronixd::rate_limit::NamespaceIngestLimiter::new();
     limiter.set_limit("default", 1);
-    let consumer =
-        KafkaConsumer::new_arc("retry", config, db, true).with_ingest_limiter(limiter.clone());
+    let consumer = KafkaConsumer::new("retry", config, db, true, limiter.clone());
     consumer.start().await.expect("start consumer");
 
     tokio::time::timeout(Duration::from_secs(30), async {

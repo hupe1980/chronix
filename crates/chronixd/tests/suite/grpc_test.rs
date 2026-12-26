@@ -858,8 +858,9 @@ async fn start_tenant_grpc_server() -> (ChronixServiceClient<Channel>, TempDir) 
         .expect("chronix config");
     let db = Arc::new(Chronix::open(config).expect("open db"));
 
-    let grpc_service =
-        ChronixGrpcService::new(db, std::time::Instant::now()).with_multi_tenancy(true);
+    let grpc_service = ChronixGrpcService::new(db, std::time::Instant::now()).with_gate(
+        crate::tenant_gate(chronixd::rate_limit::NamespaceRateLimiter::new()),
+    );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1246,7 +1247,7 @@ async fn start_authorized_grpc_server(
     let auth_config = chronixd::config::AuthConfig {
         api_keys: vec![chronixd::config::ApiKeyEntry {
             name: "tester".to_string(),
-            key: "grpc-authz-key".to_string(),
+            key: "grpc-authorization-key".to_string(),
             namespaces: Vec::new(),
             admin: false,
             roles,
@@ -1261,24 +1262,28 @@ async fn start_authorized_grpc_server(
         engine.load_policies(policies).expect("policies load");
     }
 
-    let grpc_service =
-        ChronixGrpcService::new(db, std::time::Instant::now()).with_authz(Some(Arc::new(engine)));
+    let grpc_service = ChronixGrpcService::new(db, std::time::Instant::now()).with_gate(
+        chronixd::namespace::Gate {
+            authz: Some(Arc::new(engine)),
+            ..chronixd::namespace::Gate::open()
+        },
+    );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr: SocketAddr = listener.local_addr().expect("local_addr");
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let interceptor = auth_state.grpc_interceptor();
+    let grpc_service = chronixd::auth::AuthState::grpc(
+        Some(auth_state),
+        proto::chronix_service_server::ChronixServiceServer::new(grpc_service),
+        "grpc",
+        None,
+    );
 
     tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(
-                proto::chronix_service_server::ChronixServiceServer::with_interceptor(
-                    grpc_service,
-                    interceptor,
-                ),
-            )
+            .add_service(grpc_service)
             .serve_with_incoming(incoming)
             .await
             .unwrap();
@@ -1294,8 +1299,10 @@ async fn start_authorized_grpc_server(
 /// Attach the API key the authorized server above expects.
 fn authenticated<T>(msg: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(msg);
-    req.metadata_mut()
-        .insert("authorization", "Bearer grpc-authz-key".parse().unwrap());
+    req.metadata_mut().insert(
+        "authorization",
+        "Bearer grpc-authorization-key".parse().unwrap(),
+    );
     req
 }
 
@@ -1406,4 +1413,79 @@ async fn grpc_refuses_every_data_rpc_under_a_deny_all_policy() {
         reachable.is_empty(),
         "gRPC RPCs that answered with no policy permitting anything: {reachable:?}"
     );
+}
+
+/// The registry was asked over HTTP only, so a deleted tenant kept writing
+/// over gRPC.
+#[tokio::test]
+async fn an_unknown_namespace_is_refused() {
+    let (mut client, _tmp) = start_tenant_grpc_server().await;
+    let mut request = tonic::Request::new(proto::ListMeasurementsRequest::default());
+    request
+        .metadata_mut()
+        .insert("x-namespace", "nobody".parse().unwrap());
+    let status = client.list_measurements(request).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+    assert!(status.message().contains("nobody"), "{status}");
+}
+
+/// `Query` buffered the whole result and ran beside the query slots.
+#[tokio::test]
+async fn a_query_nobody_reads_ends_at_its_deadline_and_says_so() {
+    let tmp = TempDir::new().expect("tempdir");
+    let config = ChronixConfigBuilder::default()
+        .data_dir(tmp.path().to_path_buf())
+        .build()
+        .expect("chronix config");
+    let db = Arc::new(Chronix::open(config).expect("open db"));
+    // One shard each, so that every one is a batch of its own, and more of
+    // them than the stream buffers.
+    let day = 86_400_000_000_000_i64;
+    let text = "x".repeat(60 * 1024);
+    for i in 0..64 {
+        let point = Point::new(
+            SeriesKey::new("m", Default::default()).unwrap(),
+            [("v".to_string(), FieldValue::String(text.clone()))].into(),
+            1_700_000_000_000_000_000 + i * day,
+        )
+        .unwrap();
+        db.backfill(&[point]).unwrap().into_complete().unwrap();
+    }
+    let slots = chronixd::query_slots::QuerySlots::new(1);
+    let service = ChronixGrpcService::new(db, std::time::Instant::now()).with_query_limits(
+        chronixd::query_slots::QueryLimits {
+            slots: slots.clone(),
+            timeout: std::time::Duration::from_secs(1),
+            max_rows: 0,
+        },
+    );
+    use proto::chronix_service_server::ChronixService;
+    let request = || {
+        tonic::Request::new(proto::QueryRequest {
+            measurement: "m".into(),
+            ..Default::default()
+        })
+    };
+    let mut unread = service.query(request()).await.unwrap().into_inner();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    // The slot is free again, and the rest of the stream ends in an error.
+    drop(
+        slots
+            .acquire(std::time::Duration::from_millis(100))
+            .await
+            .unwrap(),
+    );
+    let mut last = None;
+    while let Some(item) = tokio_stream::StreamExt::next(&mut unread).await {
+        last = Some(item);
+    }
+    let status = last.unwrap().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+
+    let mut read = service.query(request()).await.unwrap().into_inner();
+    let mut rows = 0;
+    while let Some(item) = tokio_stream::StreamExt::next(&mut read).await {
+        rows += item.unwrap().rows.len();
+    }
+    assert_eq!(rows, 64);
 }

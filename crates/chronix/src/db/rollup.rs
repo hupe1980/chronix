@@ -76,6 +76,10 @@ impl super::Chronix {
                 .saturating_sub(i64::from(self.config.ooo_shard_tolerance))
                 .saturating_mul(shard_ns)
         });
+        // A live write admitted while its shard was still open may not have
+        // reached a memtable. Wait those out: every later one is refused as
+        // too old, and a backfill waits for this pass.
+        drop(self.write_epoch.write());
 
         let mut written = 0usize;
         let mut first_error: Option<DbError> = None;
@@ -145,9 +149,7 @@ impl super::Chronix {
         let (state, source_is_rollup, source_until) = {
             let reg = self.rollup_registry.read();
             let upstream = reg
-                .list()
-                .into_iter()
-                .find(|c| c.target_measurement == config.source_measurement)
+                .producer_of(&config.source_measurement)
                 .map(|c| reg.state(&c.name).materialised_until);
             (
                 reg.state(&config.name),
@@ -280,23 +282,34 @@ impl super::Chronix {
     ///
     /// # Errors
     ///
-    /// Returns an error if `name` is not a rollup, or if the recomputation
+    /// Returns an error if `name` is not a rollup, if the range reaches back
+    /// to buckets whose source rows have expired, or if the recomputation
     /// fails.
     pub fn refresh_rollup(&self, name: &str, start: i64, end: i64) -> Result<usize> {
         let _active = self.write_operation("refreshing a rollup")?;
         let _pass = self.rollup_pass.write();
         self.check_open()?;
-        let config = {
+        let (config, complete_from) = {
             let reg = self.rollup_registry.read();
-            reg.get(name).cloned().ok_or_else(|| DbError::NotFound {
+            let config = reg.get(name).cloned().ok_or_else(|| DbError::NotFound {
                 kind: "rollup",
                 name: name.to_string(),
-            })?
+            })?;
+            (config, reg.state(name).source_complete_from)
         };
         // `next`, not `+ width`: the bucket holding `end` is a month long
         // when the tier is monthly and 25 hours long on a fall-back day.
         let from = config.bucket.start_of(start);
         let to = config.bucket.next(config.bucket.start_of(end));
+        if let Some(complete_from) = complete_from
+            && from < complete_from
+        {
+            return Err(DbError::InvalidRequest(format!(
+                "rollup {name:?} cannot be refreshed before {complete_from}: rows of {:?} from \
+                 that time have expired, so the stored buckets are their only record",
+                config.source_measurement
+            )));
+        }
         self.delete_target_range(&config, from, to)?;
         let written = self.materialise_range(&config, from, to)?;
         self.wal.sync()?;
@@ -373,9 +386,7 @@ impl super::Chronix {
         let unordered = acc.saw_unordered_input();
         // A rollup aggregates numbers, so a string field has no `avg` and is
         // skipped — which leaves the target quietly narrower than its source.
-        // Said out loud once per pass, because the two times this code was
-        // wrong before (integer columns, then decimal ones) it was wrong in
-        // exactly this way: the column was missing, and nothing said so.
+        // Logged once per pass, because nothing else shows a missing column.
         let skipped = acc.skipped_columns();
         if !skipped.is_empty() {
             warn!(
@@ -432,16 +443,12 @@ impl super::Chronix {
         tags: &[(&str, &str)],
     ) -> Result<RecordBatch> {
         self.check_open()?;
-        let (config, watermark) = {
+        let config = {
             let reg = self.rollup_registry.read();
-            let config = reg.get(name).cloned().ok_or_else(|| DbError::NotFound {
+            reg.get(name).cloned().ok_or_else(|| DbError::NotFound {
                 kind: "rollup",
                 name: name.to_string(),
-            })?;
-            (
-                config,
-                reg.state(name).materialised_until.unwrap_or(i64::MIN),
-            )
+            })?
         };
 
         for (key, _) in tags {
@@ -458,68 +465,128 @@ impl super::Chronix {
                 "rollup range start must be at or before end".into(),
             ));
         }
-        let mut points: Vec<Point> = Vec::new();
 
-        // Materialised half: the target measurement below the watermark.
-        if start < watermark {
-            let mut q = self
-                .query()
-                .measurement(&config.target_measurement)
-                .range(start, end.min(watermark.saturating_sub(1)));
-            for (k, v) in tags {
-                q = q.tag(*k, *v);
-            }
-            let plan = q
-                .build()
-                .map_err(|e| DbError::Internal(format!("rollup view plan: {e}")))?;
-            for batch in self.execute_iter(&plan)? {
-                points.extend(crate::rollup::record_batch_to_points(
-                    &batch?,
-                    &config.target_measurement,
-                ));
+        // The stored and the live buckets have to come from one moment: a
+        // pass that finishes in between moves buckets from one half to the
+        // other. Read again when that happened, and hold the pass off if it
+        // keeps happening.
+        const OPTIMISTIC_READS: usize = 3;
+        for _ in 0..OPTIMISTIC_READS {
+            let before = self.rollup_registry.read().revision();
+            let points = self.rollup_points(&config, start, end, tags)?;
+            if self.rollup_registry.read().revision() == before {
+                return self.rollup_batch(&config, &points);
             }
         }
+        let _pass = self.rollup_pass.read();
+        let points = self.rollup_points(&config, start, end, tags)?;
+        self.rollup_batch(&config, &points)
+    }
 
-        // Live half: the source above the watermark, aggregated now.
-        let lower = start.max(watermark);
-        let containing = config.bucket.start_of(lower);
-        let live_from = if containing < lower {
+    fn rollup_batch(&self, config: &RollupConfig, points: &[Point]) -> Result<RecordBatch> {
+        let schema = self.rollup_read_schema(config)?;
+        if points.is_empty() {
+            return Ok(RecordBatch::new_empty(schema));
+        }
+        let batch = chronix_query::points_to_record_batch(points)?;
+        if batch.schema_ref() == &schema {
+            return Ok(batch);
+        }
+        Ok(chronix_query::dedup::align_batch(&batch, &schema)?)
+    }
+
+    /// Every bucket of a tier that starts in `[start, end]`, in time order:
+    /// stored where the stored value is current, computed from the source
+    /// where it is not — above the watermark, and in ranges waiting to be
+    /// repaired.
+    fn rollup_points(
+        &self,
+        config: &RollupConfig,
+        start: i64,
+        end: i64,
+        tags: &[(&str, &str)],
+    ) -> Result<Vec<Point>> {
+        let (state, producer) = {
+            let reg = self.rollup_registry.read();
+            (
+                reg.state(&config.name),
+                reg.producer_of(&config.source_measurement).cloned(),
+            )
+        };
+        let containing = config.bucket.start_of(start);
+        let first = if containing < start {
             config.bucket.next(containing)
         } else {
             containing
         };
         let last_bucket = config.bucket.start_of(end);
-        if live_from <= last_bucket {
-            // The last representable bucket has no representable successor.
-            let next = config.bucket.next(last_bucket);
-            let live_end = if next == i64::MAX && config.bucket.start_of(i64::MAX) == last_bucket {
-                i64::MAX
-            } else {
-                next.saturating_sub(1)
-            };
-            let mut q = self
-                .query()
-                .measurement(&config.source_measurement)
-                .range(live_from, live_end);
-            for (k, v) in tags {
-                q = q.tag(*k, *v);
+        if first > last_bucket {
+            return Ok(Vec::new());
+        }
+        // The last representable bucket has no representable successor.
+        let next = config.bucket.next(last_bucket);
+        let last = if next == i64::MAX && config.bucket.start_of(i64::MAX) == last_bucket {
+            i64::MAX
+        } else {
+            next.saturating_sub(1)
+        };
+
+        // Inclusive ranges, all made of whole buckets.
+        let mut live: Vec<(i64, i64)> = state
+            .pending_invalidations()
+            .iter()
+            .map(|&(lo, hi)| (lo.max(first), hi.saturating_sub(1).min(last)))
+            .filter(|(lo, hi)| lo <= hi)
+            .collect();
+        let tail = state.materialised_until.map_or(first, |w| w.max(first));
+        if tail <= last {
+            live.push((tail, last));
+        }
+
+        let mut points: Vec<Point> = Vec::new();
+        let mut stored_from = Some(first);
+        for &(lo, hi) in &live {
+            if let Some(from) = stored_from
+                && from < lo
+            {
+                self.stored_rollup_points(config, from, lo - 1, tags, &mut points)?;
             }
-            let plan = q
-                .build()
-                .map_err(|e| DbError::Internal(format!("rollup view plan: {e}")))?;
-            let mut acc = crate::rollup::RollupAccumulator::new(&config);
-            for batch in self.execute_iter(&plan)? {
-                points.extend(acc.push(&batch?));
+            stored_from = hi.checked_add(1).filter(|next| *next <= last);
+        }
+        if let Some(from) = stored_from {
+            self.stored_rollup_points(config, from, last, tags, &mut points)?;
+        }
+
+        for (lo, hi) in live {
+            let mut acc = crate::rollup::RollupAccumulator::new(config);
+            if let Some(producer) = &producer {
+                // The source is itself a tier, so its unfinished buckets
+                // count too. A tag it does not group by is on none of them.
+                if tags
+                    .iter()
+                    .any(|(k, _)| !producer.group_by_tags.iter().any(|g| g == k))
+                {
+                    continue;
+                }
+                let input = self.rollup_points(producer, lo, hi, tags)?;
+                if !input.is_empty() {
+                    points.extend(acc.push(&chronix_query::points_to_record_batch(&input)?));
+                }
+            } else {
+                let plan = self.rollup_view_plan(&config.source_measurement, lo, hi, tags)?;
+                for batch in self.execute_iter(&plan)? {
+                    points.extend(acc.push(&batch?));
+                }
             }
             if acc.saw_unordered_input() {
                 return Err(DbError::Internal(format!(
-                    "rollup {name}: source scan returned rows out of timestamp order"
+                    "rollup {}: source scan returned rows out of timestamp order",
+                    config.name
                 )));
             }
             points.extend(acc.finish());
         }
 
-        points.retain(|p| p.timestamp() >= start && p.timestamp() <= end);
         points.sort_by(|a, b| {
             a.timestamp().cmp(&b.timestamp()).then_with(|| {
                 a.series_key()
@@ -527,23 +594,69 @@ impl super::Chronix {
                     .cmp(b.series_key().canonical_form())
             })
         });
-        let schema = self.rollup_read_schema(&config)?;
-        if points.is_empty() {
-            return Ok(RecordBatch::new_empty(schema));
+        Ok(points)
+    }
+
+    fn stored_rollup_points(
+        &self,
+        config: &RollupConfig,
+        from: i64,
+        to: i64,
+        tags: &[(&str, &str)],
+        out: &mut Vec<Point>,
+    ) -> Result<()> {
+        let plan = self.rollup_view_plan(&config.target_measurement, from, to, tags)?;
+        for batch in self.execute_iter(&plan)? {
+            out.extend(crate::rollup::record_batch_to_points(
+                &batch?,
+                &config.target_measurement,
+            ));
         }
-        let batch = chronix_query::points_to_record_batch(&points)?;
-        if batch.schema_ref() == &schema {
-            return Ok(batch);
+        Ok(())
+    }
+
+    fn rollup_view_plan(
+        &self,
+        measurement: &str,
+        from: i64,
+        to: i64,
+        tags: &[(&str, &str)],
+    ) -> Result<chronix_query::QueryPlan> {
+        let mut query = self.query().measurement(measurement).range(from, to);
+        for (k, v) in tags {
+            query = query.tag(*k, *v);
         }
-        Ok(chronix_query::dedup::align_batch(&batch, &schema)?)
+        query
+            .build()
+            .map_err(|e| DbError::Internal(format!("rollup view plan: {e}")))
     }
 
     fn rollup_read_schema(&self, config: &RollupConfig) -> Result<Arc<arrow::datatypes::Schema>> {
-        let Some(source) = self.schema(&config.source_measurement) else {
-            return Ok(self.schema(&config.target_measurement).map_or_else(
-                || Arc::new(arrow::datatypes::Schema::empty()),
-                |target| Self::measurement_to_arrow_schema(&target, &[]),
-            ));
+        if let Some(output) = self.rollup_output(config)? {
+            return Ok(Self::measurement_to_arrow_schema(&output, &[]));
+        }
+        Ok(self.schema(&config.target_measurement).map_or_else(
+            || Arc::new(arrow::datatypes::Schema::empty()),
+            |target| Self::measurement_to_arrow_schema(&target, &[]),
+        ))
+    }
+
+    /// The columns a rollup produces, or `None` while nothing is known about
+    /// its source.
+    fn rollup_output(&self, config: &RollupConfig) -> Result<Option<Arc<MeasurementSchema>>> {
+        let producer = self
+            .rollup_registry
+            .read()
+            .producer_of(&config.source_measurement)
+            .cloned();
+        // A tier's columns follow from its own source, before anything has
+        // been stored in it.
+        let derived = match producer {
+            Some(producer) => self.rollup_output(&producer)?,
+            None => None,
+        };
+        let Some(source) = derived.or_else(|| self.schema(&config.source_measurement)) else {
+            return Ok(None);
         };
 
         // Use the same column order as a point batch: time, sorted tags,
@@ -570,7 +683,7 @@ impl super::Chronix {
         for (name, ty) in fields {
             output.declare_field(&name, ty)?;
         }
-        Ok(Self::measurement_to_arrow_schema(&output, &[]))
+        Ok(Some(Arc::new(output)))
     }
 
     /// Has every rollup fed by `measurement` — directly or through other
@@ -668,6 +781,13 @@ impl super::Chronix {
                 name: config.name,
                 fields,
             });
+        }
+        if let Some(owner) = registry.producer_of(&config.target_measurement) {
+            return Err(DbError::InvalidRequest(format!(
+                "rollup {:?} already writes {:?}; a repair replaces whole buckets of its target, \
+                 so two rollups cannot share one",
+                owner.name, config.target_measurement
+            )));
         }
         if registry.would_cycle(&config) {
             return Err(DbError::InvalidRequest(format!(

@@ -61,11 +61,10 @@ cargo run -p chronix --features object-store --example cold_tier
 
 | Example | Description |
 |---------|-------------|
-| [gateway_footprint](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/gateway_footprint.rs) | The small preset under the design partner's workload, printing the process's resident set at each step |
+| [gateway_footprint](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/gateway_footprint.rs) | The small preset under a gateway's workload, printing the process's resident set at each step |
 | [storage_lifecycle](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/storage_lifecycle.rs) | Manual flush, compaction, rollup materialisation, and retention enforcement |
 | [backup_and_restore](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/backup_and_restore.rs) | Take a checkpoint, verify it without restoring it, delete the original, and restore onto a fresh directory |
 | [delete_operations](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/delete_operations.rs) | Tombstone-based deletes, predicate deletes, and measurement drops |
-| [encoding](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/encoding.rs) | Compression codecs, adaptive encoding, and compression ratio comparison |
 | [compute_engine](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/compute_engine.rs) | SIMD-accelerated computation, hardware tier detection, and buffer pool |
 
 ## Security & Multi-Tenancy
@@ -82,7 +81,7 @@ cargo run -p chronix --features object-store --example cold_tier
 
 | Example | Description |
 |---------|-------------|
-| [model_lifecycle](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/model_lifecycle.rs) | Model registry, A/B testing, drift detection, and accuracy tracking |
+| [model_lifecycle](https://github.com/hupe1980/chronix/blob/main/crates/chronix/examples/model_lifecycle.rs) | Model registry, drift detection and accuracy tracking |
 
 ## Recently added
 

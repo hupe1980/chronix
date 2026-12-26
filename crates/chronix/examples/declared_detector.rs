@@ -70,11 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // A slot's past halves in weight every week: winter's normal is
             // not July's, and the baseline follows the year.
             .forgetting(7)
-            // A slot sees one point a day: judge nothing on less than a
-            // week of it. (Under a half-life of h periods a slot fed once a
-            // period holds about 1.44·h + 0.5 points, so the warm-up must
-            // stay below that or the slot never judges.)
-            .min_samples(7)
+            // A slot sees one point a day. A spread estimated from fewer than
+            // two weeks of them is too rough to call anything an outlier.
+            .min_samples(14)
             // A single quarter hour far outside its band…
             .zscore(5.0)
             // …or a persistent drop.

@@ -269,10 +269,10 @@ pub(crate) async fn promql_explain(
 /// samples it produced.
 pub async fn promql_explain_handler(
     axum::extract::State(state): axum::extract::State<super::AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     axum::Json(req): axum::Json<PromqlExplainRequest>,
 ) -> Result<axum::Json<serde_json::Value>, crate::error::ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     let plan = promql_explain(&state, scope, req).await?;
     Ok(axum::Json(serde_json::json!({ "tree": plan.tree })))
 }

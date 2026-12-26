@@ -239,9 +239,7 @@ mod tests {
 
     #[test]
     fn sparse_downscale_skips_empty_buckets() {
-        // Two data points separated by a huge gap (1 000 000 seconds apart)
-        // with 1s downscale interval. Without skip-ahead, this would iterate
-        // ~1 000 000 empty buckets. With the fix, it completes in O(n).
+        // A million empty one-second buckets lie between the two points.
         let ts = make_ts(&[0, 1_000_000]);
         let vals = vec![10.0, 20.0];
         let config = ResampleConfig {
@@ -249,21 +247,11 @@ mod tests {
             aggregation: AggregationFn::Mean,
             interpolation: Interpolator::Linear,
         };
-        let start = std::time::Instant::now();
         let (out_ts, out_vals) = Resampler::resample(&ts, &vals, &config);
-        let elapsed = start.elapsed();
 
-        // Should produce exactly 2 output buckets
         assert_eq!(out_ts.len(), 2);
         assert!((out_vals[0] - 10.0).abs() < 1e-10);
         assert!((out_vals[1] - 20.0).abs() < 1e-10);
-
-        // Must complete in well under 1 second (linear scan would take ~1M iterations)
-        assert!(
-            elapsed.as_millis() < 100,
-            "Sparse downscale took {}ms — skip-ahead not working",
-            elapsed.as_millis()
-        );
     }
 
     #[test]

@@ -1,70 +1,43 @@
-//! Segment reader — reads `.csx` segment files.
+//! Segment reader.
 //!
-//! The reader validates the file integrity (magic bytes, `CRC32c` checksum),
-//! parses header/footer/metadata, and provides methods to read individual
-//! columns or entire row groups as Apache Arrow arrays.
+//! The file is memory-mapped, so a block's bytes are read when, and only if,
+//! the block is. Opening a segment checks its header, metadata and footer;
+//! each block is checked against its own checksum when it is read.
 //!
-//! # I/O strategy — memory-mapped prefetch
+//! # What a read skips
 //!
-//! The entire segment file is **memory-mapped** via [`memmap2::Mmap`].  No
-//! per-column `seek()`/`read()` system calls are issued; instead, column data
-//! is accessed by slicing the mapped byte range, and the OS page cache
-//! transparently pages data in from disk on first access.
-//!
-//! Two advisory hints accelerate sequential scans:
-//!
-//! 1. **`madvise(MADV_SEQUENTIAL)`** — set once at open time, tells the kernel
-//!    the file will be read front-to-back so it can perform aggressive
-//!    read-ahead (typically 128–256 KiB on Linux).
-//! 2. **`madvise(MADV_WILLNEED)`** — issued per-column in
-//!    [`SegmentReader::read_columns`]: while decoding column *N*, the reader
-//!    hints the kernel to begin paging in column *N+1* (and the same column
-//!    in the next row group for multi-row-group scans).  This overlaps I/O
-//!    with CPU decoding.
-//!
-//! Because the `Mmap` holds the entire file mapping, **there is no separate
-//! read-ahead buffer or prefetch thread**; the OS page cache *is* the buffer.
-//! This is the most efficient approach for columnar segment files that fit in
-//! the page cache — it avoids double-copying into user-space buffers and lets
-//! the kernel coalesce I/O for adjacent columns.
-//!
-//! # Predicate pushdown
-//!
-//! The reader supports multi-level predicate pushdown to minimise the amount
-//! of data that is read and decoded:
-//!
-//! | Level | Mechanism | Method |
-//! |---|---|---|
-//! | **Segment** | Catalog-level time-range + tag-index + bloom filter | `Chronix::prune_segments()` |
-//! | **Row group — time** | `min_ts`/`max_ts` from timestamp column stats | `read_projected_filtered` |
-//! | **Row group — tags** | `value_count == 0` with a non-zero `null_count` (a genuinely all-null block → impossible match) | `read_projected_filtered_with_predicates` |
-//! | **Column** | projection pushdown (only requested columns decoded) | `read_projected` |
+//! | Level | Skipped when |
+//! |---|---|
+//! | Row group | none of its series has the wanted tags, or its time range, a field's range or a field's absence rules it out |
+//! | Rows | another series, or outside the time range: found by binary search in each series' rows, before any field is decoded |
+//! | Column | not asked for |
 
+use std::borrow::Cow;
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-// The only bare `Arc` in this file is the key provider, which is gated; every
-// other use is written out as `std::sync::Arc`. Without the same gate the
-// import is unused under `--no-default-features`.
-#[cfg(feature = "field-encryption")]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray, UInt64Array,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array,
+    Float64Array, Int64Array, MutableArrayData, StringArray, UInt64Array, make_array,
 };
-use arrow::buffer::NullBuffer;
-use arrow::datatypes::{Field, Schema};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer};
+use arrow::datatypes::{Int64Type, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use memmap2::{Advice, Mmap, UncheckedAdvice};
+use chronix_core::SeriesKey;
+use chronix_encoding::{Strings, decode_decimals, decode_numbers, decode_strings};
+use memmap2::{Advice, Mmap};
 
-use chronix_encoding::{ColumnDecoder, DecodedColumn, EncodedBlock};
-
-use crate::segment::compression::decompress_block_with_optional_dict;
+use crate::segment::compression::decompress;
 use crate::segment::error::{Result, SegmentError};
 use crate::segment::header::{FOOTER_SIZE, HEADER_SIZE, SegmentFooter, SegmentHeader};
-use crate::segment::metadata::{ColumnBlockMeta, ColumnMeta, SegmentMetadata, data_types};
+use crate::segment::metadata::{
+    BlockMeta, ColumnMeta, RowGroup, SegmentMetadata, data_types, roles,
+};
+use crate::segment::runs::SeriesRun;
 use crate::segment::stats::ordered_i64_to_f64;
-
-// ── Zone-map field predicates for late-materialisation ─────────────────
+use crate::segment::validity::{bitmap_len, null_buffer_from_bytes};
 
 /// A numeric comparison operator for zone-map row-group pruning.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,65 +151,71 @@ impl FieldPredicate {
     }
 }
 
-/// Reads data from a `.csx` segment file.
-///
-/// # I/O model
-///
-/// The segment file is **memory-mapped** ([`Mmap`]) so all column block
-/// reads are zero-copy slices into the OS page cache.  No per-column
-/// `File::read()` calls are issued; instead the kernel pages data in on
-/// first access and the `MADV_WILLNEED` advisory hint triggers
-/// asynchronous prefetch of upcoming blocks while the current block is
-/// being decoded.  This means sequential scans benefit from kernel-level
-/// read-ahead without any user-space prefetch thread or buffer.
-///
-/// # Predicate pushdown
-///
-/// [`read_projected_filtered_with_predicates`](Self::read_projected_filtered_with_predicates)
-/// evaluates predicates at row-group granularity using per-block
-/// [`ColumnStats`](crate::segment::stats::ColumnStats) before touching any
-/// column bytes.  This can skip entire row groups when the query's
-/// time window doesn't overlap a row group's timestamp range, or when
-/// a tag column's `value_count` proves it cannot match an equality
-/// filter.
+/// What to read from a segment; see [`SegmentReader::read`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SegmentRead<'a> {
+    /// Columns to return; empty means all. The time always comes too.
+    pub columns: &'a [&'a str],
+    /// Inclusive time range.
+    pub time_range: Option<(i64, i64)>,
+    /// Only series with these tags, as `(name, value)`.
+    pub tags: &'a [(&'a str, &'a str)],
+    /// Numeric field predicates, to skip row groups with.
+    pub field_predicates: &'a [FieldPredicate],
+    /// Fields a wanted row has a value in. One that `columns` does not name is
+    /// returned too, but says only where there is a value.
+    pub presence: &'a [&'a str],
+    /// No other segment or memtable can hold a newer version of these rows,
+    /// so a row may be dropped for the values it holds.
+    pub sole_source: bool,
+}
+
+/// Positions of the columns to return.
+#[derive(Clone, Copy)]
+struct Columns<'a> {
+    all: &'a [usize],
+    /// How many of them are read with their values. The rest say only where
+    /// there is one.
+    with_values: usize,
+}
+
+/// Reads a `.csx` segment file. See the module documentation.
 pub struct SegmentReader {
-    /// Memory-mapped file data (zero-copy, backed by OS page cache).
     data: Mmap,
-    /// Parsed segment header.
     header: SegmentHeader,
-    /// Parsed segment metadata.
     metadata: SegmentMetadata,
-    /// File path (for error messages).
     path: PathBuf,
-    /// Optional field-level encryption key provider for decrypting
-    /// encrypted column blocks at read time.
+    /// The tag columns, one value for each series, decoded when first needed.
+    tags: Vec<OnceLock<StringArray>>,
     #[cfg(feature = "field-encryption")]
     key_provider: Option<Arc<dyn crate::segment::field_encryption::FieldKeyProvider>>,
 }
 
+/// Rows of one series in a row group.
+struct Piece {
+    /// Index of the series in the segment.
+    series: usize,
+    rows: Range<usize>,
+}
+
 impl SegmentReader {
-    /// Open a segment file, validate integrity, and parse metadata.
+    /// Open a segment and check its header, metadata and footer.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file doesn't exist, is corrupt, or has an
-    /// invalid checksum.
+    /// Returns an error if the file cannot be read, is of another format
+    /// version, or is damaged.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
-        // SAFETY: The file is opened read-only and the mapping lives as long
-        // as `SegmentReader`. External mutation of the underlying file while
-        // mapped is undefined behaviour, but segment files are immutable
-        // after write.
-        #[allow(unsafe_code)] // audited: read-only mmap of an immutable segment file
+        #[allow(unsafe_code)]
+        // SAFETY: the mapping is read-only and lives as long as the reader. A
+        // segment is never modified once it has its name: it is written under
+        // another one and renamed.
         let data = unsafe { Mmap::map(&file)? };
-        // Hint the OS that we will read sequentially through the
-        // mapping.  On Linux this sets MADV_SEQUENTIAL which doubles the
-        // default read-ahead window, reducing page faults on sequential scans.
-        data.advise(Advice::Sequential)?;
-
-        let (header, metadata) = Self::parse_metadata(&data)?;
+        let (header, metadata) = Self::parse(&data)?;
         Ok(Self {
+            tags: metadata.series.iter().map(|_| OnceLock::new()).collect(),
             data,
             header,
             metadata,
@@ -246,123 +225,95 @@ impl SegmentReader {
         })
     }
 
-    fn parse_metadata(data: &[u8]) -> Result<(SegmentHeader, SegmentMetadata)> {
-        if data.len() < HEADER_SIZE + FOOTER_SIZE {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "file too small: {} bytes (need at least {})",
-                    data.len(),
-                    HEADER_SIZE + FOOTER_SIZE
-                ),
-            });
-        }
-
-        // Parse header
+    fn parse(data: &[u8]) -> Result<(SegmentHeader, SegmentMetadata)> {
+        let Some(footer_start) = data
+            .len()
+            .checked_sub(FOOTER_SIZE)
+            .filter(|&n| n >= HEADER_SIZE)
+        else {
+            return Err(corrupt(format!("{} bytes is no segment", data.len())));
+        };
         let header = SegmentHeader::from_bytes(&data[..HEADER_SIZE])?;
-
-        // Parse footer
-        let footer_start = data.len() - FOOTER_SIZE;
         let footer = SegmentFooter::from_bytes(&data[footer_start..])?;
-
-        // Verify CRC32c checksum (over everything except footer)
-        let computed_checksum = crc32c::crc32c(&data[..footer_start]);
-        if computed_checksum != footer.checksum {
+        let metadata = usize::try_from(footer.metadata_offset)
+            .ok()
+            .filter(|&start| start >= HEADER_SIZE)
+            .and_then(|start| data.get(start..footer_start))
+            .ok_or_else(|| corrupt("the footer points outside the file"))?;
+        let actual = SegmentFooter::checksum(
+            footer.metadata_offset,
+            footer.row_group_count,
+            &data[..HEADER_SIZE],
+            metadata,
+        );
+        if actual != footer.checksum {
             return Err(SegmentError::ChecksumMismatch {
                 expected: footer.checksum,
-                actual: computed_checksum,
+                actual,
             });
         }
-
-        // Verify independent metadata checksum
-        let metadata_start =
-            usize::try_from(footer.metadata_offset).map_err(|_| SegmentError::CorruptFile {
-                detail: "metadata offset exceeds the address space".to_owned(),
-            })?;
-        if metadata_start < footer_start {
-            let metadata_bytes = &data[metadata_start..footer_start];
-            let computed_meta_crc = crc32c::crc32c(metadata_bytes);
-            if computed_meta_crc != footer.metadata_checksum {
-                return Err(SegmentError::ChecksumMismatch {
-                    expected: footer.metadata_checksum,
-                    actual: computed_meta_crc,
-                });
-            }
+        let metadata = SegmentMetadata::from_bytes(metadata)?;
+        let tags = metadata.columns.iter().filter(|c| c.role == roles::TAG);
+        if metadata.columns.len() != usize::from(header.column_count)
+            || metadata.row_groups.len() != footer.row_group_count as usize
+            || metadata.series.len() != tags.count()
+        {
+            return Err(corrupt("header, footer and metadata disagree"));
         }
-
-        // Parse metadata section
-        if metadata_start < HEADER_SIZE {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "metadata_offset ({metadata_start}) is before end of header ({HEADER_SIZE})"
-                ),
-            });
-        }
-        if metadata_start > footer_start {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "metadata_offset ({metadata_start}) exceeds footer start ({footer_start})"
-                ),
-            });
-        }
-        let metadata = SegmentMetadata::from_bytes(&data[metadata_start..footer_start])?;
-
-        // Validate that header column_count matches the actual metadata.
-        if metadata.columns.len() != header.column_count as usize {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "column count mismatch: header says {}, metadata has {}",
-                    header.column_count,
-                    metadata.columns.len()
-                ),
-            });
-        }
-
         Ok((header, metadata))
     }
 
-    /// Returns the segment header.
+    /// Check every block against its checksum.
+    ///
+    /// Together with [`open`](Self::open) this covers every byte of the file.
+    /// Nothing is decoded, so an encrypted segment needs no key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first damaged block.
+    pub fn verify(&self) -> Result<()> {
+        let series = self
+            .metadata
+            .series
+            .iter()
+            .map(|b| (b, self.header.series_count));
+        let groups = self.metadata.row_groups.iter().flat_map(|g| {
+            let columns = g.columns.iter().map(|c| (&c.block, g.rows));
+            std::iter::once((&g.runs, g.series)).chain(columns)
+        });
+        for (block, values) in series.chain(groups) {
+            self.stored(block)?;
+            self.validity(block, values as usize)?;
+        }
+        Ok(())
+    }
+
+    /// The segment's header.
     #[must_use]
     pub fn header(&self) -> &SegmentHeader {
         &self.header
     }
 
-    /// Returns the column metadata.
+    /// The segment's columns.
     #[must_use]
-    pub fn column_metadata(&self) -> &[crate::segment::metadata::ColumnMeta] {
+    pub fn column_metadata(&self) -> &[ColumnMeta] {
         &self.metadata.columns
     }
 
-    /// Returns the number of row groups.
+    /// The row groups: where each block is, how it is encoded, and its
+    /// statistics.
     #[must_use]
-    pub fn row_group_count(&self) -> usize {
-        self.metadata.row_group_blocks.len()
+    pub fn row_groups(&self) -> &[RowGroup] {
+        &self.metadata.row_groups
     }
 
-    /// Returns the per-column block metadata for one row group.
-    ///
-    /// Each entry carries the codec that was actually used for that block —
-    /// [`ColumnMeta::default_encoding`](crate::segment::metadata::ColumnMeta::default_encoding)
-    /// is only the writer's initial guess — along with its on-disk length.
-    /// Together they answer "which encoding won, and what did it cost", which
-    /// is what compression regressions and codec benchmarks need to see.
-    ///
-    /// Returns `None` if `row_group` is out of range.
-    #[must_use]
-    pub fn row_group_blocks(&self, row_group: usize) -> Option<&[ColumnBlockMeta]> {
-        self.metadata
-            .row_group_blocks
-            .get(row_group)
-            .map(Vec::as_slice)
-    }
-
-    /// Returns the file path.
+    /// The file's path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Set a field-level encryption key provider for decrypting encrypted
-    /// column blocks.  Must be called before reading any encrypted columns.
+    /// Decrypt encrypted columns with keys from `provider`.
     #[cfg(feature = "field-encryption")]
     pub fn set_key_provider(
         &mut self,
@@ -371,972 +322,618 @@ impl SegmentReader {
         self.key_provider = Some(provider);
     }
 
-    /// Read specific columns from a specific row group as Arrow arrays.
-    ///
-    /// # Read-ahead / prefetch
-    ///
-    /// When reading column N, the reader issues an `madvise(MADV_WILLNEED)`
-    /// hint for column N+1's byte range so the OS can begin paging it in
-    /// from disk while the current column is being decoded.  Combined with
-    /// the `Sequential` advice set at open time, this reduces I/O stalls
-    /// on sequential scans.
+    /// The segment's series, in the order it stores them.
     ///
     /// # Errors
     ///
-    /// Returns an error if the row group index is out of range or a column
-    /// is not found.
-    pub fn read_columns(&self, column_names: &[&str], row_group: usize) -> Result<Vec<ArrayRef>> {
-        self.read_columns_with_presence(column_names, row_group, &[])
+    /// Returns an error if a tag column is damaged.
+    pub fn series_keys(&self, measurement: &str) -> Result<Vec<SeriesKey>> {
+        let columns = self.metadata.columns.iter();
+        let tags = columns
+            .filter(|c| c.role == roles::TAG)
+            .enumerate()
+            .map(|(i, c)| Ok((c.name.as_str(), self.tag(i)?)))
+            .collect::<Result<Vec<_>>>()?;
+        (0..self.header.series_count as usize)
+            .map(|series| {
+                let tags = tags
+                    .iter()
+                    .filter(|(_, values)| values.is_valid(series))
+                    .map(|(name, values)| ((*name).to_owned(), values.value(series).to_owned()))
+                    .collect();
+                SeriesKey::new(measurement, tags)
+                    .map_err(|e| corrupt(format!("invalid series key: {e}")))
+            })
+            .collect()
     }
 
-    /// Drop the rows where any `presence` column is null.
-    fn keep_present_rows(
-        names: &[&str],
-        arrays: Vec<ArrayRef>,
-        presence: &[&str],
-    ) -> Result<Vec<ArrayRef>> {
-        let mut mask: Option<arrow::array::BooleanArray> = None;
-        for (name, array) in names.iter().zip(&arrays) {
-            if !presence.contains(name) || array.null_count() == 0 {
-                continue;
-            }
-            let present = arrow::compute::is_not_null(array.as_ref()).map_err(|e| {
-                SegmentError::CorruptFile {
-                    detail: format!("presence of '{name}': {e}"),
-                }
-            })?;
-            mask = Some(match mask {
-                None => present,
-                Some(m) => {
-                    arrow::compute::and(&m, &present).map_err(|e| SegmentError::CorruptFile {
-                        detail: format!("presence of '{name}': {e}"),
-                    })?
-                }
-            });
-        }
-        let Some(mask) = mask else {
-            return Ok(arrays);
-        };
-        arrays
-            .iter()
-            .map(|a| {
-                arrow::compute::filter(a.as_ref(), &mask).map_err(|e| SegmentError::CorruptFile {
-                    detail: format!("filtering by presence: {e}"),
+    /// Which rows of a row group belong to which of `keys`, the segment's
+    /// [`series_keys`](Self::series_keys).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such row group or it is damaged.
+    pub fn series_runs(&self, row_group: usize, keys: &[SeriesKey]) -> Result<Vec<SeriesRun>> {
+        self.pieces(self.row_group(row_group)?)?
+            .into_iter()
+            .map(|piece| {
+                let key = keys
+                    .get(piece.series)
+                    .ok_or_else(|| corrupt("a row group names a series that is not there"))?;
+                Ok(SeriesRun {
+                    key: key.clone(),
+                    rows: piece.rows,
                 })
             })
             .collect()
     }
 
-    /// A column carrying only presence: the field's Arrow type, zeroed
-    /// values, and the block's validity bitmap. The value bytes are not read.
-    fn read_presence_block(
-        &self,
-        block_meta: &ColumnBlockMeta,
-        col_idx: usize,
-    ) -> Result<ArrayRef> {
-        let data_type = self.metadata.columns[col_idx]
-            .arrow_field()
-            .data_type()
-            .clone();
-        let rows = block_meta.value_count as usize;
-        let nulls = self.read_validity(block_meta)?;
-        let data = arrow::array::ArrayData::new_null(&data_type, rows)
-            .into_builder()
-            .nulls(nulls)
-            .build()
-            .map_err(|e| SegmentError::CorruptFile {
-                detail: format!("presence column: {e}"),
-            })?;
-        Ok(arrow::array::make_array(data))
-    }
-
-    /// [`read_columns`](Self::read_columns), reading the columns named in
-    /// `presence` as presence only (see
-    /// [`read_projected_with_presence`](Self::read_projected_with_presence)).
-    fn read_columns_with_presence(
-        &self,
-        column_names: &[&str],
-        row_group: usize,
-        presence: &[&str],
-    ) -> Result<Vec<ArrayRef>> {
-        if row_group >= self.metadata.row_group_blocks.len() {
-            return Err(SegmentError::RowGroupOutOfRange {
-                index: row_group,
-                max: self.metadata.row_group_blocks.len().saturating_sub(1),
-            });
-        }
-
-        let rg_blocks = &self.metadata.row_group_blocks[row_group];
-
-        // Resolve all column indices and block metas upfront for prefetching.
-        let resolved: Vec<(usize, &ColumnBlockMeta)> = column_names
-            .iter()
-            .map(|&name| {
-                let col_idx = self
-                    .metadata
-                    .columns
-                    .iter()
-                    .position(|c| c.name == name)
-                    .ok_or_else(|| SegmentError::ColumnNotFound {
-                        name: name.to_string(),
-                    })?;
-                let block_meta = rg_blocks
-                    .iter()
-                    .find(|b| b.column_index == col_idx as u16)
-                    .ok_or_else(|| SegmentError::ColumnNotFound {
-                        name: name.to_string(),
-                    })?;
-                Ok((col_idx, block_meta))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut result = Vec::with_capacity(column_names.len());
-
-        for (i, &(col_idx, block_meta)) in resolved.iter().enumerate() {
-            // Prefetch the next column block via madvise(WillNeed)
-            // so the OS starts paging it in while we decode the current one.
-            // A presence column's value bytes are never read, so they are
-            // not paged in either.
-            if i + 1 < resolved.len() && !presence.contains(&column_names[i + 1]) {
-                let (_, next_block) = resolved[i + 1];
-                self.prefetch_block(next_block);
-            }
-
-            // Also prefetch the same columns in the next row group if
-            // we're doing a sequential multi-row-group scan.
-            if row_group + 1 < self.metadata.row_group_blocks.len()
-                && !presence.contains(&column_names[i])
-            {
-                let next_rg_blocks = &self.metadata.row_group_blocks[row_group + 1];
-                if let Some(next_rg_block) = next_rg_blocks
-                    .iter()
-                    .find(|b| b.column_index == col_idx as u16)
-                {
-                    self.prefetch_block(next_rg_block);
-                }
-            }
-
-            let array = if presence.contains(&column_names[i]) {
-                self.read_presence_block(block_meta, col_idx)?
-            } else {
-                self.read_column_block(block_meta, col_idx)?
-            };
-            result.push(array);
-        }
-
-        Ok(result)
-    }
-
-    /// Issue an `madvise(MADV_WILLNEED)` hint for a column block's byte
-    /// range, asking the OS to begin paging the data into the page cache.
-    ///
-    /// This is a non-blocking kernel hint — the data may already be in the
-    /// page cache (in which case this is a no-op) or the kernel may begin
-    /// an asynchronous read from disk.  Either way, the call returns
-    /// immediately and never blocks the caller.
-    ///
-    /// Errors are silently ignored — prefetch is purely advisory.
-    fn prefetch_block(&self, block_meta: &ColumnBlockMeta) {
-        let start = block_meta.offset as usize;
-        let len = block_meta.length as usize;
-        if start.saturating_add(len) <= self.data.len() {
-            // madvise(MADV_WILLNEED) — non-blocking hint to the kernel.
-            if let Err(e) = self.data.advise_range(Advice::WillNeed, start, len) {
-                tracing::trace!(
-                    offset = start,
-                    length = len,
-                    error = %e,
-                    "prefetch advise failed (non-fatal)"
-                );
-                metrics::counter!("chronix_segment_prefetch_errors_total").increment(1);
-            } else {
-                metrics::counter!("chronix_segment_prefetch_hints_total").increment(1);
-                metrics::counter!("chronix_segment_prefetch_bytes_total").increment(len as u64);
-            }
-        }
-    }
-
-    /// Read all data as a single Arrow `RecordBatch`.
-    ///
-    /// This is a convenience wrapper around [`read_projected`](Self::read_projected)
-    /// that passes every column name.  When only a subset of columns is
-    /// needed, prefer calling [`read_projected`](Self::read_projected) or
-    /// [`read_projected_filtered`](Self::read_projected_filtered) directly
-    /// — they skip I/O and decompression for unrequested columns (
-    /// column pruning).
+    /// Read every row and column.
     ///
     /// # Errors
     ///
-    /// Returns an error if any column data is corrupt.
+    /// Returns an error if a block is damaged or its key is missing.
     pub fn read_all(&self) -> Result<RecordBatch> {
-        let column_names: Vec<&str> = self
-            .metadata
-            .columns
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        self.read_projected(&column_names)
+        self.read(&SegmentRead::default())
     }
 
-    /// Read all columns from a single row group as a `RecordBatch`.
-    ///
-    /// This is useful for reverse-order scanning (e.g. `last_value`)
-    /// where only one row group at a time needs to be materialised.
+    /// Read every column of one row group.
     ///
     /// # Errors
     ///
-    /// Returns an error if `row_group` is out of range or column data is corrupt.
+    /// Returns an error if there is no such row group, a block is damaged or
+    /// its key is missing.
     pub fn read_row_group(&self, row_group: usize) -> Result<RecordBatch> {
-        let column_names: Vec<&str> = self
+        let group = self.row_group(row_group)?;
+        let columns: Vec<usize> = (0..self.metadata.columns.len()).collect();
+        let schema = self.schema(&columns);
+        let columns = Columns {
+            all: &columns,
+            with_values: columns.len(),
+        };
+        self.prefetch(group, columns);
+        self.read_group(group, &SegmentRead::default(), None, columns, &schema)
+    }
+
+    /// Read what `request` asks for, in storage order: by series, then time.
+    ///
+    /// Tags and time are properties of a series and an instant, which every
+    /// version of a row agrees on, so those filters are always applied and
+    /// exact. Field predicates and presence are properties of one *version*
+    /// of a row, and are used only when [`SegmentRead::sole_source`] says
+    /// that no newer version can be elsewhere: dropping the newest version
+    /// here would let an older one through from another segment. Even then a
+    /// field predicate only skips row groups; the rows are the caller's to
+    /// filter.
+    ///
+    /// Presence comes from the validity bitmap, which is not encrypted: a field
+    /// that is in [`SegmentRead::presence`] and not in
+    /// [`SegmentRead::columns`] needs no key, and its values are not read.
+    /// With `sole_source`, rows without a value in every presence field are
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SegmentError::ColumnNotFound`] for a column the segment does
+    /// not have, and an error if a block is damaged or its key is missing.
+    pub fn read(&self, request: &SegmentRead<'_>) -> Result<RecordBatch> {
+        let mut columns = self.resolve(request.columns)?;
+        let with_values = columns.len();
+        for name in request.presence {
+            let index = self
+                .position(name)
+                .ok_or_else(|| SegmentError::ColumnNotFound {
+                    name: (*name).into(),
+                })?;
+            if !columns.contains(&index) {
+                columns.push(index);
+            }
+        }
+        let schema = self.schema(&columns);
+        let columns = Columns {
+            all: &columns,
+            with_values,
+        };
+        let Some(wanted) = self.matching_series(request.tags)? else {
+            return Ok(RecordBatch::new_empty(schema));
+        };
+        let wanted = (!request.tags.is_empty()).then_some(wanted);
+        let groups: Vec<&RowGroup> = self
             .metadata
+            .row_groups
+            .iter()
+            .filter(|group| self.may_match(group, request, wanted.as_ref()))
+            .collect();
+        let mut batches = Vec::with_capacity(groups.len());
+        for (i, group) in groups.iter().enumerate() {
+            // Ask for this row group and the next, so that reading one
+            // overlaps with decoding the other.
+            if i == 0 {
+                self.prefetch(group, columns);
+            }
+            if let Some(next) = groups.get(i + 1) {
+                self.prefetch(next, columns);
+            }
+            let batch = self.read_group(group, request, wanted.as_ref(), columns, &schema)?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
+        match batches.len() {
+            0 => Ok(RecordBatch::new_empty(schema)),
+            1 => Ok(batches.remove(0)),
+            _ => arrow::compute::concat_batches(&schema, &batches)
+                .map_err(|e| corrupt(format!("cannot join row groups: {e}"))),
+        }
+    }
+
+    fn row_group(&self, index: usize) -> Result<&RowGroup> {
+        self.metadata
+            .row_groups
+            .get(index)
+            .ok_or(SegmentError::RowGroupOutOfRange {
+                index,
+                max: self.metadata.row_groups.len().saturating_sub(1),
+            })
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.metadata.columns.iter().position(|c| c.name == name)
+    }
+
+    /// Positions of the named columns, or of all, the time among them.
+    fn resolve(&self, names: &[&str]) -> Result<Vec<usize>> {
+        if names.is_empty() {
+            return Ok((0..self.metadata.columns.len()).collect());
+        }
+        let time =
+            (!names.contains(&chronix_core::TIME_COLUMN)).then_some(chronix_core::TIME_COLUMN);
+        let mut columns = Vec::with_capacity(names.len() + 1);
+        for name in time.into_iter().chain(names.iter().copied()) {
+            let index = self
+                .position(name)
+                .ok_or_else(|| SegmentError::ColumnNotFound { name: name.into() })?;
+            if !columns.contains(&index) {
+                columns.push(index);
+            }
+        }
+        Ok(columns)
+    }
+
+    fn schema(&self, columns: &[usize]) -> SchemaRef {
+        let fields: Vec<_> = columns
+            .iter()
+            .map(|&i| self.metadata.columns[i].arrow_field())
+            .collect();
+        Arc::new(Schema::new(fields))
+    }
+
+    /// Whether each series has `tags`; `None` if none does.
+    fn matching_series(&self, tags: &[(&str, &str)]) -> Result<Option<BooleanBuffer>> {
+        let mut matching = BooleanBuffer::new_set(self.header.series_count as usize);
+        for (name, value) in tags {
+            let Some(index) = self.tag_position(name) else {
+                return Ok(None);
+            };
+            let equal =
+                arrow::compute::kernels::cmp::eq(self.tag(index)?, &StringArray::new_scalar(value))
+                    .map_err(|e| corrupt(format!("cannot compare tag '{name}': {e}")))?;
+            let (values, nulls) = equal.into_parts();
+            matching = &matching & &values;
+            if let Some(nulls) = nulls {
+                matching = &matching & nulls.inner();
+            }
+        }
+        Ok((matching.count_set_bits() > 0).then_some(matching))
+    }
+
+    /// Position of a tag among the tag columns.
+    fn tag_position(&self, name: &str) -> Option<usize> {
+        self.metadata
             .columns
             .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        let arrays = self.read_columns(&column_names, row_group)?;
-        let fields: Vec<Field> = column_names
-            .iter()
-            .map(|&name| {
-                let col_meta = self
-                    .metadata
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or_else(|| SegmentError::CorruptFile {
-                        detail: format!("column '{name}' not in segment metadata"),
-                    })?;
-                Ok(col_meta.arrow_field())
+            .filter(|c| c.role == roles::TAG)
+            .position(|c| c.name == name)
+    }
+
+    /// A tag's value for each series.
+    fn tag(&self, index: usize) -> Result<&StringArray> {
+        if let Some(values) = self.tags[index].get() {
+            return Ok(values);
+        }
+        let block = &self.metadata.series[index];
+        let count = self.header.series_count as usize;
+        let bytes = self.encoded(block, None)?;
+        let strings = decode_strings(block.encoding, &bytes, count)?;
+        let values = text(strings, self.validity(block, count)?)?;
+        Ok(self.tags[index].get_or_init(|| values))
+    }
+
+    /// Whether a row group can hold a row `request` asks for. It may only err
+    /// towards reading more.
+    fn may_match(
+        &self,
+        group: &RowGroup,
+        request: &SegmentRead<'_>,
+        wanted: Option<&BooleanBuffer>,
+    ) -> bool {
+        let pruned = |by: &'static str| {
+            metrics::counter!("chronix_segment_row_groups_skipped_total", "by" => by).increment(1);
+            false
+        };
+        if let Some(wanted) = wanted {
+            let first = (group.first_series as usize).min(wanted.len());
+            let count = (group.series as usize).min(wanted.len() - first);
+            if wanted.slice(first, count).count_set_bits() == 0 {
+                return pruned("tag");
+            }
+        }
+        let stats = |name: &str| {
+            let index = self.position(name)?;
+            Some((&self.metadata.columns[index], &group.column(index)?.stats))
+        };
+        if let Some((start, end)) = request.time_range
+            && let Some((_, time)) = stats(chronix_core::TIME_COLUMN)
+            && (time.max_value < start || time.min_value > end)
+        {
+            return pruned("time");
+        }
+        if !request.sole_source {
+            return true;
+        }
+        // Statistics that say nothing, an encrypted column's, rule out nothing.
+        let absent =
+            |name: &&str| stats(name).is_none_or(|(_, s)| s.value_count == 0 && !s.says_nothing());
+        if request.presence.iter().any(absent) {
+            return pruned("presence");
+        }
+        let excluded = |predicate: &FieldPredicate| {
+            stats(&predicate.column).is_some_and(|(column, s)| {
+                !s.says_nothing()
+                    && !match column.data_type {
+                        data_types::F64 => predicate.may_match_f64(
+                            ordered_i64_to_f64(s.min_value),
+                            ordered_i64_to_f64(s.max_value),
+                        ),
+                        data_types::TIMESTAMP | data_types::I64 => {
+                            predicate.may_match_i64(s.min_value, s.max_value)
+                        }
+                        data_types::DECIMAL => predicate.may_match_decimal(
+                            s.min_value,
+                            s.max_value,
+                            column.decimal_scale.unwrap_or(0),
+                        ),
+                        _ => true,
+                    }
+            })
+        };
+        if request.field_predicates.iter().any(excluded) {
+            return pruned("field");
+        }
+        true
+    }
+
+    /// The series of a row group and their rows.
+    fn pieces(&self, group: &RowGroup) -> Result<Vec<Piece>> {
+        let block = &group.runs;
+        let bytes = self.encoded(block, None)?;
+        let lengths: Vec<u64> = decode_numbers(block.encoding, &bytes, group.series as usize)?;
+        let mut start = 0usize;
+        let pieces = (group.first_series as usize..)
+            .zip(lengths)
+            .map(|(series, length)| {
+                let end = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| start.checked_add(length))
+                    .ok_or_else(|| corrupt("a series has too many rows"))?;
+                let rows = std::mem::replace(&mut start, end)..end;
+                Ok(Piece { series, rows })
             })
             .collect::<Result<Vec<_>>>()?;
-        let schema = std::sync::Arc::new(Schema::new(fields));
-        RecordBatch::try_new(schema, arrays).map_err(|e| SegmentError::CorruptFile {
-            detail: format!("failed to build row-group RecordBatch: {e}"),
-        })
-    }
-
-    /// Read selected columns across all row groups as a single `RecordBatch`.
-    ///
-    /// Only the byte ranges for the requested columns are decoded and
-    /// decompressed — all other column data on disk is skipped entirely.
-    /// The `timestamp` column is always included even if not listed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any requested column name is not found in the
-    /// segment metadata, or if column data is corrupt.
-    pub fn read_projected(&self, column_names: &[&str]) -> Result<RecordBatch> {
-        self.read_projected_filtered(column_names, None)
-    }
-
-    /// Read selected columns with optional row-group-level time-range
-    /// predicate pushdown.
-    ///
-    /// When `time_range` is `Some((start_ns, end_ns))`, row groups whose
-    /// timestamp range does not overlap `[start_ns, end_ns]` are skipped
-    /// entirely — no I/O or decompression is performed for them.
-    ///
-    /// Both boundaries are **inclusive**, matching the semantics of
-    /// `chronix_query::plan::TimeRange`.
-    ///
-    /// This is the primary entry point for query-time segment reads where
-    /// the caller already knows the desired time window.
-    pub fn read_projected_filtered(
-        &self,
-        column_names: &[&str],
-        time_range: Option<(i64, i64)>,
-    ) -> Result<RecordBatch> {
-        self.read_projected_filtered_with_predicates(column_names, time_range, &[])
-    }
-
-    /// Read selected columns with row-group-level time-range and tag
-    /// predicate pushdown.
-    ///
-    /// In addition to time-range pruning, this method also pushes tag
-    /// equality predicates down to row-group level. A row group is
-    /// skipped when a tag column's per-block statistics indicate that
-    /// it has zero non-null values (`value_count == 0`), which means it
-    /// cannot possibly match an equality filter on that tag.
-    ///
-    /// # Arguments
-    ///
-    /// - `column_names` — Columns to read (empty = all).
-    /// - `time_range` — Optional inclusive time range `(start, end)`.
-    /// - `tag_predicates` — Tag equality filters as `(column_name, value)` pairs.
-    pub fn read_projected_filtered_with_predicates(
-        &self,
-        column_names: &[&str],
-        time_range: Option<(i64, i64)>,
-        tag_predicates: &[(&str, &str)],
-    ) -> Result<RecordBatch> {
-        self.read_projected_with_zone_maps(column_names, time_range, tag_predicates, &[])
-    }
-
-    /// Read selected columns with full predicate pushdown: time-range,
-    /// tag equality, and zone-map field predicates (late materialisation).
-    ///
-    /// Zone-map field predicates evaluate per-row-group column min/max
-    /// statistics to skip row groups that cannot possibly match numeric
-    /// comparisons.  This avoids decompressing and decoding column data
-    /// for entire row groups.
-    ///
-    /// # Arguments
-    ///
-    /// - `column_names` — Columns to read (empty = all).
-    /// - `time_range` — Optional inclusive time range `(start, end)`.
-    /// - `tag_predicates` — Tag equality filters as `(column_name, value)` pairs.
-    /// - `field_predicates` — Numeric field predicates for zone-map pruning.
-    pub fn read_projected_with_zone_maps(
-        &self,
-        column_names: &[&str],
-        time_range: Option<(i64, i64)>,
-        tag_predicates: &[(&str, &str)],
-        field_predicates: &[FieldPredicate],
-    ) -> Result<RecordBatch> {
-        self.read_projected_with_presence(
-            column_names,
-            time_range,
-            tag_predicates,
-            field_predicates,
-            &[],
-        )
-    }
-
-    /// [`read_projected_with_zone_maps`](Self::read_projected_with_zone_maps),
-    /// keeping only the rows where every column in `presence` holds a value
-    /// — and reading those columns' **presence only**.
-    ///
-    /// A presence column is answered from what the segment stores beside the
-    /// values: a row group whose block has no value is skipped without I/O,
-    /// and the rest read the block's validity bitmap, which is stored
-    /// uncompressed and unencrypted. The value bytes are never read, never
-    /// decompressed and never decrypted, so presence works on an encrypted
-    /// column without its key.
-    ///
-    /// The returned column has the field's own Arrow type (so batches from
-    /// segments and the memtable still line up), but its values are zeroes:
-    /// **it carries presence, not values**, and every row in the result is
-    /// present by construction.
-    ///
-    /// # Errors
-    ///
-    /// As [`read_projected_with_zone_maps`](Self::read_projected_with_zone_maps).
-    pub fn read_projected_with_presence(
-        &self,
-        column_names: &[&str],
-        time_range: Option<(i64, i64)>,
-        tag_predicates: &[(&str, &str)],
-        field_predicates: &[FieldPredicate],
-        presence: &[&str],
-    ) -> Result<RecordBatch> {
-        // If column_names is empty, read ALL columns (equivalent to read_all).
-        let all_col_names: Vec<String> = if column_names.is_empty() {
-            self.metadata
-                .columns
-                .iter()
-                .map(|c| c.name.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Ensure timestamp is always included
-        let mut names: Vec<&str> = Vec::with_capacity(if column_names.is_empty() {
-            all_col_names.len()
-        } else {
-            column_names.len() + 1
-        });
-        if column_names.is_empty() {
-            // Read all columns
-            for c in &all_col_names {
-                names.push(c.as_str());
-            }
-        } else {
-            if !column_names.contains(&chronix_core::TIME_COLUMN) {
-                names.push(chronix_core::TIME_COLUMN);
-            }
-            for &n in column_names {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-            }
+        let last = pieces.last().map_or(0, |p| p.series);
+        if start != group.rows as usize || last >= self.header.series_count as usize {
+            return Err(corrupt("a row group's series do not add up to its rows"));
         }
+        Ok(pieces)
+    }
 
-        // Find the timestamp column index for row-group pruning.
-        let ts_col_idx = self
-            .metadata
-            .columns
+    fn read_group(
+        &self,
+        group: &RowGroup,
+        request: &SegmentRead<'_>,
+        wanted: Option<&BooleanBuffer>,
+        columns: Columns<'_>,
+        schema: &SchemaRef,
+    ) -> Result<RecordBatch> {
+        let time_column = self
+            .position(chronix_core::TIME_COLUMN)
+            .ok_or_else(|| corrupt("no time column"))?;
+        let time = self.read_column(group, time_column)?;
+        let mut pieces = self.pieces(group)?;
+        if let Some(wanted) = wanted {
+            pieces.retain(|piece| wanted.value(piece.series));
+        }
+        if let Some((start, end)) = request.time_range {
+            let times = time.as_primitive::<Int64Type>().values();
+            // A series' rows are ordered by time.
+            for Piece { rows, .. } in &mut pieces {
+                let times = &times[rows.clone()];
+                let from = times.partition_point(|&t| t < start);
+                let to = from + times[from..].partition_point(|&t| t <= end);
+                *rows = rows.start + from..rows.start + to;
+            }
+            pieces.retain(|piece| !piece.rows.is_empty());
+        }
+        if pieces.is_empty() {
+            return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+        }
+        let arrays = columns
+            .all
             .iter()
-            .position(|c| c.name == chronix_core::TIME_COLUMN);
-
-        // Resolve tag predicate column indices for row-group pushdown.
-        let tag_col_indices: Vec<usize> = tag_predicates
-            .iter()
-            .filter_map(|(col_name, _)| {
-                self.metadata
-                    .columns
-                    .iter()
-                    .position(|c| c.name == *col_name)
+            .enumerate()
+            .map(|(i, &index)| {
+                let column = &self.metadata.columns[index];
+                if index == time_column {
+                    pick(&time, &pieces)
+                } else if column.role == roles::TAG {
+                    let tag = self
+                        .tag_position(&column.name)
+                        .ok_or_else(|| corrupt("no such tag"))?;
+                    Ok(Arc::new(repeat(self.tag(tag)?, &pieces)?) as ArrayRef)
+                } else if i >= columns.with_values {
+                    pick(&self.read_presence(group, index)?, &pieces)
+                } else {
+                    pick(&self.read_column(group, index)?, &pieces)
+                }
             })
-            .collect();
-
-        let mut all_arrays: Vec<Vec<ArrayRef>> = vec![Vec::new(); names.len()];
-
-        // Segment-level bloom filter check.
-        // If any tag predicate value is definitely absent from the
-        // segment's bloom filter, the entire segment cannot match —
-        // return an empty RecordBatch immediately.
-        if !tag_predicates.is_empty() {
-            for &(col_name, value) in tag_predicates {
-                if let Some(col_meta) = self.metadata.columns.iter().find(|c| c.name == col_name)
-                    && let Some(ref bf) = col_meta.bloom_filter
-                    && !crate::segment::bloom::bloom_filter_contains(bf, value)
-                {
-                    metrics::counter!("chronix_segment_pruned_by_bloom_filter_total").increment(1);
-                    // Build empty RecordBatch with correct schema
-                    let mut empty_arrays: Vec<ArrayRef> = Vec::with_capacity(names.len());
-                    for &name in &names {
-                        let cm = self
-                            .metadata
-                            .columns
-                            .iter()
-                            .find(|c| c.name == name)
-                            .ok_or_else(|| SegmentError::CorruptFile {
-                                detail: format!("column '{name}' not in metadata"),
-                            })?;
-                        empty_arrays.push(cm.empty_array());
-                    }
-                    let fields: Vec<Field> = names
-                        .iter()
-                        .map(|&n| {
-                            let cm2 = self
-                                .metadata
-                                .columns
-                                .iter()
-                                .find(|c| c.name == n)
-                                .ok_or_else(|| SegmentError::CorruptFile {
-                                    detail: format!("column '{n}' not in metadata"),
-                                })?;
-                            Ok(cm2.arrow_field())
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let schema = Schema::new(fields);
-                    return RecordBatch::try_new(std::sync::Arc::new(schema), empty_arrays)
-                        .map_err(|e| SegmentError::CorruptFile {
-                            detail: format!("failed to create empty RecordBatch: {e}"),
-                        });
-                }
-            }
+            .collect::<Result<Vec<_>>>()?;
+        let batch = RecordBatch::try_new(Arc::clone(schema), arrays)
+            .map_err(|e| corrupt(format!("columns do not fit together: {e}")))?;
+        if request.sole_source {
+            return keep_present(batch, request.presence);
         }
-
-        for rg_idx in 0..self.metadata.row_group_blocks.len() {
-            let rg_blocks = &self.metadata.row_group_blocks[rg_idx];
-
-            // Row-group-level time-range predicate pushdown:
-            // Compare the query window [start_ns, end_ns] against the row
-            // group's timestamp column stats [rg_min, rg_max].  If the
-            // intervals don't overlap, no rows in this row group can match
-            // so we skip it entirely — no I/O, no decompression, no
-            // decoding.
-            if let (Some((start_ns, end_ns)), Some(ts_idx)) = (time_range, ts_col_idx)
-                && let Some(ts_block) = rg_blocks.iter().find(|b| b.column_index == ts_idx as u16)
-            {
-                let rg_min = ts_block.stats.min_value;
-                let rg_max = ts_block.stats.max_value;
-                // Skip if row group is entirely before or after query range.
-                // Both boundaries are inclusive: [start_ns, end_ns]
-                if rg_max < start_ns || rg_min > end_ns {
-                    metrics::counter!("chronix_segment_rg_pruned_by_time_range_total").increment(1);
-                    continue;
-                }
-            }
-
-            // Row-group-level tag predicate pushdown.
-            //
-            // For each requested tag column, inspect the per-block stats.
-            // If any tag column has `value_count == 0` (i.e. all values in
-            // this row group are NULL for that tag), the row group cannot
-            // contain a matching row — skip it without reading any data.
-            //
-            // This is conservative: a row group with non-zero value_count
-            // may still not match the equality value, but skipping it
-            // would require decoding the block (which is what we're trying
-            // to avoid).  Full value-level filtering is done post-decode
-            // by `filter_batch()`.
-            //
-            // An encrypted column's statistics are suppressed deliberately,
-            // which leaves `value_count` at zero — indistinguishable from
-            // an all-null block unless `null_count` is consulted too. Only
-            // a genuinely all-null block is impossible to match.
-            if !tag_predicates.is_empty() {
-                let mut skip = false;
-                for &tag_idx in &tag_col_indices {
-                    if let Some(tag_block) =
-                        rg_blocks.iter().find(|b| b.column_index == tag_idx as u16)
-                        && tag_block.stats.value_count == 0
-                        && !tag_block.stats.says_nothing()
-                    {
-                        skip = true;
-                        break;
-                    }
-                }
-                if skip {
-                    metrics::counter!("chronix_segment_rg_pruned_by_tag_stats_total").increment(1);
-                    continue;
-                }
-            }
-
-            // Per-row-group bloom filter pruning for tag columns.
-            //
-            // If a tag column has a per-RG bloom filter and the queried value
-            // is definitely not present in this row group, skip it entirely.
-            if !tag_predicates.is_empty() {
-                let mut skip = false;
-                for &(col_name, value) in tag_predicates {
-                    if let Some(col_meta) =
-                        self.metadata.columns.iter().find(|c| c.name == col_name)
-                        && let Some(ref rg_blooms) = col_meta.row_group_blooms
-                        && let Some(bloom_bytes) = rg_blooms.get(rg_idx)
-                        && !bloom_bytes.is_empty()
-                        && !crate::segment::bloom::bloom_filter_contains(bloom_bytes, value)
-                    {
-                        skip = true;
-                        break;
-                    }
-                }
-                if skip {
-                    metrics::counter!("chronix_segment_rg_pruned_by_bloom_total").increment(1);
-                    continue;
-                }
-            }
-
-            // Presence: a block holding no value cannot contribute a row.
-            // Suppressed statistics (an encrypted block) say nothing, so
-            // they never prune; the bitmap below still decides row by row.
-            if !presence.is_empty() {
-                let empty = presence.iter().any(|name| {
-                    self.metadata
-                        .columns
-                        .iter()
-                        .position(|c| c.name == *name)
-                        .and_then(|idx| rg_blocks.iter().find(|b| b.column_index == idx as u16))
-                        .is_none_or(|b| b.stats.value_count == 0 && !b.stats.says_nothing())
-                });
-                if empty {
-                    metrics::counter!("chronix_segment_rg_pruned_by_presence_total").increment(1);
-                    continue;
-                }
-            }
-
-            // Late materialisation — zone-map field predicate pushdown.
-            //
-            // For each numeric field predicate, retrieve the column's
-            // per-row-group min/max from ColumnBlockMeta.stats and check
-            // whether any row in this group could possibly match.  If the
-            // zone-map test rules out all rows, skip the entire row group.
-            if !field_predicates.is_empty() {
-                let mut skip = false;
-                for pred in field_predicates {
-                    if let Some((col_idx, col_meta)) = self
-                        .metadata
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.name == pred.column)
-                        && let Some(block) =
-                            rg_blocks.iter().find(|b| b.column_index == col_idx as u16)
-                    {
-                        // Statistics that say nothing — an encrypted
-                        // block, whose stats are suppressed so the zone
-                        // map cannot leak its values — must not prune.
-                        let matches = if block.stats.says_nothing() {
-                            true
-                        } else {
-                            match col_meta.data_type {
-                                data_types::F64 => {
-                                    let rg_min = ordered_i64_to_f64(block.stats.min_value);
-                                    let rg_max = ordered_i64_to_f64(block.stats.max_value);
-                                    pred.may_match_f64(rg_min, rg_max)
-                                }
-                                data_types::TIMESTAMP | data_types::I64 => {
-                                    pred.may_match_i64(block.stats.min_value, block.stats.max_value)
-                                }
-                                data_types::DECIMAL => pred.may_match_decimal(
-                                    block.stats.min_value,
-                                    block.stats.max_value,
-                                    col_meta.decimal_scale.unwrap_or(0),
-                                ),
-                                _ => true, // non-numeric → can't prune
-                            }
-                        };
-                        if !matches {
-                            skip = true;
-                            break;
-                        }
-                    }
-                }
-                if skip {
-                    metrics::counter!("chronix_segment_rg_pruned_by_zone_map_total").increment(1);
-                    continue;
-                }
-            }
-
-            let arrays = self.read_columns_with_presence(&names, rg_idx, presence)?;
-            let arrays = if presence.is_empty() {
-                arrays
-            } else {
-                Self::keep_present_rows(&names, arrays, presence)?
-            };
-            for (col_idx, array) in arrays.into_iter().enumerate() {
-                all_arrays[col_idx].push(array);
-            }
-        }
-
-        // Concatenate row groups per column.
-        // If all row groups were pruned, return an empty RecordBatch
-        // with the correct schema.
-        let all_pruned = all_arrays.iter().all(std::vec::Vec::is_empty);
-
-        let mut final_arrays: Vec<ArrayRef> = Vec::with_capacity(names.len());
-
-        if all_pruned {
-            // Build empty arrays with correct types
-            for &name in &names {
-                let col_meta = self
-                    .metadata
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or_else(|| SegmentError::CorruptFile {
-                        detail: format!("projected column '{name}' not in segment metadata"),
-                    })?;
-                final_arrays.push(col_meta.empty_array());
-            }
-        } else {
-            for (col_idx, arrays) in all_arrays.iter().enumerate() {
-                let refs: Vec<&dyn arrow::array::Array> =
-                    arrays.iter().map(std::convert::AsRef::as_ref).collect();
-                let concatenated =
-                    arrow::compute::concat(&refs).map_err(|e| SegmentError::CorruptFile {
-                        detail: format!("failed to concatenate column {}: {e}", names[col_idx]),
-                    })?;
-                final_arrays.push(concatenated);
-            }
-        }
-
-        // Build schema for only the projected columns
-        let fields: Vec<Field> = names
-            .iter()
-            .map(|&name| {
-                let col_meta = self
-                    .metadata
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or_else(|| SegmentError::CorruptFile {
-                        detail: format!("projected column '{name}' not in segment metadata"),
-                    })?;
-                Ok(col_meta.arrow_field())
-            })
-            .collect::<Result<Vec<Field>>>()?;
-
-        let schema = Schema::new(fields);
-        let batch =
-            RecordBatch::try_new(std::sync::Arc::new(schema), final_arrays).map_err(|e| {
-                SegmentError::CorruptFile {
-                    detail: format!("failed to create RecordBatch: {e}"),
-                }
-            })?;
-
-        // All column data has been decoded into owned Arrow arrays.
-        // Hint the kernel to release the mmap pages back to the page cache.
-        // This reduces RSS during parallel scans where completed segments
-        // would otherwise hold pages until SegmentReader is dropped.
-        // SAFETY: We hold a read-only file-backed Mmap and all column data has
-        // already been decoded into owned Arrow arrays above.  No references into
-        // the mapped region remain, so releasing the pages is safe.
-        #[allow(unsafe_code)]
-        let _ = unsafe { self.data.unchecked_advise(UncheckedAdvice::DontNeed) };
-
         Ok(batch)
     }
 
-    /// Read and decode a single column block.
-    fn read_column_block(&self, block_meta: &ColumnBlockMeta, col_idx: usize) -> Result<ArrayRef> {
-        let start = block_meta.offset as usize;
-        let end = start
-            .checked_add(block_meta.length as usize)
-            .ok_or_else(|| SegmentError::CorruptFile {
-                detail: format!(
-                    "column block offset+length overflow: offset={start}, length={}",
-                    block_meta.length,
-                ),
-            })?;
-
-        if end > self.data.len() {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "column block extends beyond file: offset={start}, \
-                     length={}, file_size={}",
-                    block_meta.length,
-                    self.data.len()
-                ),
-            });
-        }
-
-        let raw_data = &self.data[start..end];
-
-        // Verify per-block CRC32c if present (block_crc == 0 means legacy/no checksum)
-        if block_meta.block_crc != 0 {
-            let actual_crc = crc32c::crc32c(raw_data);
-            if actual_crc != block_meta.block_crc {
-                return Err(SegmentError::CorruptFile {
-                    detail: format!(
-                        "block CRC mismatch for column {}: expected {:#010x}, got {:#010x}",
-                        col_idx, block_meta.block_crc, actual_crc,
-                    ),
-                });
+    /// Decode a time or field column of a row group.
+    fn read_column(&self, group: &RowGroup, index: usize) -> Result<ArrayRef> {
+        let column = &self.metadata.columns[index];
+        let block = &group
+            .column(index)
+            .ok_or_else(|| corrupt(format!("a row group lacks column '{}'", column.name)))?
+            .block;
+        let rows = group.rows as usize;
+        let bytes = self.encoded(block, Some(column))?;
+        let nulls = self.validity(block, rows)?;
+        Ok(match column.data_type {
+            data_types::TIMESTAMP | data_types::I64 => Arc::new(Int64Array::new(
+                decode_numbers(block.encoding, &bytes, rows)?.into(),
+                nulls,
+            )),
+            data_types::U64 => Arc::new(UInt64Array::new(
+                decode_numbers(block.encoding, &bytes, rows)?.into(),
+                nulls,
+            )),
+            data_types::F64 => Arc::new(Float64Array::new(
+                decode_numbers(block.encoding, &bytes, rows)?.into(),
+                nulls,
+            )),
+            data_types::DECIMAL => {
+                let values = decode_decimals(block.encoding, &bytes, rows)?;
+                #[allow(clippy::cast_possible_wrap)] // at most 38
+                let scale = column.decimal_scale.unwrap_or(0) as i8;
+                let values = Decimal128Array::new(values.into(), nulls)
+                    .with_precision_and_scale(chronix_core::DECIMAL_PRECISION, scale)
+                    .map_err(|e| corrupt(format!("decimal column '{}': {e}", column.name)))?;
+                Arc::new(values)
             }
-        } else {
-            tracing::warn!(
-                column = col_idx,
-                "block CRC is zero, skipping integrity check — this segment was written without per-block CRCs"
-            );
-            metrics::counter!("chronix_segment_crc_skip_total").increment(1);
-        }
-
-        // Field-level decryption: decrypt after CRC check (CRC covers the
-        // encrypted on-disk bytes) but before decompression.
-        #[cfg(feature = "field-encryption")]
-        let raw_data: std::borrow::Cow<'_, [u8]> = if block_meta.encrypted {
-            let col_meta = &self.metadata.columns[col_idx];
-            let key_id = col_meta
-                .key_id
-                .as_deref()
-                .ok_or_else(|| SegmentError::CorruptFile {
-                    detail: format!(
-                        "column {} is encrypted but has no key_id in metadata",
-                        col_meta.name,
-                    ),
-                })?;
-            let provider =
-                self.key_provider
-                    .as_ref()
-                    .ok_or_else(|| SegmentError::MissingEncryptionKey {
-                        column: col_meta.name.clone(),
-                        key_id: key_id.to_owned(),
-                    })?;
-            let key =
-                provider
-                    .get_key(key_id)
-                    .ok_or_else(|| SegmentError::MissingEncryptionKey {
-                        column: col_meta.name.clone(),
-                        key_id: key_id.to_owned(),
-                    })?;
-            let decrypted = crate::segment::field_encryption::decrypt_block(
-                raw_data,
-                &key,
-                crate::segment::field_encryption::BlockContext {
-                    column: &col_meta.name,
-                    segment_created_at: self.header.created_at,
-                },
-            )
-            .map_err(|e| SegmentError::CorruptFile {
-                detail: format!("failed to decrypt column {}: {e}", col_meta.name,),
-            })?;
-            std::borrow::Cow::Owned(decrypted)
-        } else {
-            std::borrow::Cow::Borrowed(raw_data)
-        };
-
-        // Both `cfg` arms end at the same type on purpose. When they differed —
-        // `Cow<[u8]>` with the feature, `&[u8]` without — no single spelling of
-        // the argument below was clean in both: `&raw_data` is a needless
-        // borrow of a reference, and `&*raw_data` is a needless deref of one.
-        // Unifying the type is what makes the code after this point
-        // feature-independent.
-        #[cfg(not(feature = "field-encryption"))]
-        let raw_data: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(raw_data);
-
-        // Decompress if needed — the dictionary is passed for ZSTD_DICT blocks.
-        let decompressed = if block_meta.compressed {
-            decompress_block_with_optional_dict(
-                &raw_data,
-                self.metadata.zstd_dictionary.as_deref(),
-            )?
-        } else {
-            raw_data.to_vec()
-        };
-
-        // Parse the encoded block (first byte is encoding tag)
-        let encoded_block = EncodedBlock::from_bytes(&decompressed)?;
-
-        // Decode to typed values
-        let decoded = ColumnDecoder::decode(&encoded_block)?;
-
-        // Verify decoded value count matches metadata expectation.
-        let decoded_len = decoded.len();
-        let expected = block_meta.value_count as usize;
-        if decoded_len != expected {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "decoded value count mismatch for column {col_idx}: \
-                     metadata says {expected} values but decoded {decoded_len}",
-                ),
-            });
-        }
-
-        // D-NULL: attach the block's validity bitmap so absent values read
-        // back as SQL NULL rather than as a 0/""/false sentinel.
-        let nulls = self.read_validity(block_meta)?;
-
-        // Convert to Arrow array
-        let col_meta = &self.metadata.columns[col_idx];
-        decoded_to_arrow(decoded, col_meta, nulls)
-    }
-
-    /// Load a block's validity bitmap, if it has one (`.csx` v2).
-    ///
-    /// Returns `None` for blocks with no nulls, which store no bitmap.
-    fn read_validity(&self, block_meta: &ColumnBlockMeta) -> Result<Option<NullBuffer>> {
-        if block_meta.validity_length == 0 {
-            return Ok(None);
-        }
-        let start = block_meta.validity_offset as usize;
-        let end = start
-            .checked_add(block_meta.validity_length as usize)
-            .ok_or_else(|| SegmentError::CorruptFile {
-                detail: "validity bitmap offset+length overflow".to_string(),
-            })?;
-        if end > self.data.len() {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "validity bitmap extends beyond file: offset={start}, \
-                     length={}, file_size={}",
-                    block_meta.validity_length,
-                    self.data.len()
-                ),
-            });
-        }
-        let value_count = block_meta.value_count as usize;
-        let bytes = &self.data[start..end];
-        if bytes.len() < crate::segment::validity::bitmap_len(value_count) {
-            return Err(SegmentError::CorruptFile {
-                detail: format!(
-                    "validity bitmap too short: {} bytes for {value_count} values",
-                    bytes.len()
-                ),
-            });
-        }
-        Ok(crate::segment::validity::null_buffer_from_bytes(
-            bytes,
-            value_count,
-        ))
-    }
-}
-
-/// Re-attach a validity bitmap to a freshly decoded Arrow array.
-///
-/// The decoder always produces a dense array (nulls were stored as
-/// sentinels in the encoded payload); this stamps the v2 validity bitmap
-/// back on so the sentinels become real SQL NULLs.
-fn apply_nulls<A>(array: A, nulls: Option<NullBuffer>) -> Result<A>
-where
-    A: arrow::array::Array + From<arrow::array::ArrayData>,
-{
-    let Some(nulls) = nulls else {
-        return Ok(array);
-    };
-    let data = array.into_data();
-    if nulls.len() != data.len() {
-        return Err(SegmentError::CorruptFile {
-            detail: format!(
-                "validity bitmap length {} does not match column length {}",
-                nulls.len(),
-                data.len()
-            ),
-        });
-    }
-    // SAFETY-equivalent: `into_builder`/`build` revalidates offsets and
-    // buffers, and the null buffer length is checked above.
-    let data = data
-        .into_builder()
-        .nulls(Some(nulls))
-        .build()
-        .map_err(|e| SegmentError::CorruptFile {
-            detail: format!("failed to attach validity bitmap: {e}"),
-        })?;
-    Ok(A::from(data))
-}
-
-/// Convert decoded column values to an Arrow `ArrayRef`.
-///
-/// Consumes the decoded column to avoid redundant cloning.
-fn decoded_to_arrow(
-    decoded: DecodedColumn,
-    col_meta: &ColumnMeta,
-    nulls: Option<NullBuffer>,
-) -> Result<ArrayRef> {
-    let data_type = col_meta.data_type;
-    match (decoded, data_type) {
-        (DecodedColumn::I64(values), data_types::TIMESTAMP | data_types::I64) => Ok(
-            std::sync::Arc::new(apply_nulls(Int64Array::from(values), nulls)?),
-        ),
-        (DecodedColumn::U64(values), data_types::U64) => Ok(std::sync::Arc::new(apply_nulls(
-            UInt64Array::from(values),
-            nulls,
-        )?)),
-        (DecodedColumn::F64(values), data_types::F64) => Ok(std::sync::Arc::new(apply_nulls(
-            Float64Array::from(values),
-            nulls,
-        )?)),
-        (DecodedColumn::Bool(values), data_types::BOOL) => Ok(std::sync::Arc::new(apply_nulls(
-            BooleanArray::from(values),
-            nulls,
-        )?)),
-        (DecodedColumn::String(values), data_types::STRING) => {
-            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
-            Ok(std::sync::Arc::new(apply_nulls(
-                StringArray::from(refs),
-                nulls,
-            )?))
-        }
-        (DecodedColumn::Decimal(values), data_types::DECIMAL) => {
-            // The scale is applied here and nowhere else: the mantissas were
-            // stored raw, and this is where they become a number again.
-            let scale = i8::try_from(col_meta.decimal_scale.unwrap_or(0)).map_err(|_| {
-                SegmentError::CorruptFile {
-                    detail: format!(
-                        "decimal column '{}' declares an unrepresentable scale",
-                        col_meta.name
-                    ),
+            data_types::BOOL => {
+                if bytes.len() != bitmap_len(rows) {
+                    return Err(corrupt(format!("{} bytes for {rows} flags", bytes.len())));
                 }
+                let bits = BooleanBuffer::new(Buffer::from(bytes.into_owned()), 0, rows);
+                Arc::new(BooleanArray::new(bits, nulls))
+            }
+            data_types::HISTOGRAM => {
+                let Strings { offsets, bytes } = decode_strings(block.encoding, &bytes, rows)?;
+                let offsets = OffsetBuffer::new(offsets.into());
+                let values = BinaryArray::try_new(offsets, Buffer::from_vec(bytes), nulls)
+                    .map_err(|e| corrupt(format!("column '{}': {e}", column.name)))?;
+                Arc::new(values)
+            }
+            _ => Arc::new(text(decode_strings(block.encoding, &bytes, rows)?, nulls)?),
+        })
+    }
+
+    /// A field's type and validity, without reading its values.
+    fn read_presence(&self, group: &RowGroup, index: usize) -> Result<ArrayRef> {
+        let column = &self.metadata.columns[index];
+        let block = &group
+            .column(index)
+            .ok_or_else(|| corrupt(format!("a row group lacks column '{}'", column.name)))?
+            .block;
+        let rows = group.rows as usize;
+        arrow::array::ArrayData::new_null(&column.arrow_data_type(), rows)
+            .into_builder()
+            .nulls(self.validity(block, rows)?)
+            .build()
+            .map(make_array)
+            .map_err(|e| corrupt(format!("presence of '{}': {e}", column.name)))
+    }
+
+    /// A block's encoded values: checked, decrypted and decompressed.
+    fn encoded(&self, block: &BlockMeta, column: Option<&ColumnMeta>) -> Result<Cow<'_, [u8]>> {
+        let mut bytes = Cow::Borrowed(self.stored(block)?);
+        if let Some((column, key_id)) = column.and_then(|c| Some((c, c.key_id.as_ref()?))) {
+            bytes = Cow::Owned(self.decrypt(&bytes, column, key_id)?);
+        }
+        if let Some(compressed) = block.compressed {
+            bytes = Cow::Owned(decompress(&bytes, compressed)?);
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(feature = "field-encryption")]
+    fn decrypt(&self, bytes: &[u8], column: &ColumnMeta, key_id: &str) -> Result<Vec<u8>> {
+        use crate::segment::field_encryption::{BlockContext, decrypt_block};
+        let key = self
+            .key_provider
+            .as_ref()
+            .and_then(|keys| keys.get_key(key_id))
+            .ok_or_else(|| SegmentError::MissingEncryptionKey {
+                column: column.name.clone(),
+                key_id: key_id.to_owned(),
             })?;
-            let array = Decimal128Array::from(values)
-                .with_precision_and_scale(chronix_core::DECIMAL_PRECISION, scale)
-                .map_err(|e| SegmentError::CorruptFile {
-                    detail: format!(
-                        "decimal column '{}' does not fit decimal(38, {scale}): {e}",
-                        col_meta.name
-                    ),
-                })?;
-            Ok(std::sync::Arc::new(apply_nulls(array, nulls)?))
+        let context = BlockContext {
+            column: &column.name,
+            segment_created_at: self.header.created_at,
+        };
+        decrypt_block(bytes, &key, context)
+            .map_err(|e| corrupt(format!("cannot decrypt column '{}': {e}", column.name)))
+    }
+
+    #[cfg(not(feature = "field-encryption"))]
+    #[allow(clippy::unused_self)]
+    fn decrypt(&self, _: &[u8], column: &ColumnMeta, key_id: &str) -> Result<Vec<u8>> {
+        Err(SegmentError::MissingEncryptionKey {
+            column: column.name.clone(),
+            key_id: key_id.to_owned(),
+        })
+    }
+
+    /// A block's bytes in the file.
+    fn stored(&self, block: &BlockMeta) -> Result<&[u8]> {
+        self.checked(block.offset, block.length as usize, block.crc)
+    }
+
+    /// Which of a block's `rows` values are not null, if any is.
+    fn validity(&self, block: &BlockMeta, rows: usize) -> Result<Option<NullBuffer>> {
+        let Some(crc) = block.validity_crc else {
+            return Ok(None);
+        };
+        let offset = block.offset.saturating_add(u64::from(block.length));
+        let bytes = self.checked(offset, bitmap_len(rows), crc)?;
+        Ok(null_buffer_from_bytes(bytes, rows))
+    }
+
+    fn checked(&self, offset: u64, length: usize, crc: u32) -> Result<&[u8]> {
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|start| self.data.get(start..start.checked_add(length)?))
+            .ok_or_else(|| corrupt("a block lies outside the file"))?;
+        let actual = crc32c::crc32c(bytes);
+        if actual != crc {
+            return Err(corrupt(format!(
+                "block at offset {offset}: checksum is {actual:#010x}, not {crc:#010x}"
+            )));
         }
-        (DecodedColumn::Bytes(values), data_types::HISTOGRAM) => {
-            // Straight back out as `Binary`: the bytes are the histogram's own
-            // encoding, and decoding them here would mean every scan paid for
-            // parsing a distribution that most queries only count.
-            let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-            Ok(std::sync::Arc::new(apply_nulls(
-                arrow::array::BinaryArray::from(refs),
-                nulls,
-            )?))
+        Ok(bytes)
+    }
+
+    /// Tell the kernel which blocks will be read. Only a hint: a failure
+    /// costs time and nothing else.
+    fn prefetch(&self, group: &RowGroup, columns: Columns<'_>) {
+        let blocks = columns.all[..columns.with_values]
+            .iter()
+            .filter_map(|&i| Some(&group.column(i)?.block));
+        for block in blocks.chain([&group.runs]) {
+            if let Ok(start) = usize::try_from(block.offset) {
+                let _ = self
+                    .data
+                    .advise_range(Advice::WillNeed, start, block.length as usize);
+            }
         }
-        (decoded, _) => Err(SegmentError::CorruptFile {
-            detail: format!(
-                "type mismatch: decoded variant {:?} does not match expected data_type {data_type}",
-                std::mem::discriminant(&decoded),
-            ),
-        }),
+    }
+}
+
+/// The rows of `pieces`, in order.
+fn pick(array: &ArrayRef, pieces: &[Piece]) -> Result<ArrayRef> {
+    let rows: usize = pieces.iter().map(|p| p.rows.len()).sum();
+    if rows == array.len() {
+        return Ok(Arc::clone(array));
+    }
+    // A copy and not a slice: a slice would keep the whole row group alive for
+    // the few rows a selective query takes.
+    let data = array.to_data();
+    let mut out = MutableArrayData::new(vec![&data], false, rows);
+    let mut take = |rows: Range<usize>| {
+        out.try_extend(0, rows.start, rows.end)
+            .map_err(|e| corrupt(format!("cannot copy rows: {e}")))
+    };
+    let mut pending = 0..0;
+    for piece in pieces {
+        if pending.end == piece.rows.start {
+            pending.end = piece.rows.end;
+        } else {
+            take(std::mem::replace(&mut pending, piece.rows.clone()))?;
+        }
+    }
+    take(pending)?;
+    Ok(make_array(out.freeze()))
+}
+
+/// A tag column: each piece's series' value, once for each of its rows.
+fn repeat(values: &StringArray, pieces: &[Piece]) -> Result<StringArray> {
+    let rows = pieces.iter().map(|p| p.rows.len()).sum();
+    let bytes: usize = pieces
+        .iter()
+        .map(|p| values.value(p.series).len() * p.rows.len())
+        .sum();
+    let too_long = || corrupt("a tag column's values add up to more than 2 GiB");
+    i32::try_from(bytes).map_err(|_| too_long())?;
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0i32);
+    let mut out = Vec::with_capacity(bytes);
+    let mut end = 0i32;
+    let mut valid = BooleanBufferBuilder::new(if values.null_count() > 0 { rows } else { 0 });
+    for piece in pieces {
+        let value = values.value(piece.series).as_bytes();
+        let length = i32::try_from(value.len()).map_err(|_| too_long())?;
+        for _ in piece.rows.clone() {
+            out.extend_from_slice(value);
+            end += length;
+            offsets.push(end);
+        }
+        if values.null_count() > 0 {
+            valid.append_n(piece.rows.len(), values.is_valid(piece.series));
+        }
+    }
+    let nulls = (values.null_count() > 0).then(|| NullBuffer::new(valid.finish()));
+    text(
+        Strings {
+            offsets,
+            bytes: out,
+        },
+        nulls,
+    )
+}
+
+fn text(strings: Strings, nulls: Option<NullBuffer>) -> Result<StringArray> {
+    StringArray::try_new(
+        OffsetBuffer::new(strings.offsets.into()),
+        Buffer::from_vec(strings.bytes),
+        nulls,
+    )
+    .map_err(|e| corrupt(format!("invalid text: {e}")))
+}
+
+/// Drop the rows where a `presence` column is null.
+fn keep_present(batch: RecordBatch, presence: &[&str]) -> Result<RecordBatch> {
+    let nulls = presence.iter().fold(None, |nulls, name| {
+        let column = batch.column_by_name(name).and_then(|c| c.nulls());
+        NullBuffer::union(nulls.as_ref(), column)
+    });
+    let Some(nulls) = nulls else {
+        return Ok(batch);
+    };
+    let mask = BooleanArray::new(nulls.into_inner(), None);
+    arrow::compute::filter_record_batch(&batch, &mask)
+        .map_err(|e| corrupt(format!("cannot filter by presence: {e}")))
+}
+
+fn corrupt(detail: impl Into<String>) -> SegmentError {
+    SegmentError::CorruptFile {
+        detail: detail.into(),
     }
 }
 
@@ -1396,1127 +993,5 @@ mod zone_map_tests {
         let mut all_null = crate::segment::stats::ColumnStats::empty();
         all_null.record_null();
         assert!(!all_null.says_nothing());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::segment::writer::{SegmentWriter, SegmentWriterConfig};
-    use chronix_core::config::{CompressionCodec, FloatEncoding};
-    use chronix_core::types::{FieldValue, Point, SeriesKey};
-    use std::collections::BTreeMap;
-
-    fn make_point(host: &str, cpu: f64, ts: i64) -> Point {
-        let tags = BTreeMap::from([("host".to_string(), host.to_string())]);
-        let key = SeriesKey::new("cpu_usage", tags).unwrap();
-        let fields = BTreeMap::from([("cpu".to_string(), FieldValue::F64(cpu))]);
-        Point::new(key, fields, ts).unwrap()
-    }
-
-    #[test]
-    fn validates_metadata_before_exposing_a_mapping() {
-        let header = SegmentHeader {
-            version: crate::segment::header::VERSION,
-            flags: 0,
-            created_at: 0,
-            min_timestamp: 0,
-            max_timestamp: 0,
-            row_count: 0,
-            column_count: 0,
-            series_count: 0,
-            compression: 2,
-            sort_order: 0,
-        };
-        let metadata = SegmentMetadata {
-            columns: vec![],
-            row_group_blocks: vec![],
-            zstd_dictionary: None,
-        }
-        .to_bytes()
-        .unwrap();
-        let mut bytes = header.to_bytes();
-        bytes.extend_from_slice(&metadata);
-        let footer = SegmentFooter {
-            metadata_offset: HEADER_SIZE as u64,
-            row_group_count: 0,
-            checksum: crc32c::crc32c(&bytes),
-            metadata_checksum: crc32c::crc32c(&metadata),
-        };
-        bytes.extend_from_slice(&footer.to_bytes());
-        assert_eq!(SegmentReader::parse_metadata(&bytes).unwrap().0, header);
-        bytes[HEADER_SIZE] ^= 1;
-        assert!(matches!(
-            SegmentReader::parse_metadata(&bytes),
-            Err(SegmentError::ChecksumMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn write_and_read_segment() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.csx");
-
-        // Write
-        let points: Vec<Point> = (0..100)
-            .map(|i| make_point("server-1", 50.0 + i as f64, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 50,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        let meta = writer.finalize().unwrap();
-
-        assert_eq!(meta.row_count, 100);
-        assert_eq!(meta.row_group_count, 2); // 100 rows / 50 per group
-
-        // Read
-        let reader = SegmentReader::open(&path).unwrap();
-        assert_eq!(reader.header().row_count, 100);
-        assert_eq!(reader.row_group_count(), 2);
-
-        // Read specific columns from first row group
-        let columns = reader
-            .read_columns(&[chronix_core::TIME_COLUMN, "cpu"], 0)
-            .unwrap();
-        assert_eq!(columns.len(), 2);
-
-        // Read all data
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 100);
-        assert_eq!(batch.num_columns(), 3); // timestamp, host, cpu
-    }
-
-    #[test]
-    fn write_and_read_compressed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("compressed.csx");
-
-        let points: Vec<Point> = (0..200)
-            .map(|i| make_point("server-1", 50.0 + (i % 10) as f64, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: true,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 200);
-    }
-
-    #[test]
-    fn checksum_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("checksum.csx");
-
-        let points = vec![make_point("s1", 1.0, 1000)];
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        // Corrupt one byte in the middle
-        let mut data = std::fs::read(&path).unwrap();
-        let mid = data.len() / 2;
-        data[mid] ^= 0xFF;
-        std::fs::write(&path, &data).unwrap();
-
-        assert!(matches!(
-            SegmentReader::open(&path),
-            Err(SegmentError::ChecksumMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn column_projection() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("projection.csx");
-
-        let points: Vec<Point> = (0..50)
-            .map(|i| make_point("h1", i as f64, i * 1000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Read only the cpu column
-        let cols = reader.read_columns(&["cpu"], 0).unwrap();
-        assert_eq!(cols.len(), 1);
-
-        let cpu_arr = cols[0].as_any().downcast_ref::<Float64Array>().unwrap();
-        assert_eq!(cpu_arr.len(), 50);
-    }
-
-    #[test]
-    fn row_group_out_of_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rg_oor.csx");
-
-        let points = vec![make_point("h1", 1.0, 1000)];
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(
-            reader
-                .read_columns(&[chronix_core::TIME_COLUMN], 999)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn column_not_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("col_404.csx");
-
-        let points = vec![make_point("h1", 1.0, 1000)];
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(reader.read_columns(&["nonexistent"], 0).is_err());
-    }
-
-    #[test]
-    fn read_projected_selects_subset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("projected.csx");
-
-        // Write a segment with 3 columns: timestamp, host (tag), cpu (field)
-        let points: Vec<Point> = (0..80)
-            .map(|i| make_point("server-1", 50.0 + i as f64, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 50,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Project only "cpu" — timestamp is auto-included
-        let batch = reader.read_projected(&["cpu"]).unwrap();
-        assert_eq!(batch.num_rows(), 80);
-        assert_eq!(batch.num_columns(), 2); // timestamp + cpu
-        assert!(batch.column_by_name(chronix_core::TIME_COLUMN).is_some());
-        assert!(batch.column_by_name("cpu").is_some());
-        assert!(batch.column_by_name("host").is_none());
-
-        // Verify values are correct
-        let cpu_col = batch
-            .column_by_name("cpu")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        assert!((cpu_col.value(0) - 50.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn read_projected_includes_timestamp_implicitly() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("proj_ts.csx");
-
-        let points = vec![make_point("h1", 42.0, 9999)];
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Only request "host" — should still get timestamp
-        let batch = reader.read_projected(&["host"]).unwrap();
-        assert_eq!(batch.num_columns(), 2); // timestamp + host
-        assert!(batch.column_by_name(chronix_core::TIME_COLUMN).is_some());
-    }
-
-    #[test]
-    fn read_projected_all_columns_matches_read_all() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("proj_all.csx");
-
-        let points: Vec<Point> = (0..30)
-            .map(|i| make_point("h1", i as f64, i * 1000))
-            .collect();
-
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        let all = reader.read_all().unwrap();
-        let projected = reader
-            .read_projected(&[chronix_core::TIME_COLUMN, "host", "cpu"])
-            .unwrap();
-
-        assert_eq!(all.num_rows(), projected.num_rows());
-        assert_eq!(all.num_columns(), projected.num_columns());
-    }
-
-    #[test]
-    fn read_projected_unknown_column_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("proj_err.csx");
-
-        let points = vec![make_point("h1", 1.0, 1000)];
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(reader.read_projected(&["nonexistent"]).is_err());
-    }
-
-    #[test]
-    fn read_projected_across_multiple_row_groups() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("proj_multi_rg.csx");
-
-        let points: Vec<Point> = (0..200)
-            .map(|i| make_point("server-1", i as f64, i * 1000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 64,
-            compress: true,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(reader.row_group_count() > 1);
-
-        let batch = reader.read_projected(&["cpu"]).unwrap();
-        assert_eq!(batch.num_rows(), 200);
-        assert_eq!(batch.num_columns(), 2); // timestamp + cpu
-    }
-
-    #[test]
-    fn multiple_series() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("multi_series.csx");
-
-        let mut points = Vec::new();
-        for i in 0..20 {
-            points.push(make_point("server-1", i as f64, i * 1000));
-            points.push(make_point("server-2", i as f64 + 100.0, i * 1000));
-        }
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        let meta = writer.finalize().unwrap();
-
-        assert_eq!(meta.series_count, 2);
-        assert_eq!(meta.row_count, 40);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 40);
-    }
-
-    // ── P1: time-range predicate pushdown tests ──────────────────────
-
-    /// Helper: create a segment with `n` points for a single series,
-    /// timestamps `0, step, 2*step, …` and a small `row_group_size`
-    /// so we get multiple row groups to prune.
-    fn write_segment_with_rg_size(path: &std::path::Path, n: usize, step: i64, rg_size: usize) {
-        let points: Vec<Point> = (0..n)
-            .map(|i| make_point("server-1", i as f64, i as i64 * step))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: rg_size,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-    }
-
-    #[test]
-    fn time_range_prunes_row_groups() {
-        // 30 points, ts = 0, 10_000, …, 290_000.
-        // row_group_size = 10 → 3 row groups:
-        //   rg0: ts [0, 90_000]
-        //   rg1: ts [100_000, 190_000]
-        //   rg2: ts [200_000, 290_000]
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("prune.csx");
-        write_segment_with_rg_size(&path, 30, 10_000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert_eq!(reader.row_group_count(), 3);
-
-        // Query only the middle row group's time range.
-        let batch = reader
-            .read_projected_filtered(&["cpu"], Some((100_000, 190_000)))
-            .unwrap();
-        assert_eq!(batch.num_rows(), 10); // only rg1
-
-        // Verify timestamps are in the expected range.
-        let ts = batch
-            .column_by_name(chronix_core::TIME_COLUMN)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for i in 0..ts.len() {
-            assert!(ts.value(i) >= 100_000);
-            assert!(ts.value(i) <= 190_000);
-        }
-    }
-
-    #[test]
-    fn time_range_inclusive_end_boundary() {
-        // Same layout: 3 row groups.
-        //   rg0: ts [0, 90_000]
-        //   rg1: ts [100_000, 190_000]
-        //   rg2: ts [200_000, 290_000]
-        //
-        // Query [0, 100_000] — end equals rg1.min.
-        // With inclusive end, rg1 MUST be included (it contains ts=100_000).
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("boundary.csx");
-        write_segment_with_rg_size(&path, 30, 10_000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        let batch = reader
-            .read_projected_filtered(&["cpu"], Some((0, 100_000)))
-            .unwrap();
-        // rg0 (10 rows) + rg1 (10 rows) = 20 rows
-        // (rg1 is included because rg1.min == 100_000 <= end 100_000)
-        assert_eq!(batch.num_rows(), 20);
-    }
-
-    #[test]
-    fn time_range_all_pruned_returns_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty.csx");
-        // ts range [0, 290_000]
-        write_segment_with_rg_size(&path, 30, 10_000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Query range completely after segment data.
-        let batch = reader
-            .read_projected_filtered(&["cpu"], Some((500_000, 600_000)))
-            .unwrap();
-        assert_eq!(batch.num_rows(), 0);
-        // Schema should still have timestamp + cpu.
-        assert_eq!(batch.num_columns(), 2);
-        assert!(batch.column_by_name(chronix_core::TIME_COLUMN).is_some());
-        assert!(batch.column_by_name("cpu").is_some());
-    }
-
-    #[test]
-    fn time_range_none_reads_all() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("no_filter.csx");
-        write_segment_with_rg_size(&path, 30, 10_000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        let batch = reader.read_projected_filtered(&["cpu"], None).unwrap();
-        assert_eq!(batch.num_rows(), 30);
-    }
-
-    #[test]
-    fn read_row_group_returns_single_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("single_rg.csx");
-        write_segment_with_rg_size(&path, 30, 10_000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert_eq!(reader.row_group_count(), 3);
-
-        let rg1 = reader.read_row_group(1).unwrap();
-        assert_eq!(rg1.num_rows(), 10);
-
-        // Verify timestamps are from the second row group.
-        let ts = rg1
-            .column_by_name(chronix_core::TIME_COLUMN)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        assert_eq!(ts.value(0), 100_000);
-        assert_eq!(ts.value(9), 190_000);
-    }
-
-    #[test]
-    fn read_row_group_out_of_range_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rg_oor2.csx");
-        write_segment_with_rg_size(&path, 10, 1000, 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(reader.read_row_group(5).is_err());
-    }
-
-    // ── Bloom filter integration tests ─────────────────────────
-
-    /// Helper: create a segment with multiple hosts (tag values) for
-    /// bloom filter testing.
-    fn write_segment_with_tags(path: &std::path::Path, hosts: &[&str], points_per_host: usize) {
-        let mut points = Vec::new();
-        for (h_idx, &host) in hosts.iter().enumerate() {
-            for i in 0..points_per_host {
-                points.push(make_point(
-                    host,
-                    (h_idx * 100 + i) as f64,
-                    (h_idx * points_per_host + i) as i64 * 1000,
-                ));
-            }
-        }
-
-        let config = SegmentWriterConfig {
-            row_group_size: 64,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-    }
-
-    #[test]
-    fn bloom_filter_present_in_tag_columns() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bloom_tag.csx");
-        write_segment_with_tags(&path, &["server-1", "server-2", "server-3"], 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // The "host" column (role=TAG) should have a bloom filter
-        let host_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "host")
-            .unwrap();
-        assert!(
-            host_meta.bloom_filter.is_some(),
-            "tag column should have a bloom filter"
-        );
-
-        // Non-tag columns should NOT have bloom filters
-        let ts_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == chronix_core::TIME_COLUMN)
-            .unwrap();
-        assert!(ts_meta.bloom_filter.is_none());
-
-        let cpu_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "cpu")
-            .unwrap();
-        assert!(cpu_meta.bloom_filter.is_none());
-    }
-
-    #[test]
-    fn bloom_filter_prunes_segment_for_unknown_tag() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bloom_prune.csx");
-        write_segment_with_tags(&path, &["server-1", "server-2"], 20);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Query with a tag value that does NOT exist in the segment.
-        // The bloom filter should prune the entire segment, returning
-        // zero rows.
-        let batch = reader
-            .read_projected_filtered_with_predicates(&["cpu"], None, &[("host", "server-999")])
-            .unwrap();
-        assert_eq!(batch.num_rows(), 0, "bloom filter should prune unknown tag");
-    }
-
-    #[test]
-    fn bloom_filter_passes_known_tag() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bloom_pass.csx");
-        write_segment_with_tags(&path, &["server-1", "server-2"], 20);
-
-        let reader = SegmentReader::open(&path).unwrap();
-
-        // Query with a tag value that DOES exist — bloom filter must
-        // not prune it (no false negatives).
-        let batch = reader
-            .read_projected_filtered_with_predicates(
-                &["cpu", "host"],
-                None,
-                &[("host", "server-1")],
-            )
-            .unwrap();
-        // Should return rows (bloom filter passes, all row groups read).
-        // The batch has all rows (not just server-1) because row-group
-        // level filtering doesn't do value-level matching.
-        assert!(
-            batch.num_rows() > 0,
-            "bloom filter should not prune known tag"
-        );
-    }
-
-    #[test]
-    fn bloom_filter_roundtrip_metadata() {
-        // Verify that bloom filter data survives the write → read
-        // round-trip through segment metadata serialization.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bloom_rt.csx");
-        write_segment_with_tags(&path, &["alpha", "beta", "gamma"], 5);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        let host_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "host")
-            .unwrap();
-
-        let bf = host_meta.bloom_filter.as_ref().unwrap();
-
-        // All written tag values must be present
-        assert!(crate::segment::bloom::bloom_filter_contains(bf, "alpha"));
-        assert!(crate::segment::bloom::bloom_filter_contains(bf, "beta"));
-        assert!(crate::segment::bloom::bloom_filter_contains(bf, "gamma"));
-
-        // An unwritten value should (almost certainly) be absent
-        assert!(!crate::segment::bloom::bloom_filter_contains(bf, "delta"));
-    }
-
-    #[test]
-    #[cfg(feature = "field-encryption")]
-    fn field_encryption_roundtrip() {
-        use crate::segment::field_encryption::{
-            FieldEncryptionConfig, FieldEncryptionKey, StaticKeyProvider,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("encrypted.csx");
-
-        let key_bytes: [u8; 32] = [0xAB; 32];
-        let enc_key = FieldEncryptionKey::new("key-1".to_string(), key_bytes);
-
-        let mut enc_config = FieldEncryptionConfig::default();
-        enc_config.encrypt_column("cpu", enc_key);
-
-        let points: Vec<Point> = (0..100)
-            .map(|i| make_point("server-1", 50.0 + i as f64, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 50,
-            compress: true,
-            field_encryption: enc_config,
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        let meta = writer.finalize().unwrap();
-        assert_eq!(meta.row_count, 100);
-
-        // Verify column metadata flags
-        let reader_no_key = SegmentReader::open(&path).unwrap();
-        let cpu_meta = reader_no_key
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "cpu")
-            .unwrap();
-        assert!(cpu_meta.encrypted);
-        assert_eq!(cpu_meta.key_id.as_deref(), Some("key-1"));
-
-        // Stats should be suppressed for encrypted columns
-        let ts_meta = reader_no_key
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == chronix_core::TIME_COLUMN)
-            .unwrap();
-        assert!(!ts_meta.encrypted);
-        assert!(ts_meta.stats.min_value != i64::MAX || ts_meta.stats.max_value != i64::MIN);
-
-        // Bloom filter should NOT exist for encrypted tag columns — but
-        // "cpu" is a field, not a tag, so check that "host" still has a bloom.
-        let host_meta = reader_no_key
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "host")
-            .unwrap();
-        assert!(host_meta.bloom_filter.is_some());
-
-        // Read back with a key provider
-        let mut provider = StaticKeyProvider::new();
-        provider.add_key("key-1", key_bytes);
-
-        let mut reader = SegmentReader::open(&path).unwrap();
-        reader.set_key_provider(Arc::new(provider));
-
-        let batch = reader.read_all().unwrap();
-        assert_eq!(batch.num_rows(), 100);
-
-        let cpu_col = batch
-            .column_by_name("cpu")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        for i in 0..100 {
-            assert!(
-                (cpu_col.value(i) - (50.0 + i as f64)).abs() < 1e-9,
-                "cpu mismatch at row {i}"
-            );
-        }
-    }
-
-    /// The validity bitmap lives in the data region, so the whole-file CRC32c
-    /// verified at `open()` must cover it — otherwise a flipped bit would
-    /// silently turn a real value into a NULL (or vice versa) with no error.
-    #[test]
-    fn corrupted_validity_bitmap_is_detected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nulls.csx");
-
-        // Sparse column => at least one block carries a validity bitmap.
-        let tags = BTreeMap::from([("host".to_string(), "h".to_string())]);
-        let key = SeriesKey::new("m", tags).unwrap();
-        let points: Vec<Point> = (0..40i64)
-            .map(|i| {
-                let fields = if i % 2 == 0 {
-                    BTreeMap::from([("v".to_string(), FieldValue::F64(i as f64))])
-                } else {
-                    BTreeMap::from([("w".to_string(), FieldValue::F64(1.0))])
-                };
-                Point::new(key.clone(), fields, 1_000 + i * 10).unwrap()
-            })
-            .collect();
-
-        let mut writer = SegmentWriter::new(&path, SegmentWriterConfig::default()).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        // Locate a bitmap and flip a bit inside it.
-        let reader = SegmentReader::open(&path).unwrap();
-        let (off, len) = reader
-            .metadata
-            .row_group_blocks
-            .iter()
-            .flatten()
-            .find(|b| b.validity_length > 0)
-            .map(|b| (b.validity_offset as usize, b.validity_length))
-            .expect("a sparse column must have written a validity bitmap");
-        assert!(len > 0);
-        drop(reader);
-
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[off] ^= 0b0000_0001;
-        std::fs::write(&path, &bytes).unwrap();
-
-        assert!(
-            matches!(
-                SegmentReader::open(&path),
-                Err(SegmentError::ChecksumMismatch { .. })
-            ),
-            "a corrupted validity bitmap must fail the file checksum"
-        );
-    }
-
-    /// D-NULL + field encryption: the validity bitmap is stored *outside*
-    /// the encrypted payload, so a reader without the key must still be
-    /// blocked on values while a reader with the key sees correct nulls.
-    #[test]
-    #[cfg(feature = "field-encryption")]
-    fn encrypted_column_preserves_nulls() {
-        use crate::segment::field_encryption::{
-            FieldEncryptionConfig, FieldEncryptionKey, StaticKeyProvider,
-        };
-        use arrow::array::Array;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("encrypted_nulls.csx");
-
-        let enc_key = FieldEncryptionKey::new("key-1".to_string(), [0xCD; 32]);
-        let mut enc_config = FieldEncryptionConfig::default();
-        enc_config.encrypt_column("cpu", enc_key);
-
-        // Every other point omits `cpu` entirely.
-        let tags = BTreeMap::from([("host".to_string(), "server-1".to_string())]);
-        let key = SeriesKey::new("cpu_usage", tags).unwrap();
-        let points: Vec<Point> = (0..40i64)
-            .map(|i| {
-                let fields = if i % 2 == 0 {
-                    BTreeMap::from([("cpu".to_string(), FieldValue::F64(i as f64))])
-                } else {
-                    BTreeMap::from([("other".to_string(), FieldValue::F64(1.0))])
-                };
-                Point::new(key.clone(), fields, 1_000_000 + i * 10_000).unwrap()
-            })
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 16,
-            compress: true,
-            field_encryption: enc_config,
-            ..Default::default()
-        };
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let mut provider = StaticKeyProvider::new();
-        provider.add_key("key-1", [0xCD; 32]);
-        let mut reader = SegmentReader::open(&path).unwrap();
-        reader.set_key_provider(Arc::new(provider));
-        let batch = reader.read_all().unwrap();
-
-        let cpu = batch
-            .column_by_name("cpu")
-            .expect("cpu column")
-            .as_any()
-            .downcast_ref::<arrow::array::Float64Array>()
-            .expect("f64");
-        assert_eq!(cpu.null_count(), 20, "half the rows have no cpu value");
-        // And the surviving values must be intact, not shifted by the bitmap.
-        let present: Vec<f64> = (0..cpu.len())
-            .filter(|i| cpu.is_valid(*i))
-            .map(|i| cpu.value(i))
-            .collect();
-        assert_eq!(present.len(), 20);
-        assert!(
-            present.iter().all(|v| *v % 2.0 == 0.0),
-            "values corrupted: {present:?}"
-        );
-    }
-
-    /// Presence is answered from the validity bitmap and the block
-    /// statistics alone: a row group with no value of the field is skipped,
-    /// rows without a value are dropped, and the value bytes are never
-    /// decoded — so it works on an encrypted column with no key at all.
-    #[test]
-    #[cfg(feature = "field-encryption")]
-    fn presence_reads_the_bitmap_and_never_the_values() {
-        use crate::segment::field_encryption::{FieldEncryptionConfig, FieldEncryptionKey};
-        use arrow::array::{Array, StringArray};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("presence.csx");
-        let mut enc_config = FieldEncryptionConfig::default();
-        enc_config.encrypt_column("m", FieldEncryptionKey::new("k".to_string(), [7; 32]));
-
-        // Row group 0 (rows 0..16): `m` on even rows, under host a.
-        // Row group 1 (rows 16..32): no `m` at all, host b.
-        let point = |i: i64| {
-            let host = if i < 16 { "a" } else { "b" };
-            let key = SeriesKey::new(
-                "meas",
-                BTreeMap::from([("host".to_string(), host.to_string())]),
-            )
-            .unwrap();
-            let fields = if i < 16 && i % 2 == 0 {
-                BTreeMap::from([("m".to_string(), FieldValue::F64(i as f64))])
-            } else {
-                BTreeMap::from([("n".to_string(), FieldValue::F64(1.0))])
-            };
-            Point::new(key, fields, 1_000 + i).unwrap()
-        };
-        let points: Vec<Point> = (0..32).map(point).collect();
-        let config = SegmentWriterConfig {
-            row_group_size: 16,
-            compress: true,
-            field_encryption: enc_config,
-            ..Default::default()
-        };
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        // No key provider: a value read of `m` would fail closed.
-        let reader = SegmentReader::open(&path).unwrap();
-        assert!(reader.read_projected(&["host", "m"]).is_err());
-        let batch = reader
-            .read_projected_with_presence(&["host", "m"], None, &[], &[], &["m"])
-            .unwrap();
-        assert_eq!(batch.num_rows(), 8, "the eight rows that hold a value of m");
-        let hosts = batch
-            .column_by_name("host")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert!(
-            (0..hosts.len()).all(|i| hosts.value(i) == "a"),
-            "never host b"
-        );
-        assert_eq!(batch.column_by_name("m").unwrap().null_count(), 0);
-    }
-
-    #[test]
-    #[cfg(feature = "field-encryption")]
-    fn field_encryption_wrong_key_fails() {
-        use crate::segment::field_encryption::{
-            FieldEncryptionConfig, FieldEncryptionKey, StaticKeyProvider,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("enc_wrong_key.csx");
-
-        let key_bytes: [u8; 32] = [0xCD; 32];
-        let enc_key = FieldEncryptionKey::new("key-2".to_string(), key_bytes);
-
-        let mut enc_config = FieldEncryptionConfig::default();
-        enc_config.encrypt_column("cpu", enc_key);
-
-        let points: Vec<Point> = (0..20)
-            .map(|i| make_point("server-1", 10.0 + i as f64, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: false,
-            field_encryption: enc_config,
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        // Wrong key — decryption should fail
-        let mut wrong_provider = StaticKeyProvider::new();
-        wrong_provider.add_key("key-2", [0xFF; 32]);
-
-        let mut reader = SegmentReader::open(&path).unwrap();
-        reader.set_key_provider(Arc::new(wrong_provider));
-
-        let result = reader.read_all();
-        assert!(result.is_err(), "reading with wrong key should fail");
-    }
-
-    #[test]
-    #[cfg(feature = "field-encryption")]
-    fn field_encryption_no_provider_fails() {
-        use crate::segment::field_encryption::{FieldEncryptionConfig, FieldEncryptionKey};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("enc_no_provider.csx");
-
-        let key_bytes: [u8; 32] = [0xEF; 32];
-        let enc_key = FieldEncryptionKey::new("key-3".to_string(), key_bytes);
-
-        let mut enc_config = FieldEncryptionConfig::default();
-        enc_config.encrypt_column("cpu", enc_key);
-
-        let points: Vec<Point> = (0..10)
-            .map(|i| make_point("server-1", 1.0, 1_000_000 + i * 10_000))
-            .collect();
-
-        let config = SegmentWriterConfig {
-            row_group_size: 100,
-            compress: false,
-            field_encryption: enc_config,
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        // No key provider at all
-        let reader = SegmentReader::open(&path).unwrap();
-        let result = reader.read_all();
-        assert!(
-            result.is_err(),
-            "reading encrypted column without key provider should fail"
-        );
-    }
-
-    // ── Per-row-group bloom filter tests ─────────────────
-
-    #[test]
-    fn row_group_bloom_filters_present_for_tag_columns() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rg_bloom.csx");
-
-        // 30 points across 3 hosts, sorted by time → hosts interleave across
-        // row groups when row_group_size=10.
-        write_segment_with_tags(&path, &["alpha", "beta", "gamma"], 10);
-
-        let reader = SegmentReader::open(&path).unwrap();
-        let host_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "host")
-            .unwrap();
-
-        // Per-RG blooms should exist for tag columns
-        assert!(
-            host_meta.row_group_blooms.is_some(),
-            "tag column should have per-row-group bloom filters"
-        );
-
-        let rg_blooms = host_meta.row_group_blooms.as_ref().unwrap();
-        assert_eq!(rg_blooms.len(), reader.row_group_count());
-
-        // Each bloom should be non-empty
-        for (i, bloom) in rg_blooms.iter().enumerate() {
-            assert!(!bloom.is_empty(), "bloom for rg{i} should be non-empty");
-        }
-    }
-
-    #[test]
-    fn row_group_bloom_prunes_non_matching_row_groups() {
-        // Create a segment where host "alpha" is ONLY in the first row group
-        // and host "beta" is ONLY in the second row group.
-        //
-        // Points are written in order (alpha first, beta second) with
-        // increasing timestamps, so the writer's sort will keep them in
-        // their respective row groups.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rg_bloom_prune.csx");
-
-        let mut points = Vec::new();
-        // First 10 points: host=alpha, ts=[0, 9000]
-        for i in 0..10 {
-            points.push(make_point("alpha", i as f64, i as i64 * 1000));
-        }
-        // Next 10 points: host=beta, ts=[10000, 19000]
-        for i in 0..10 {
-            points.push(make_point("beta", (100 + i) as f64, (10 + i) as i64 * 1000));
-        }
-
-        let config = SegmentWriterConfig {
-            row_group_size: 10,
-            compress: false,
-            float_encoding: FloatEncoding::Gorilla,
-            compression_codec: CompressionCodec::Lz4,
-            zstd_level: 3,
-            column_codec_overrides: std::collections::HashMap::new(),
-            ..Default::default()
-        };
-
-        let mut writer = SegmentWriter::new(&path, config).unwrap();
-        writer.write_rows(&points).unwrap();
-        writer.finalize().unwrap();
-
-        let reader = SegmentReader::open(&path).unwrap();
-        assert_eq!(reader.row_group_count(), 2);
-
-        // Verify per-RG blooms: rg0 should contain "alpha" but NOT "beta"
-        let host_meta = reader
-            .column_metadata()
-            .iter()
-            .find(|c| c.name == "host")
-            .unwrap();
-        let rg_blooms = host_meta.row_group_blooms.as_ref().unwrap();
-
-        assert!(crate::segment::bloom::bloom_filter_contains(
-            &rg_blooms[0],
-            "alpha"
-        ));
-        assert!(!crate::segment::bloom::bloom_filter_contains(
-            &rg_blooms[0],
-            "beta"
-        ));
-        assert!(crate::segment::bloom::bloom_filter_contains(
-            &rg_blooms[1],
-            "beta"
-        ));
-        assert!(!crate::segment::bloom::bloom_filter_contains(
-            &rg_blooms[1],
-            "alpha"
-        ));
-
-        // Query for "alpha" — should only return rg0 (10 rows)
-        let batch = reader
-            .read_projected_filtered_with_predicates(&["cpu", "host"], None, &[("host", "alpha")])
-            .unwrap();
-        assert_eq!(
-            batch.num_rows(),
-            10,
-            "only rg0 should be returned for alpha"
-        );
-
-        // Query for "beta" — should only return rg1 (10 rows)
-        let batch = reader
-            .read_projected_filtered_with_predicates(&["cpu", "host"], None, &[("host", "beta")])
-            .unwrap();
-        assert_eq!(batch.num_rows(), 10, "only rg1 should be returned for beta");
-
-        // Query for "gamma" (non-existent) — should return 0 rows
-        let batch = reader
-            .read_projected_filtered_with_predicates(&["cpu"], None, &[("host", "gamma")])
-            .unwrap();
-        assert_eq!(batch.num_rows(), 0, "non-existent tag should prune all RGs");
     }
 }

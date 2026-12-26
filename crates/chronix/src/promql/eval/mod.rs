@@ -10,19 +10,21 @@ mod aggregation;
 mod binary;
 mod extended;
 pub(crate) mod function;
+mod rate;
 mod selector;
+mod value;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use regex::Regex;
 
-use crate::promql::ast::{
-    DurationExpr, Expr, LabelMatcher, MatchOp, PromQLValue, Sample, Series, UnaryOp,
-};
-use arrow::record_batch::RecordBatch;
+use crate::promql::ast::{DurationExpr, Expr, LabelMatcher, MatchOp, PromQLValue, Series, UnaryOp};
 
 use crate::Chronix;
+use crate::promql::metric::MetricRef;
+use selector::{RangeWindow, SeriesSamples};
+use value::Value;
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -99,16 +101,12 @@ impl CompiledMatcher {
     }
 }
 
-/// Compile post-filters from matchers that aren't simple equality (which
-/// are pushed down into the Chronix query engine).
-pub(crate) fn compile_post_filters(
-    matchers: &[LabelMatcher],
-) -> Result<Vec<CompiledMatcher>, EvalError> {
-    matchers
-        .iter()
-        .filter(|m| m.name != "__name__" && m.op != MatchOp::Equal)
-        .map(CompiledMatcher::compile)
-        .collect()
+/// Whether the storage scan can apply this matcher.
+///
+/// Equality with the empty string is a question about absence — the label is
+/// not there — which a tag filter cannot ask.
+pub(crate) fn is_pushed_down(m: &LabelMatcher) -> bool {
+    m.op == MatchOp::Equal && !m.value.is_empty()
 }
 
 /// Every matcher of a selector except `__name__`, compiled so a label set can
@@ -155,31 +153,24 @@ pub fn label_set_matches(compiled: &[CompiledMatcher], labels: &[(String, String
 
 // ── Core types ─────────────────────────────────────────────────────────
 
-/// Identifies one raw selector fetch: a measurement, the equality tag
-/// filters pushed into the scan, and the window actually read.
+/// What a selector reads: one metric's matching series over a span of time.
 ///
-/// A range query evaluates the same selector once per step over the *same*
-/// widened window, so this is what makes the fetch happen once instead of
-/// once per step.
+/// A range query evaluates the same selector once per step over the same
+/// widened span, so the key is the same at every step.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ScanKey {
-    pub(crate) measurement: String,
-    pub(crate) tags: Vec<(String, String)>,
+pub(crate) struct SelectorKey {
+    pub(crate) target: MetricRef,
+    pub(crate) matchers: Vec<LabelMatcher>,
     pub(crate) start: i64,
     pub(crate) end: i64,
 }
 
-/// Distinct selector windows an evaluator will hold batches for.
+/// How many selectors an evaluator keeps the series of.
 ///
-/// The cache trades memory for reads: each entry holds one selector's whole
-/// query window, which `execute_stream` already bounds by
-/// `max_query_result_bytes`, so the cap is what bounds the *number* of such
-/// windows alive at once. Eight covers every query shape anybody writes by
-/// hand — a panel expression has one to three selectors — and a query with
-/// more simply stops caching and re-reads, which is what the code did before
-/// the cache existed. Growing instead would turn a pathological query into an
-/// out-of-memory condition, which is a worse failure than a slow one.
-const SCAN_CACHE_CAPACITY: usize = 8;
+/// Each entry holds a selector's whole span, which `max_query_result_bytes`
+/// bounds; this bounds how many. An expression with more selectors reads the
+/// others again at each step.
+const SELECTED_CAPACITY: usize = 8;
 
 /// How much storage work one evaluator actually did.
 ///
@@ -196,9 +187,9 @@ pub struct ScanStats {
 
 /// PromQL evaluator backed by a Chronix database.
 ///
-/// One evaluator serves one query. Both caches are therefore query-scoped:
-/// they are what make a range query read its window once rather than once per
-/// step, and they are dropped with the query.
+/// It can answer any number of queries. What a selector read is kept for one
+/// query, so a range query reads its window once rather than once per step and
+/// the next query sees what was written since.
 pub struct PromQLEvaluator {
     pub(crate) db: Arc<Chronix>,
     /// Namespace every selector is scoped to, if any.
@@ -211,8 +202,8 @@ pub struct PromQLEvaluator {
     /// Compiled regexes used by `label_replace()`, so a range query does not
     /// recompile the same pattern at every step.
     pub(crate) regex_cache: std::cell::RefCell<HashMap<String, regex::Regex>>,
-    /// Raw scan results keyed by the window they cover.
-    pub(crate) scan_cache: std::cell::RefCell<HashMap<ScanKey, Arc<Vec<RecordBatch>>>>,
+    /// The series each selector read in this query.
+    pub(crate) selected: std::cell::RefCell<HashMap<SelectorKey, Arc<Vec<Series>>>>,
     pub(crate) scan_stats: std::cell::Cell<ScanStats>,
 }
 
@@ -244,7 +235,7 @@ pub struct QueryParams {
     /// Widening the window without caching it is strictly worse than not
     /// widening it — it turns O(steps) narrow scans into O(steps) *full-range*
     /// scans — so the two fields are only meaningful together with the
-    /// evaluator's scan cache.
+    /// evaluator's cache.
     pub range_fetch_start: Option<i64>,
     /// End of the prefetch window (inclusive), set by `range_query()`.
     pub range_fetch_end: Option<i64>,
@@ -352,7 +343,7 @@ impl PromQLEvaluator {
             db,
             namespace: None,
             regex_cache: std::cell::RefCell::new(HashMap::new()),
-            scan_cache: std::cell::RefCell::new(HashMap::new()),
+            selected: std::cell::RefCell::new(HashMap::new()),
             scan_stats: std::cell::Cell::new(ScanStats::default()),
         }
     }
@@ -379,6 +370,17 @@ impl PromQLEvaluator {
         expr: &Expr,
         params: &QueryParams,
     ) -> Result<PromQLValue, EvalError> {
+        self.selected.borrow_mut().clear();
+        self.instant(expr, params)
+    }
+
+    /// [`instant_query`](Self::instant_query) as a part of a query whose
+    /// selectors may have been read already.
+    pub(crate) fn instant(
+        &self,
+        expr: &Expr,
+        params: &QueryParams,
+    ) -> Result<PromQLValue, EvalError> {
         // `step()` and `range()` are 0 s for an instant query.
         let expr = resolve_durations(expr, 0.0, 0.0)?;
         self.eval(&expr, params)
@@ -388,9 +390,20 @@ impl PromQLEvaluator {
     ///
     /// Sets `range_fetch_start`/`range_fetch_end` on each step's
     /// `QueryParams`, so a selector reads `[start - lookback_delta, end]`
-    /// once and every later step is served from the evaluator's scan cache:
+    /// once and every later step is served from the evaluator's cache:
     /// O(1) scans rather than O(steps).
     pub fn range_query(&self, expr: &Expr, params: &QueryParams) -> Result<PromQLValue, EvalError> {
+        self.selected.borrow_mut().clear();
+        self.range(expr, params)
+    }
+
+    /// [`range_query`](Self::range_query) as a part of a query whose
+    /// selectors may have been read already.
+    pub(crate) fn range(
+        &self,
+        expr: &Expr,
+        params: &QueryParams,
+    ) -> Result<PromQLValue, EvalError> {
         let start = params
             .start
             .ok_or_else(|| EvalError("range query requires start".into()))?;
@@ -423,7 +436,7 @@ impl PromQLEvaluator {
         }
 
         // Collect results at each step
-        let mut series_map: BTreeMap<Vec<(String, String)>, Vec<Sample>> = BTreeMap::new();
+        let mut series_map: BTreeMap<Vec<(String, String)>, SeriesSamples> = BTreeMap::new();
         let max_series = params.max_series;
         let max_memory = params.max_memory_bytes;
         // Track estimated bytes to bound memory usage.
@@ -453,9 +466,18 @@ impl PromQLEvaluator {
                 max_points: params.max_points,
                 deadline: params.deadline,
             };
-            let result = self.eval(expr, &step_params)?;
-            if let PromQLValue::Vector(series_list) = result {
-                for series in series_list {
+            let at_step = match self.eval(expr, &step_params)? {
+                PromQLValue::Vector(series) => series,
+                PromQLValue::Scalar(value) => vec![Value::Float(value).into_series(vec![], t)],
+                PromQLValue::Matrix(_) | PromQLValue::String(_) => {
+                    return Err(EvalError(
+                        "a range query needs an expression that is an instant vector or a scalar"
+                            .into(),
+                    ));
+                }
+            };
+            {
+                for series in at_step {
                     if max_series > 0
                         && !series_map.contains_key(&series.labels)
                         && series_map.len() >= max_series
@@ -464,26 +486,13 @@ impl PromQLEvaluator {
                             "query exceeded maximum series limit ({max_series})"
                         )));
                     }
-                    for sample in &series.samples {
-                        // The step timestamp, not the sample's own. A range
-                        // query returns one point per step per series; a bare
-                        // selector otherwise reports raw scrape times, so the
-                        // matrix is not step-aligned and two steps that see
-                        // the same newest sample emit it twice — a duplicate
-                        // timestamp, which the HTTP API forbids and Grafana
-                        // renders as a flat spot. The selector keeps the
-                        // original timestamp internally so `timestamp()` can
-                        // still read it; this is where it stops mattering.
-                        series_map
-                            .entry(series.labels.clone())
-                            .or_default()
-                            .push(Sample {
-                                timestamp: t,
-                                value: sample.value,
-                            });
-                        // Each Sample is 16 bytes (i64 + f64).
-                        estimated_bytes += std::mem::size_of::<Sample>();
-                    }
+                    // The step timestamp, not the sample's own: a selector
+                    // reports the scrape time, and two steps that see the same
+                    // newest sample would emit one timestamp twice.
+                    estimated_bytes += series_map
+                        .entry(series.labels.clone())
+                        .or_default()
+                        .push_at(t, &series);
                     // Reject if accumulated memory exceeds budget.
                     if max_memory > 0 && estimated_bytes > max_memory {
                         return Err(EvalError(format!(
@@ -507,7 +516,7 @@ impl PromQLEvaluator {
 
         let matrix: Vec<Series> = series_map
             .into_iter()
-            .map(|(labels, samples)| Series::floats(labels, samples))
+            .map(|(labels, samples)| samples.all(labels))
             .collect();
 
         Ok(PromQLValue::Matrix(matrix))
@@ -546,6 +555,9 @@ impl PromQLEvaluator {
                                     s.labels.retain(|(k, _)| k != "__name__");
                                     for sample in &mut s.samples {
                                         sample.value = -sample.value;
+                                    }
+                                    for sample in &mut s.histograms {
+                                        sample.histogram.scale(-1.0);
                                     }
                                     s
                                 })
@@ -593,7 +605,9 @@ impl PromQLEvaluator {
                 step,
                 offset,
                 at,
-            } => self.eval_subquery(inner, range, step.as_ref(), offset.as_ref(), *at, params),
+            } => self
+                .eval_subquery(inner, range, step.as_ref(), offset.as_ref(), *at, params)
+                .map(|window| PromQLValue::Matrix(window.series)),
         }
     }
 
@@ -610,7 +624,7 @@ impl PromQLEvaluator {
         offset: Option<&DurationExpr>,
         at: Option<crate::promql::ast::AtModifier>,
         params: &QueryParams,
-    ) -> Result<PromQLValue, EvalError> {
+    ) -> Result<RangeWindow, EvalError> {
         let eval_time = match at {
             None => params.time,
             Some(at) => at.resolve(
@@ -646,7 +660,9 @@ impl PromQLEvaluator {
         // work at all for a subquery.
         let (prefetch_start, prefetch_end) =
             match (params.range_fetch_start, params.range_fetch_end) {
-                (Some(rs), Some(re)) => (
+                // Pinned with `@`, the window is the same at every step and
+                // need not lie inside the outer query's.
+                (Some(rs), Some(re)) if at.is_none() => (
                     rs.saturating_sub(range_ns).saturating_sub(offset_ns),
                     re.saturating_sub(offset_ns),
                 ),
@@ -657,7 +673,7 @@ impl PromQLEvaluator {
             };
 
         // Collect results at each step within the subquery window
-        let mut series_map: BTreeMap<Vec<(String, String)>, Vec<Sample>> = BTreeMap::new();
+        let mut series_map: BTreeMap<Vec<(String, String)>, SeriesSamples> = BTreeMap::new();
 
         // The grid is aligned to absolute multiples of the step, not to the
         // evaluation time. Prometheus does the same, and the reason is that a
@@ -730,24 +746,13 @@ impl PromQLEvaluator {
             let result = self.eval(inner, &step_params)?;
             if let PromQLValue::Vector(series_list) = result {
                 for series in series_list {
-                    for sample in &series.samples {
-                        // The **step** timestamp, not the sample's own. The
-                        // inner expression was evaluated *at* `t`, so that is
-                        // the instant its result belongs to; an instant vector
-                        // otherwise reports the raw scrape time, and adjacent
-                        // steps that see the same newest sample then emit the
-                        // same timestamp twice. A range vector with duplicate
-                        // timestamps is not one: `irate` reads `dt == 0` from
-                        // it, and the matrix handed to a client is neither
-                        // step-aligned nor strictly increasing.
-                        series_map
-                            .entry(series.labels.clone())
-                            .or_default()
-                            .push(Sample {
-                                timestamp: t,
-                                value: sample.value,
-                            });
-                    }
+                    // The **step** timestamp, for the reason given in
+                    // `range_query`: a range vector with duplicate timestamps
+                    // is not one, and `irate` would divide by zero.
+                    series_map
+                        .entry(series.labels.clone())
+                        .or_default()
+                        .push_at(t, &series);
                 }
             }
             let Some(next) = t.checked_add(step_ns) else {
@@ -756,12 +761,48 @@ impl PromQLEvaluator {
             t = next;
         }
 
-        let matrix: Vec<Series> = series_map
-            .into_iter()
-            .map(|(labels, samples)| Series::floats(labels, samples))
-            .collect();
+        Ok(RangeWindow {
+            series: series_map
+                .into_iter()
+                .map(|(labels, samples)| samples.all(labels))
+                .collect(),
+            range_start: window_start,
+            range_end: window_end,
+            range_secs: range.as_secs(),
+        })
+    }
 
-        Ok(PromQLValue::Matrix(matrix))
+    /// Evaluate a range-vector argument, keeping the bounds it was read over.
+    ///
+    /// They are what `rate` and its kin extrapolate to, and `@` and `offset`
+    /// move them away from the evaluation time.
+    pub(crate) fn eval_window(
+        &self,
+        func: &str,
+        args: &[Expr],
+        params: &QueryParams,
+    ) -> Result<RangeWindow, EvalError> {
+        let [arg] = args else {
+            return Err(EvalError(format!("{func}() requires exactly 1 argument")));
+        };
+        match arg {
+            Expr::Paren(inner) => {
+                self.eval_window(func, std::slice::from_ref(inner.as_ref()), params)
+            }
+            Expr::MatrixSelector {
+                vector,
+                range,
+                modifier: None,
+            } => self.read_range(vector, range, None, params),
+            Expr::Subquery {
+                expr,
+                range,
+                step,
+                offset,
+                at,
+            } => self.eval_subquery(expr, range, step.as_ref(), offset.as_ref(), *at, params),
+            _ => Err(EvalError(format!("{func}() requires a range vector"))),
+        }
     }
 }
 
@@ -903,6 +944,42 @@ mod deadline_tests {
     /// The deadline is carried by the evaluation itself: dropping the
     /// `JoinHandle` of a `spawn_blocking` task cancels nothing, so a timeout
     /// around it would answer the client and leave the scan running.
+    #[test]
+    fn a_second_query_sees_what_was_written_after_the_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(crate::Chronix::open_small(tmp.path()).expect("open"));
+        let t = 1_700_000_000_000_000_000i64;
+        let write = |value: f64| {
+            let key = chronix_core::SeriesKey::new("cpu", crate::tags! { "host" => "a" });
+            let fields = crate::fields! { "value" => value };
+            let point = chronix_core::Point::new(key.expect("key"), fields, t).expect("point");
+            db.insert(&point).expect("insert");
+        };
+        let expr = crate::promql::parse("cpu").expect("parse");
+        let evaluator = PromQLEvaluator::new(Arc::clone(&db));
+        let params = QueryParams {
+            time: t,
+            start: Some(t),
+            end: Some(t),
+            step: Some(1),
+            ..Default::default()
+        };
+        for value in [1.0, 2.0] {
+            write(value);
+            for answer in [
+                evaluator.instant_query(&expr, &params),
+                evaluator.range_query(&expr, &params),
+            ] {
+                let (crate::promql::PromQLValue::Vector(series)
+                | crate::promql::PromQLValue::Matrix(series)) = answer.expect("answer")
+                else {
+                    panic!("not a set of series");
+                };
+                assert_eq!(series[0].samples[0].value, value);
+            }
+        }
+    }
+
     #[test]
     fn an_expired_deadline_stops_a_range_query_before_its_first_step() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -213,38 +213,47 @@ impl HoltWintersModel {
         sse / (values.len() - period) as f64
     }
 
+    /// Starting state from the first two seasons: the level at the *end* of
+    /// the first season, the trend per step, and the first season with that
+    /// trend taken out.
     fn initialize(values: &[f64], period: usize, multiplicative: bool) -> (f64, f64, Vec<f64>) {
-        // Level: average of first season
-        let level: f64 = values[..period].iter().sum::<f64>() / period as f64;
-
-        // Trend: average of first differences between seasons
+        let m = period as f64;
+        let first = &values[..period];
+        let mean = first.iter().sum::<f64>() / m;
         let trend = if values.len() >= 2 * period {
-            let mut sum = 0.0;
-            for i in 0..period {
-                sum += (values[period + i] - values[i]) / period as f64;
-            }
-            sum / period as f64
+            let next = &values[period..2 * period];
+            let step: f64 = next.iter().zip(first).map(|(b, a)| b - a).sum();
+            step / (m * m)
         } else {
             0.0
         };
 
-        // Seasonal: deviation from level in first season
-        let seasonal: Vec<f64> = if multiplicative {
-            values[..period]
-                .iter()
-                .map(|&v| safe_div(v, level))
-                .collect()
-        } else {
-            values[..period].iter().map(|&v| v - level).collect()
-        };
+        // The season's mean sits at its midpoint, not at its first sample.
+        let half = (m - 1.0) / 2.0;
+        let seasonal = first
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let line = mean + trend * (i as f64 - half);
+                if multiplicative {
+                    safe_div(v, line)
+                } else {
+                    v - line
+                }
+            })
+            .collect();
 
-        (level, trend, seasonal)
+        (mean + trend * half, trend, seasonal)
     }
 }
 
 /// `Var[e_h] / sigma^2` for additive Holt-Winters:
 /// `1 + sum_{j=1..h-1} psi_j^2` with
-/// `psi_j = alpha(1 + beta*j) + gamma*1[j mod m == 0]`.
+/// `psi_j = alpha(1 + beta*j) + gamma(1 - alpha)*1[j mod m == 0]`.
+///
+/// The seasonal update is taken against the *new* level, which has already
+/// absorbed `alpha` of the innovation, so the season receives
+/// `gamma(1 - alpha)` of it.
 ///
 /// Exactly `1.0` at `h = 1`.
 #[must_use]
@@ -260,7 +269,7 @@ pub fn holt_winters_variance_factor(
     for j in 1..h {
         let mut psi = alpha * (1.0 + beta * j as f64);
         if j % m == 0 {
-            psi += gamma;
+            psi += gamma * (1.0 - alpha);
         }
         acc += psi * psi;
     }
@@ -409,18 +418,13 @@ impl ForecastModel for HoltWintersModel {
             // class-1 (linear) model, so
             //
             //   Var[e_h] = sigma^2 * (1 + sum_{j=1..h-1} psi_j^2)
-            //   psi_j    = alpha * (1 + beta * j) + gamma * 1[j mod m == 0]
+            //   psi_j    = alpha * (1 + beta * j) + gamma * (1 - alpha) * 1[j mod m == 0]
             //
             // The psi-weights are *not* cumulative: each is the coefficient
-            // of a single innovation in the MA(inf) expansion. Summing them
-            // into a running total inflated the h = m factor for hourly data
-            // with a daily cycle from 3.45 to 42.4 (alpha = 0.3, beta = 0.1,
-            // m = 24) — an interval an order of magnitude too wide.
+            // of a single innovation in the MA(inf) expansion.
             //
             // gamma is the *fitted* value read back from the params, not the
-            // optional configured one: `self.gamma` is `None` whenever the
-            // caller let the model choose, which silently dropped the
-            // seasonal term from every auto-fitted model.
+            // optional configured one, which is `None` for an auto-fitted model.
             let var_sum = holt_winters_variance_factor(*alpha, *beta, *gamma, *period, h);
             let width = z * residual_std * var_sum.sqrt();
             values.push(forecast);
@@ -522,7 +526,10 @@ mod tests {
     /// 1 + 0.09*(23 + 0.2*276 + 0.01*4324) = 11.9296, sqrt = 3.4539253...
     #[test]
     fn hw_interval_matches_hyndman_psi_weights() {
-        let (ts, vals) = seasonal_data(120, 24);
+        let (ts, mut vals) = seasonal_data(120, 24);
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v += (i * 5 % 7) as f64;
+        }
         let mut model = HoltWintersModel::new(Some(0.3), Some(0.1), Some(0.2), Some(24), false);
         model.fit(&ts, &vals).unwrap();
         let ModelParams::HoltWinters { residual_std, .. } = model.params() else {
@@ -554,24 +561,34 @@ mod tests {
         );
     }
 
-    /// The seasonal term must come from the *fitted* gamma, so an
-    /// auto-fitted model (constructed with `gamma = None`) still widens at
-    /// the seasonal boundary.
+    /// The variance factor is the sum of squared responses to one innovation,
+    /// and the model's own recursion is what defines that response: feed two
+    /// copies of a fitted model observations that differ by one unit and the
+    /// forecasts differ by exactly `psi_j`.
     #[test]
-    fn hw_variance_factor_uses_fitted_gamma_at_seasonal_boundary() {
-        // Closed form at h = m + 1 = 5 with m = 4: psi_4 = alpha(1+4beta)+gamma.
-        let f = holt_winters_variance_factor(0.5, 0.1, 0.3, 4, 5);
+    fn hw_variance_factor_is_the_impulse_response_of_the_recursion() {
+        let (alpha, beta, gamma, period) = (0.5, 0.1, 0.3, 4);
+        let (ts, vals) = seasonal_data(40, period);
+        let after = |observed: f64| {
+            let mut m =
+                HoltWintersModel::new(Some(alpha), Some(beta), Some(gamma), Some(period), false);
+            m.fit(&ts, &vals).unwrap();
+            m.update(40_000_000_000, observed).unwrap();
+            m.predict(9).unwrap()
+        };
+        let (fa, fb) = (after(70.0), after(71.0));
+
         let mut expected = 1.0;
-        for j in 1..5 {
-            let mut psi = 0.5 * (1.0 + 0.1 * j as f64);
-            if j % 4 == 0 {
-                psi += 0.3;
+        for h in 1..=10 {
+            let factor = holt_winters_variance_factor(alpha, beta, gamma, period, h);
+            assert!(
+                (factor - expected).abs() < 1e-9,
+                "h={h}: {factor} != {expected}"
+            );
+            if h <= 9 {
+                expected += (fb.values[h - 1] - fa.values[h - 1]).powi(2);
             }
-            expected += psi * psi;
         }
-        assert!((f - expected).abs() < 1e-12);
-        // gamma actually moved the answer.
-        assert!((f - holt_winters_variance_factor(0.5, 0.1, 0.0, 4, 5)).abs() > 0.1);
     }
 
     #[test]
@@ -681,8 +698,7 @@ mod tests {
         let result = model.predict(period).unwrap();
         assert_eq!(result.values.len(), period);
         // The third forecast (index 2) should be negative, matching the
-        // negative seasonal pattern. With the old `.max(1e-10)` bug, all
-        // values would be positive.
+        // negative seasonal pattern.
         assert!(
             result.values[2] < 0.0,
             "Expected negative forecast at seasonal index 2, got {}",

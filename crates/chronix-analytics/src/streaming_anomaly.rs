@@ -129,7 +129,10 @@ impl SeriesState {
                 ))
             }
             DetectorType::DynamicThreshold => {
-                Box::new(DynamicThresholdDetector::new(Some(100), Some(config.threshold)))
+                Box::new(DynamicThresholdDetector::new(
+                    Some(100.min(config.min_fit_points)),
+                    Some(config.threshold),
+                ))
             }
             DetectorType::Cusum => {
                 Box::new(CusumDetector::new(None, None))
@@ -299,11 +302,13 @@ impl StreamingAnomalyEngine {
                         error = %e,
                         "Failed to fit anomaly detector"
                     );
-                    return None;
                 }
             }
         }
 
+        // A failed fit leaves the previous one in force, and the point still
+        // counts towards the next attempt.
+        //
         // Accumulate the current point AFTER fitting so that
         // the detector is trained on strictly historical data. The point
         // is available for future refit cycles but does NOT participate
@@ -491,6 +496,37 @@ mod tests {
         assert!(result.is_some());
         let scored = result.unwrap();
         assert!(scored.score.is_anomaly);
+    }
+
+    /// Every built-in detector starts at `min_fit_points`, or as soon after
+    /// as it has the data it needs.
+    #[test]
+    fn every_detector_type_starts() {
+        for (kind, min_fit_points) in [
+            (DetectorType::ZScore, 30),
+            (DetectorType::ModifiedZScore, 30),
+            (DetectorType::Iqr, 30),
+            (DetectorType::MovingAverageResidual, 30),
+            (DetectorType::DynamicThreshold, 30),
+            (DetectorType::DynamicThreshold, 200),
+            (DetectorType::Cusum, 30),
+            (DetectorType::Cusum, 5),
+        ] {
+            let engine = StreamingAnomalyEngine::new();
+            engine
+                .enable(
+                    StreamingAnomalyConfig::new("cpu", kind.clone(), 3.0)
+                        .with_min_fit_points(min_fit_points),
+                )
+                .unwrap();
+            let started = (0..300).position(|i| {
+                let value = 50.0 + f64::from((i * 7) % 11);
+                engine
+                    .process_write("cpu", &make_tags("a"), &make_fields(value), i64::from(i))
+                    .is_some()
+            });
+            assert_eq!(started, Some(min_fit_points.max(10)), "{kind:?}");
+        }
     }
 
     #[test]

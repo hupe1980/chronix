@@ -134,31 +134,37 @@ fn to_response(result: chronix::chronix_streaming::signal::SqlResult) -> Trigger
 )]
 pub async fn trigger_sql_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(req): Json<TriggerSqlRequest>,
 ) -> Result<Json<TriggerResponse>, ServerError> {
     let pipeline = pipeline(&state)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
     let result = pipeline
         .execute_signal_sql_scoped(&req.query, scope.as_deref())
         .map_err(|e| ServerError::BadRequest(e.to_string()))?;
 
-    // A trigger sends data somewhere — a webhook, a log, a metric — so
-    // creating one is a data-egress decision, and `TriggerCreate` was a
-    // category nothing produced.
-    //
-    // Only a `CREATE`: this endpoint runs one statement of the DSL, and a
-    // `SHOW TRIGGERS` through it is a read.
-    if let chronix::chronix_streaming::signal::SqlResult::Created(ref name) = result {
+    // A trigger sends data somewhere, and removing one is how an alert stops
+    // firing: every statement that changes one is recorded.
+    use chronix::chronix_streaming::signal::SqlResult;
+    use chronix_security::audit::AuditAction;
+    let change = match &result {
+        SqlResult::Created(name) => Some((AuditAction::TriggerCreate, name, "create")),
+        SqlResult::Altered(name) => Some((AuditAction::TriggerCreate, name, "alter")),
+        SqlResult::Dropped(name) => Some((AuditAction::TriggerDrop, name, "drop")),
+        SqlResult::Triggers(_) => None,
+    };
+    if let Some((action, name, statement)) = change {
         crate::audit::record(
             &state,
-            &crate::audit::principal_of(&req_extensions),
-            chronix_security::audit::AuditAction::TriggerCreate,
+            caller.principal(),
+            action,
             name.clone(),
             chronix_security::audit::AuditDecision::Allow,
-            &[("namespace", scope.clone().unwrap_or_default())],
+            &[
+                ("namespace", scope.clone().unwrap_or_default()),
+                ("statement", statement.to_string()),
+            ],
         );
     }
     Ok(Json(to_response(result)))
@@ -177,10 +183,10 @@ pub async fn trigger_sql_handler(
 )]
 pub async fn list_triggers_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
 ) -> Result<Json<TriggerResponse>, ServerError> {
     let pipeline = pipeline(&state)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
     let result = pipeline
         .execute_signal_sql_scoped("SHOW TRIGGERS", scope.as_deref())
@@ -212,11 +218,11 @@ pub async fn list_triggers_handler(
 )]
 pub async fn get_trigger_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<Json<TriggerView>, ServerError> {
     let pipeline = pipeline(&state)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
     let result = pipeline
         .execute_signal_sql_scoped("SHOW TRIGGERS", scope.as_deref())
@@ -249,12 +255,11 @@ pub async fn get_trigger_handler(
 )]
 pub async fn drop_trigger_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
 ) -> Result<Json<TriggerResponse>, ServerError> {
     let pipeline = pipeline(&state)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
 
     // The name goes through the DSL rather than into a string, so it is
     // validated as an identifier before it reaches the engine.
@@ -266,7 +271,7 @@ pub async fn drop_trigger_handler(
     // in a trail as creating one.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::TriggerDrop,
         name.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -288,10 +293,10 @@ pub async fn drop_trigger_handler(
 )]
 pub async fn list_signals_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
 ) -> Result<Json<Vec<SignalView>>, ServerError> {
     let pipeline = pipeline(&state)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0));
+    let scope = caller.scope.as_deref();
 
     // One ring per namespace, so this reads the caller's own rather than
     // reading everything and filtering. The filter hid the fact that the

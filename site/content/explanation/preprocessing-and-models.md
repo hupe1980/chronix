@@ -8,8 +8,8 @@ aliases = ["/internals/preprocessing/", "/internals/model-lifecycle/", "/interna
 Real series have gaps, jitter and noise, and models go stale. Chronix's
 `chronix_analytics::preprocess` turns a raw series into the regular one a model
 needs, and `chronix_analytics::lifecycle` keeps fitted models honest: a
-registry with champion and challenger versions, A/B comparison, drift
-detection and retraining. Both run in process on the compute engine, which
+registry with champion and challenger versions, accuracy tracking and drift
+detection. Both run in process on the compute engine, which
 vectorises the numeric kernels and respects the database's parallelism budget.
 
 ## Preprocessing
@@ -46,19 +46,16 @@ A fitted model is an artefact with a history. The lifecycle module gives it one.
 | Part | What it does |
 |---|---|
 | `ModelRegistry` | stores versions per series with a tag: `Champion` (serving), `Challenger` (being evaluated), `Retired` |
-| A/B test | scores champion and challenger on the same new data; promotes on `LowerMape`, `LowerRmse` or `LowerBoth` |
 | `ForecastAccuracyTracker` | compares past forecasts with what happened: MAE, RMSE, MAPE |
-| Drift detection | PSI, two-sample Kolmogorov–Smirnov, or ADWIN on the input or the errors; acts by `NoAction`, `AlertOnly` or `RetriggerFit` |
+| Drift detection | PSI, two-sample Kolmogorov–Smirnov, or ADWIN on the input or the errors; suggests `NoAction`, `AlertOnly` or `RetriggerFit` |
 | `DriftMonitor` | checks every registered model and calls a callback on drift |
 
-Models serialise with `serde` (Chronix uses postcard), so a registry can be
-persisted wherever the application keeps state. A/B promotion ignores a NaN
-metric rather than letting it decide.
+PSI reports drift only above the level that sampling noise reaches by chance 1 % of the
+time, so a short window does not raise an alarm on its own.
 
-On the server, fitted models are listed and managed under
-`/api/v1/admin/analytics/models` (list, get, delete) and
-`/api/v1/admin/analytics/retrain`; a retrained model is refitted on the next
-data that arrives.
+Models serialise with `serde`, so a registry can be persisted wherever the application
+keeps state. When to retrain and which version serves is the application's decision;
+`cargo run -p chronix --example model_lifecycle` shows the loop.
 
 **Declared detectors** are the managed alternative to a detector object you
 drive yourself: the database persists and advances them. See

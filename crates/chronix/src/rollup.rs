@@ -302,6 +302,10 @@ impl RollupBuilder {
                 "at least one aggregation function is required".into(),
             ));
         }
+        for measurement in [&source, &target] {
+            chronix_core::SeriesKey::validate_name(measurement, "measurement name")
+                .map_err(|e| RollupError::InvalidConfig(e.to_string()))?;
+        }
         if source == target {
             return Err(RollupError::InvalidConfig(
                 "source and target measurements must differ".into(),
@@ -360,6 +364,12 @@ pub struct RollupState {
     /// be recomputed. Disjoint and ascending.
     #[serde(default)]
     pub invalid: Vec<(i64, i64)>,
+    /// Start of the oldest bucket whose source rows are all still held.
+    ///
+    /// Retention and archiving raise it when they drop source rows. A bucket
+    /// that starts before it cannot be computed again: the tier is its only
+    /// record, so it is never invalidated and never refreshed.
+    pub source_complete_from: Option<i64>,
 }
 
 impl RollupState {
@@ -367,12 +377,14 @@ impl RollupState {
     ///
     /// Ranges are kept disjoint, ascending and bounded in number; the parts
     /// at or above the watermark are dropped, because the watermark has not
-    /// claimed them yet.
+    /// claimed them yet, and so are the parts whose source has expired,
+    /// because recomputing those could only lose data.
     pub fn invalidate(&mut self, from: i64, to: i64) {
         let Some(watermark) = self.materialised_until else {
             return;
         };
         let to = to.min(watermark);
+        let from = self.source_complete_from.map_or(from, |c| from.max(c));
         if from >= to {
             return;
         }
@@ -406,6 +418,10 @@ pub struct RollupRegistry {
     configs: BTreeMap<String, RollupConfig>,
     #[serde(default)]
     state: BTreeMap<String, RollupState>,
+    /// Counts state changes, so a reader can tell that what it combined
+    /// belongs together.
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl RollupRegistry {
@@ -441,9 +457,51 @@ impl RollupRegistry {
         self.state.get(name).cloned().unwrap_or_default()
     }
 
+    /// A number that changes whenever any rollup's state does.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The rollup that writes `measurement`, if one does.
+    #[must_use]
+    pub fn producer_of(&self, measurement: &str) -> Option<&RollupConfig> {
+        self.configs
+            .values()
+            .find(|c| c.target_measurement == measurement)
+    }
+
+    /// Record that rows of `measurement` before `until` (exclusive) are about
+    /// to be dropped, and return the rollups whose state changed.
+    ///
+    /// Only the rollups that read `measurement` directly are affected: one
+    /// further down the chain reads the tier in between, which is still there.
+    pub fn expire_source(&mut self, measurement: &str, until: i64) -> Vec<String> {
+        let mut changed = Vec::new();
+        for config in self.configs.values() {
+            if config.source_measurement != measurement {
+                continue;
+            }
+            let start = config.bucket.start_of(until);
+            let from = if start == until {
+                until
+            } else {
+                config.bucket.next(start)
+            };
+            let entry = self.state.entry(config.name.clone()).or_default();
+            if entry.source_complete_from.is_none_or(|cur| from > cur) {
+                entry.source_complete_from = Some(from);
+                changed.push(config.name.clone());
+            }
+        }
+        self.revision += u64::from(!changed.is_empty());
+        changed
+    }
+
     /// Record that `name` has been materialised up to `until` (exclusive).
     /// Never moves a watermark backwards.
     pub fn set_materialised_until(&mut self, name: &str, until: i64) {
+        self.revision += 1;
         let entry = self.state.entry(name.to_string()).or_default();
         if entry.materialised_until.is_none_or(|cur| until > cur) {
             entry.materialised_until = Some(until);
@@ -452,6 +510,7 @@ impl RollupRegistry {
 
     /// Replace a rollup's state wholesale (used when loading a catalog).
     pub fn set_state(&mut self, name: &str, state: RollupState) {
+        self.revision += 1;
         self.state.insert(name.to_string(), state);
     }
 
@@ -486,11 +545,13 @@ impl RollupRegistry {
                 changed.push(name);
             }
         }
+        self.revision += u64::from(!changed.is_empty());
         changed
     }
 
     /// Drop the invalidated ranges of `name` that have been recomputed.
     pub fn clear_invalidations(&mut self, name: &str, done: &[(i64, i64)]) {
+        self.revision += 1;
         if let Some(state) = self.state.get_mut(name) {
             state.invalid.retain(|r| !done.contains(r));
         }
@@ -827,9 +888,8 @@ impl BucketAccumulator {
                     // NULL rather than a number that would look like an
                     // answer.
                     if track.schema_conflict {
-                        // Two resolutions in one bucket. Merging them means
-                        // re-bucketing to the coarser, which silently changes
-                        // the resolution somebody chose.
+                        // Custom boundaries that differ have no common
+                        // buckets to merge into.
                         AggResult::Null
                     } else {
                         match agg_fn {

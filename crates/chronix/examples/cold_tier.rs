@@ -2,7 +2,7 @@
 //! # Parquet cold archive — the archive is not a walled garden
 //!
 //! Chronix keeps hot data in its own `.csx` format because time-series
-//! encodings, row-group zone maps and series blooms measurably beat general
+//! encodings and a tag index measurably beat general
 //! Parquet on this workload. That advantage is real — and it is irrelevant to
 //! data nobody queries hot. What matters about an *archive* is that something
 //! other than chronix can read it.

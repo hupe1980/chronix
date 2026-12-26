@@ -287,7 +287,8 @@ impl KendallTau {
     }
 }
 
-/// Rolling Pearson correlation with O(1) update per point.
+/// Rolling Pearson correlation: [`rolling_corr`](crate::preprocess::rolling_corr)
+/// over two series of equal length that fill at least one window.
 pub struct RollingCorrelation {
     window: usize,
 }
@@ -316,64 +317,7 @@ impl RollingCorrelation {
             });
         }
 
-        let mut result = Vec::with_capacity(n);
-        let mut sx = 0.0;
-        let mut sy = 0.0;
-        let mut sxx = 0.0;
-        let mut syy = 0.0;
-        let mut sxy = 0.0;
-
-        for i in 0..n {
-            sx += x[i];
-            sy += y[i];
-            sxx += x[i] * x[i];
-            syy += y[i] * y[i];
-            sxy += x[i] * y[i];
-
-            if i >= self.window {
-                let old = i - self.window;
-                sx -= x[old];
-                sy -= y[old];
-                sxx -= x[old] * x[old];
-                syy -= y[old] * y[old];
-                sxy -= x[old] * y[old];
-            }
-
-            // Periodic FP drift recomputation every 1024 steps.
-            if i > 0 && i % 1024 == 0 {
-                let start = i.saturating_sub(self.window.saturating_sub(1));
-                sx = x[start..=i].iter().sum();
-                sy = y[start..=i].iter().sum();
-                sxx = x[start..=i].iter().map(|&v| v * v).sum();
-                syy = y[start..=i].iter().map(|&v| v * v).sum();
-                sxy = x[start..=i]
-                    .iter()
-                    .zip(&y[start..=i])
-                    .map(|(&a, &b)| a * b)
-                    .sum();
-            }
-
-            // Emit NaN until the window is full, and for an undefined correlation —
-            // as `preprocess::rolling_corr` and pandas `rolling(window).corr()` do.
-            if i + 1 < self.window {
-                result.push(f64::NAN);
-                continue;
-            }
-
-            let count = (i + 1).min(self.window) as f64;
-            let mx = sx / count;
-            let my = sy / count;
-            let cov = sxy / count - mx * my;
-            let vx = (sxx / count - mx * mx).max(0.0);
-            let vy = (syy / count - my * my).max(0.0);
-            let denom = (vx * vy).sqrt();
-            if denom < 1e-15 {
-                result.push(f64::NAN);
-            } else {
-                result.push(cov / denom);
-            }
-        }
-        Ok(result)
+        Ok(crate::preprocess::rolling_corr(x, y, self.window))
     }
 }
 
@@ -494,41 +438,37 @@ mod tests {
         assert!((r - 1.0).abs() < 1e-6);
     }
 
-    /// `RollingCorrelation` and `preprocess::rolling_corr` compute
-    /// the same statistic and must agree on conventions — partial windows and
-    /// undefined correlations are NaN in both.
+    /// NaN until the window is full, and the correlation of the window after.
     #[test]
-    fn rolling_correlation_conventions_match_preprocess() {
-        let n = 60;
-        let window = 10;
-        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).sin()).collect();
-        let y: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).cos()).collect();
-
-        let ours = RollingCorrelation::new(window).compute(&x, &y).unwrap();
-        let theirs = crate::preprocess::rolling_corr(&x, &y, window);
-
-        assert_eq!(ours.len(), theirs.len());
-        for i in 0..n {
-            assert_eq!(
-                ours[i].is_nan(),
-                theirs[i].is_nan(),
-                "NaN convention differs at index {i}: {} vs {}",
-                ours[i],
-                theirs[i]
-            );
-            if !ours[i].is_nan() {
-                assert!(
-                    (ours[i] - theirs[i]).abs() < 1e-9,
-                    "values differ at index {i}: {} vs {}",
-                    ours[i],
-                    theirs[i]
-                );
-            }
+    fn rolling_correlation_is_the_correlation_of_each_window() {
+        let x: Vec<f64> = (0..60).map(|i| (i as f64 * 0.7).sin()).collect();
+        let y: Vec<f64> = (0..60).map(|i| (i as f64 * 0.7).cos()).collect();
+        let rolling = RollingCorrelation::new(10).compute(&x, &y).unwrap();
+        assert_eq!(rolling.len(), 60);
+        assert!(rolling[..9].iter().all(|v| v.is_nan()));
+        for i in 9..60 {
+            let window = PearsonCorrelation::compute(&x[i - 9..=i], &y[i - 9..=i]).unwrap();
+            assert!((rolling[i] - window).abs() < 1e-9, "{i}");
         }
+    }
 
-        // And the convention is specifically: NaN until the window is full.
-        assert!(ours[..window - 1].iter().all(|v| v.is_nan()));
-        assert!(!ours[window - 1].is_nan());
+    /// Correlation has no unit and no origin.
+    #[test]
+    fn rolling_correlation_keeps_its_precision_on_an_offset() {
+        let x: Vec<f64> = (0..200).map(|i| (i as f64 * 0.7).sin()).collect();
+        let y: Vec<f64> = (0..200).map(|i| (i as f64 * 0.7 + 1.0).sin()).collect();
+        let shifted = |v: &[f64]| -> Vec<f64> { v.iter().map(|v| v + 1e8).collect() };
+        let rolling = RollingCorrelation::new(20);
+        let plain = rolling.compute(&x, &y).unwrap();
+        let offset = rolling.compute(&shifted(&x), &shifted(&y)).unwrap();
+        for i in 19..200 {
+            assert!(
+                (plain[i] - offset[i]).abs() < 1e-5,
+                "{i}: {} != {}",
+                plain[i],
+                offset[i]
+            );
+        }
     }
 
     /// A constant series has zero variance, so the correlation is undefined —

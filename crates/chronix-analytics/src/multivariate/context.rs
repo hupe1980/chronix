@@ -53,9 +53,11 @@ pub struct MultiSeriesContext {
 impl MultiSeriesContext {
     /// Builds a context from individual series data.
     ///
-    /// Each entry in `series` is (id, timestamps, values).
-    /// All series will be resampled to the finest common interval via linear
-    /// interpolation.
+    /// Each entry in `series` is (id, timestamps, values), in time order.
+    /// Every series is linearly interpolated onto one grid, spaced by the
+    /// finest interval found in any of them and spanning the time that all of
+    /// them cover: outside it a row would have no value for some series.
+    /// Non-finite values are treated as missing samples.
     ///
     /// `max_points` overrides the default resampling cap (1 000 000). Pass
     /// `None` to use the default.
@@ -67,7 +69,12 @@ impl MultiSeriesContext {
     }
 
     /// Like [`build`](Self::build) but with a configurable resampling cap.
-    #[allow(clippy::needless_pass_by_value)] // series vector is consumed conceptually (aligned copies)
+    ///
+    /// # Errors
+    ///
+    /// Fails if there are no series or too many, if a series has a different
+    /// number of timestamps and values or no finite value, if the series have
+    /// no time in common, or if the grid would exceed the cap.
     pub fn build_with_max_points(
         series: Vec<(String, Vec<i64>, Vec<f64>)>,
         max_series: Option<usize>,
@@ -85,49 +92,48 @@ impl MultiSeriesContext {
             )));
         }
 
-        // Find global time range and finest interval
-        let mut global_min = i64::MAX;
-        let mut global_max = i64::MIN;
+        let mut samples = Vec::with_capacity(series.len());
+        let mut start = i64::MIN;
+        let mut end = i64::MAX;
         let mut finest_interval = i64::MAX;
-
-        for (_, ts, _) in &series {
-            if ts.is_empty() {
-                continue;
+        for (id, ts, vals) in series {
+            if ts.len() != vals.len() {
+                return Err(MultivariateError::DimensionMismatch {
+                    expected: ts.len(),
+                    got: vals.len(),
+                });
             }
-            global_min = global_min.min(ts[0]);
-            if let Some(&last) = ts.last() {
-                global_max = global_max.max(last);
-            }
+            let (ts, vals): (Vec<i64>, Vec<f64>) = ts
+                .into_iter()
+                .zip(vals)
+                .filter(|(_, v)| v.is_finite())
+                .unzip();
+            let (Some(&first), Some(&last)) = (ts.first(), ts.last()) else {
+                return Err(MultivariateError::InvalidParameter(format!(
+                    "series '{id}' has no finite value"
+                )));
+            };
+            start = start.max(first);
+            end = end.min(last);
             for w in ts.windows(2) {
                 let delta = w[1] - w[0];
                 if delta > 0 {
                     finest_interval = finest_interval.min(delta);
                 }
             }
+            samples.push((id, ts, vals));
         }
-
-        // If we never found a valid range (all series have 0 or 1 points), use single-point fallback
-        if global_min > global_max {
-            // Gather single-point timestamps
-            let mut only_ts = i64::MIN;
-            for (_, ts, _) in &series {
-                if let Some(&t) = ts.first() {
-                    only_ts = only_ts.max(t);
-                }
-            }
-            if only_ts == i64::MIN {
-                return Err(MultivariateError::InsufficientData { min: 1, got: 0 });
-            }
-            global_min = only_ts;
-            global_max = only_ts;
+        if start > end {
+            return Err(MultivariateError::InvalidParameter(
+                "the series have no time range in common".into(),
+            ));
         }
-
-        if finest_interval == i64::MAX || finest_interval <= 0 {
-            finest_interval = 1_000_000_000; // fallback 1s
+        if finest_interval == i64::MAX {
+            finest_interval = 1_000_000_000; // every series is a single sample
         }
 
         // Build common timeline
-        let n_points = ((global_max - global_min) / finest_interval + 1) as usize;
+        let n_points = ((end - start) / finest_interval + 1) as usize;
         // Reject instead of silently truncating at the safety cap.
         // The cap is configurable; defaults to 1M if not specified.
         const DEFAULT_MAX_POINTS: usize = 1_000_000;
@@ -139,68 +145,44 @@ impl MultiSeriesContext {
             )));
         }
         let timestamps: Vec<i64> = (0..n_points)
-            .map(|i| global_min + i as i64 * finest_interval)
+            .map(|i| start + i as i64 * finest_interval)
             .collect();
 
-        // Resample each series onto the common timeline via linear interpolation
-        let mut data = Vec::with_capacity(series.len());
-        let mut ids = Vec::with_capacity(series.len());
-
-        for (id, ts, vals) in &series {
-            ids.push(id.clone());
-            let aligned = linear_interpolate(ts, vals, &timestamps);
-            data.push(aligned);
-        }
+        let (series_ids, data) = samples
+            .into_iter()
+            .map(|(id, ts, vals)| {
+                let aligned = linear_interpolate(&ts, &vals, &timestamps);
+                (id, aligned)
+            })
+            .unzip();
 
         Ok(Self {
             matrix: ColumnarMatrix {
                 data,
                 timestamps,
-                series_ids: ids,
+                series_ids,
             },
         })
     }
 }
 
-/// Linear interpolation of (ts, vals) onto `target_ts`.
-///
-/// Returns `NaN` for target timestamps outside the input range
-/// to prevent false correlations from constant extrapolation.
+/// Linear interpolation of `(ts, vals)` at each of `target_ts`, which are
+/// ascending and lie within the range of `ts`.
 fn linear_interpolate(ts: &[i64], vals: &[f64], target_ts: &[i64]) -> Vec<f64> {
-    let mut result = Vec::with_capacity(target_ts.len());
-    if ts.is_empty() || vals.is_empty() {
-        result.resize(target_ts.len(), f64::NAN);
-        return result;
-    }
-    let mut j = 0usize;
-    for &t in target_ts {
-        // Advance j until ts[j] <= t < ts[j+1]
-        while j + 1 < ts.len() && ts[j + 1] <= t {
-            j += 1;
-        }
-        if t < ts[0] {
-            // Before first timestamp — return NaN.
-            result.push(f64::NAN);
-        } else if j + 1 >= ts.len() {
-            // At or past the last timestamp.
-            if t == ts[ts.len() - 1] {
-                // Exact match at the last point — return its value.
-                result.push(vals[ts.len() - 1]);
-            } else {
-                // Beyond range — return NaN instead of extrapolating.
-                result.push(f64::NAN);
+    let mut j = 0;
+    target_ts
+        .iter()
+        .map(|&t| {
+            while j + 1 < ts.len() && ts[j + 1] <= t {
+                j += 1;
             }
-        } else {
-            let dt = (ts[j + 1] - ts[j]) as f64;
-            let frac = if dt > 0.0 {
-                (t - ts[j]) as f64 / dt
-            } else {
-                0.0
-            };
-            result.push(vals[j] + frac * (vals[j + 1] - vals[j]));
-        }
-    }
-    result
+            if j + 1 >= ts.len() || ts[j] == t {
+                return vals[j];
+            }
+            let frac = (t - ts[j]) as f64 / (ts[j + 1] - ts[j]) as f64;
+            frac.mul_add(vals[j + 1] - vals[j], vals[j])
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -222,6 +204,59 @@ mod tests {
         let ctx = MultiSeriesContext::build(vec![s1, s2], None).unwrap();
         assert_eq!(ctx.matrix.n_series(), 2);
         assert!(ctx.matrix.n_timestamps() >= 2);
+    }
+
+    /// Only the interval every series covers has a value for each of them.
+    #[test]
+    fn the_grid_is_the_interval_all_series_cover() {
+        let line = |from: i64, to: i64| -> (Vec<i64>, Vec<f64>) {
+            (from..=to).map(|t| (t, t as f64 * 2.0)).unzip()
+        };
+        let (ta, a) = line(0, 10);
+        let (tb, b) = line(4, 20);
+        let ctx = MultiSeriesContext::build(vec![("a".into(), ta, a), ("b".into(), tb, b)], None)
+            .unwrap();
+        assert_eq!(ctx.matrix.timestamps, (4..=10).collect::<Vec<i64>>());
+        for series in &ctx.matrix.data {
+            assert_eq!(
+                *series,
+                (4..=10).map(|t| t as f64 * 2.0).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn series_that_never_overlap_are_refused() {
+        let series = vec![
+            ("a".to_string(), vec![0, 1, 2], vec![1.0; 3]),
+            ("b".to_string(), vec![10, 11], vec![1.0; 2]),
+        ];
+        assert!(MultiSeriesContext::build(series, None).is_err());
+        let empty = vec![
+            ("a".to_string(), vec![0, 1, 2], vec![1.0; 3]),
+            ("b".to_string(), vec![], vec![]),
+        ];
+        assert!(MultiSeriesContext::build(empty, None).is_err());
+    }
+
+    #[test]
+    fn a_missing_sample_is_interpolated_over() {
+        let series = vec![
+            (
+                "a".to_string(),
+                vec![0, 1, 2, 3],
+                vec![0.0, f64::NAN, 4.0, 6.0],
+            ),
+            ("b".to_string(), vec![0, 1, 2, 3], vec![1.0; 4]),
+        ];
+        let ctx = MultiSeriesContext::build(series, None).unwrap();
+        assert_eq!(ctx.matrix.data[0], vec![0.0, 2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn a_series_with_more_timestamps_than_values_is_refused() {
+        let series = vec![("a".to_string(), vec![0, 1, 2], vec![1.0])];
+        assert!(MultiSeriesContext::build(series, None).is_err());
     }
 
     #[test]

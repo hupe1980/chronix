@@ -13,10 +13,6 @@ pub enum LifecycleError {
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 
-    /// A/B test evaluation error.
-    #[error("A/B test error: {0}")]
-    ABTest(String),
-
     /// Drift detection error.
     #[error("Drift detection error: {0}")]
     Drift(String),

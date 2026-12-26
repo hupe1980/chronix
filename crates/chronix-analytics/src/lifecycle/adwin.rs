@@ -34,15 +34,97 @@
 /// More buckets per row → finer granularity but more memory.
 const MAX_BUCKETS_PER_ROW: usize = 5;
 
-/// A single bucket in the exponential histogram.
+/// Fewest observations on either side of a cut that is tested.
+const MIN_SIDE: usize = 5;
+
+/// Count, mean, spread and range of a set of observations.
+///
+/// Merging two summaries gives the summary of their union, so the statistics
+/// of any part of a window come from additions alone and keep their precision
+/// when the values sit on a large offset.
 #[derive(Debug, Clone, Copy)]
-struct Bucket {
-    /// Sum of the values in this bucket.
-    total: f64,
-    /// Sum of squared values (for variance estimation).
-    variance: f64,
-    /// Number of observations in this bucket.
+pub(crate) struct WindowSummary {
     count: usize,
+    mean: f64,
+    /// Sum of squared deviations from `mean`.
+    m2: f64,
+    min: f64,
+    max: f64,
+}
+
+impl WindowSummary {
+    const EMPTY: Self = Self {
+        count: 0,
+        mean: 0.0,
+        m2: 0.0,
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+    };
+
+    fn of(value: f64) -> Self {
+        Self {
+            count: 1,
+            mean: value,
+            m2: 0.0,
+            min: value,
+            max: value,
+        }
+    }
+
+    pub(crate) fn from_values(values: &[f64]) -> Self {
+        values
+            .iter()
+            .fold(Self::EMPTY, |acc, &v| acc.merge(&Self::of(v)))
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        let count = self.count + other.count;
+        if count == 0 {
+            return Self::EMPTY;
+        }
+        let share = other.count as f64 / count as f64;
+        let delta = other.mean - self.mean;
+        Self {
+            count,
+            mean: delta.mul_add(share, self.mean),
+            m2: self.m2 + other.m2 + delta * delta * self.count as f64 * share,
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    fn variance(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.m2 / self.count as f64
+        }
+    }
+
+    pub(crate) fn mean_distance(&self, other: &Self) -> f64 {
+        (self.mean - other.mean).abs()
+    }
+}
+
+/// The ADWIN2 cut threshold of Bifet & Gavaldà, *Learning from Time-Changing
+/// Data with Adaptive Windowing*, SDM 2007, §3.2:
+///
+/// ```text
+/// m  = 1 / (1/n0 + 1/n1)          harmonic mean of the two window sizes
+/// δ' = δ / n                       shared over the n cut points
+/// ε  = sqrt( (2/m)·σ²_W·ln(2/δ') ) + (2/(3m))·R·ln(2/δ')
+/// ```
+///
+/// `σ²_W` and `R` are the variance and range of both windows together. The
+/// paper states the bound for values in `[0, 1]`; `R` carries it to any unit.
+/// A mean difference strictly above the threshold is drift.
+pub(crate) fn adwin_cut(older: &WindowSummary, newer: &WindowSummary, delta: f64) -> f64 {
+    let all = older.merge(newer);
+    let inverse_m = 1.0 / older.count as f64 + 1.0 / newer.count as f64;
+    let delta_prime = (delta / all.count as f64).clamp(f64::MIN_POSITIVE, 1.0);
+    let ln_term = (2.0 / delta_prime).ln();
+    (2.0 * inverse_m * all.variance() * ln_term).sqrt()
+        + 2.0 / 3.0 * inverse_m * (all.max - all.min) * ln_term
 }
 
 /// ADWIN streaming change detector.
@@ -50,7 +132,7 @@ struct Bucket {
 /// Maintains a variable-length window of recent observations using an
 /// exponential histogram.  After each [`add`](Self::add) call the
 /// algorithm checks whether any sub-window split shows a statistically
-/// significant mean difference (Hoeffding bound at confidence `1 - δ`).
+/// significant mean difference (the ADWIN2 bound at confidence `1 - δ`).
 /// If so it shrinks the window to the more recent portion and reports
 /// drift.
 ///
@@ -62,16 +144,9 @@ struct Bucket {
 pub struct Adwin {
     /// Confidence parameter δ.
     delta: f64,
-    /// Exponential histogram: `rows[i]` contains buckets of size `2^i`.
-    rows: Vec<Vec<Bucket>>,
-    /// Total number of observations in the window.
-    total_count: usize,
-    /// Running sum of all values in the window.
-    total_sum: f64,
-    /// Running sum of squared values.
-    total_variance: f64,
-    /// Width (number of observations) stored.
-    width: usize,
+    /// Exponential histogram: `rows[i]` contains buckets of size `2^i`,
+    /// oldest first.
+    rows: Vec<Vec<WindowSummary>>,
 }
 
 impl Adwin {
@@ -84,10 +159,6 @@ impl Adwin {
         Self {
             delta: delta.max(1e-15),
             rows: Vec::new(),
-            total_count: 0,
-            total_sum: 0.0,
-            total_variance: 0.0,
-            width: 0,
         }
     }
 
@@ -96,85 +167,59 @@ impl Adwin {
     /// Returns `true` if drift is detected (the window was shrunk).
     ///
     /// Non-finite values (`NaN`, `±Inf`) are rejected and the method returns
-    /// `false` without modifying the window, because they would silently
-    /// poison `total_sum` and `total_variance`.
+    /// `false` without modifying the window: one of them would leave the mean
+    /// and variance undefined for as long as it stayed inside.
     pub fn add(&mut self, value: f64) -> bool {
         if !value.is_finite() {
             return false;
         }
 
-        // Insert a new size-1 bucket at position 0.
-        self.insert_bucket(value);
-        // Compress: merge if a row has too many buckets.
+        if self.rows.is_empty() {
+            self.rows.push(Vec::new());
+        }
+        self.rows[0].push(WindowSummary::of(value));
         self.compress();
-        // Check for drift from the tail (oldest) end.
         self.detect_drift()
     }
 
-    /// Current window mean.
+    /// Current window mean, `0.0` when the window is empty.
     #[must_use]
     pub fn mean(&self) -> f64 {
-        if self.width == 0 {
-            return 0.0;
-        }
-        self.total_sum / self.width as f64
+        self.window().mean
     }
 
     /// Current window size (number of observations).
     #[must_use]
     pub fn window_size(&self) -> usize {
-        self.width
+        self.rows.iter().flatten().map(|b| b.count).sum()
     }
 
     /// Current estimated standard deviation of the window.
     #[must_use]
     pub fn std_dev(&self) -> f64 {
-        if self.width < 2 {
-            return 0.0;
-        }
-        let var = (self.total_variance / self.width as f64)
-            - (self.total_sum / self.width as f64).powi(2);
-        var.max(0.0).sqrt()
+        self.window().variance().sqrt()
     }
 
     /// Reset the detector to its initial state.
     pub fn reset(&mut self) {
         self.rows.clear();
-        self.total_count = 0;
-        self.total_sum = 0.0;
-        self.total_variance = 0.0;
-        self.width = 0;
     }
 
     // ── Internals ──────────────────────────────────────────────────
 
-    fn insert_bucket(&mut self, value: f64) {
-        if self.rows.is_empty() {
-            self.rows.push(Vec::new());
-        }
-        self.rows[0].push(Bucket {
-            total: value,
-            variance: value * value,
-            count: 1,
-        });
-        self.total_count += 1;
-        self.total_sum += value;
-        self.total_variance += value * value;
-        self.width += 1;
+    fn window(&self) -> WindowSummary {
+        self.rows
+            .iter()
+            .flatten()
+            .fold(WindowSummary::EMPTY, |acc, b| acc.merge(b))
     }
 
+    /// Merge the two oldest buckets of every overfull row into the next row.
     fn compress(&mut self) {
         for i in 0..self.rows.len() {
             if self.rows[i].len() > MAX_BUCKETS_PER_ROW + 1 {
-                // Merge the two oldest (last) buckets and push to
-                // the next row.
-                let b2 = self.rows[i].remove(0);
-                let b1 = self.rows[i].remove(0);
-                let merged = Bucket {
-                    total: b1.total + b2.total,
-                    variance: b1.variance + b2.variance,
-                    count: b1.count + b2.count,
-                };
+                let merged = self.rows[i][0].merge(&self.rows[i][1]);
+                self.rows[i].drain(..2);
                 if i + 1 >= self.rows.len() {
                     self.rows.push(Vec::new());
                 }
@@ -183,79 +228,38 @@ impl Adwin {
         }
     }
 
+    /// Test every bucket boundary, oldest first, and drop everything older
+    /// than the first one where the two sides disagree.
     fn detect_drift(&mut self) -> bool {
-        let mut drift = false;
-        // Walk from the oldest (largest) buckets to the newest.
-        // Try removing the oldest bucket and check if the remaining
-        // window has a significantly different mean.
-        let mut n0: usize = 0;
-        let mut sum0: f64 = 0.0;
+        let buckets: Vec<WindowSummary> = self.rows.iter().rev().flatten().copied().collect();
+        // `newer[k]` summarises the buckets after the first `k`.
+        let mut newer = vec![WindowSummary::EMPTY; buckets.len() + 1];
+        for k in (0..buckets.len()).rev() {
+            newer[k] = buckets[k].merge(&newer[k + 1]);
+        }
 
-        // Iterate from largest row to smallest (oldest to newest).
-        let n_rows = self.rows.len();
-        for i in (0..n_rows).rev() {
-            let row = &self.rows[i];
-            for j in 0..row.len() {
-                let bucket = &row[j];
-                n0 += bucket.count;
-                sum0 += bucket.total;
-
-                let n1 = self.width - n0;
-                if n0 < 5 || n1 < 5 {
-                    continue;
-                }
-                let sum1 = self.total_sum - sum0;
-
-                let mean0 = sum0 / n0 as f64;
-                let mean1 = sum1 / n1 as f64;
-
-                let m = 1.0 / (1.0 / n0 as f64 + 1.0 / n1 as f64);
-                let epsilon = ((2.0 / m) * (4.0 * self.width as f64 / self.delta).ln()).sqrt();
-
-                if (mean0 - mean1).abs() >= epsilon {
-                    // Drift detected — shrink the window by removing
-                    // the oldest observations (up to and including this bucket).
-                    self.remove_oldest(i, j);
-                    drift = true;
-                    break;
-                }
+        let mut older = WindowSummary::EMPTY;
+        for (k, bucket) in buckets.iter().enumerate() {
+            older = older.merge(bucket);
+            let rest = &newer[k + 1];
+            if older.count < MIN_SIDE || rest.count < MIN_SIDE {
+                continue;
             }
-            if drift {
-                break;
+            if older.mean_distance(rest) > adwin_cut(&older, rest, self.delta) {
+                self.remove_oldest(k + 1);
+                return true;
             }
         }
-        drift
+        false
     }
 
-    fn remove_oldest(&mut self, row_idx: usize, bucket_idx: usize) {
-        // Remove all buckets from row_idx down (older) and all buckets
-        // at indices ≤ bucket_idx in row_idx.
-
-        // First: remove rows larger than row_idx entirely.
-        let n_rows = self.rows.len();
-        for i in (row_idx + 1..n_rows).rev() {
-            for b in &self.rows[i] {
-                self.total_sum -= b.total;
-                self.total_variance -= b.variance;
-                self.width -= b.count;
-            }
-            self.rows[i].clear();
+    fn remove_oldest(&mut self, mut buckets: usize) {
+        for row in self.rows.iter_mut().rev() {
+            let n = buckets.min(row.len());
+            row.drain(..n);
+            buckets -= n;
         }
-
-        // Then: remove buckets 0..=bucket_idx in row_idx.
-        let to_remove = bucket_idx + 1;
-        for _ in 0..to_remove {
-            if self.rows[row_idx].is_empty() {
-                break;
-            }
-            let b = self.rows[row_idx].remove(0);
-            self.total_sum -= b.total;
-            self.total_variance -= b.variance;
-            self.width -= b.count;
-        }
-
-        // Clean up trailing empty rows.
-        while self.rows.last().is_some_and(std::vec::Vec::is_empty) {
+        while self.rows.last().is_some_and(Vec::is_empty) {
             self.rows.pop();
         }
     }
@@ -275,6 +279,26 @@ mod tests {
             assert!(!adwin.add(v), "unexpected drift at step {i}");
         }
         assert!(adwin.window_size() > 400);
+    }
+
+    /// The unit a series is recorded in, and the offset it sits on, do not
+    /// change when its shift is found.
+    #[test]
+    fn detection_does_not_depend_on_the_unit() {
+        let detected_at = |scale: f64, offset: f64| {
+            let mut adwin = Adwin::new(0.002);
+            (0..600).position(|i| {
+                let noise = f64::from((i * 7 + 3) % 11) / 11.0;
+                let level = if i < 300 { 0.0 } else { 1.0 };
+                adwin.add(offset + scale * (level + noise))
+            })
+        };
+        let at = detected_at(1.0, 0.0);
+        assert!(at.is_some_and(|i| (300..340).contains(&i)), "{at:?}");
+        assert_eq!(detected_at(1024.0, 0.0), at);
+        assert_eq!(detected_at(1e3, 0.0), at);
+        assert_eq!(detected_at(1e-3, 0.0), at);
+        assert_eq!(detected_at(1.0, 1e9), at);
     }
 
     #[test]

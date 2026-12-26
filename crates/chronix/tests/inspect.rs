@@ -2,7 +2,7 @@
 //!
 //! Every test here checks a promise the support thread relies on: the report
 //! is right, inspecting changes nothing on disk, a live process is not
-//! disturbed, and a directory from another generation or an unclean stop is
+//! disturbed, and a directory in another format or an unclean stop is
 //! named for what it is.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code may unwrap
@@ -222,7 +222,7 @@ fn inspect_does_not_block_a_concurrent_open() {
 }
 
 #[test]
-fn inspect_names_a_foreign_generation() {
+fn inspect_names_a_foreign_format() {
     let tmp = tempfile::tempdir().unwrap();
     populated(tmp.path());
 
@@ -236,14 +236,14 @@ fn inspect_names_a_foreign_generation() {
     let problem = report
         .problems
         .iter()
-        .find(|p| p.kind == ProblemKind::ForeignGeneration)
-        .unwrap_or_else(|| panic!("no foreign-generation problem: {:?}", report.problems));
+        .find(|p| p.kind == ProblemKind::ForeignFormat)
+        .unwrap_or_else(|| panic!("no foreign-format problem: {:?}", report.problems));
     assert!(problem.file.ends_with(".csx"), "{problem:?}");
     let (found, wanted) = (supported + 7, supported);
     assert!(
         problem.message.contains(&found.to_string())
             && problem.message.contains(&wanted.to_string()),
-        "the message must name both generations: {}",
+        "the message must name both versions: {}",
         problem.message
     );
     let seg = report.formats.iter().find(|f| f.what == "segment").unwrap();
@@ -295,17 +295,12 @@ fn a_directory_without_a_catalog_is_refused_by_name() {
     );
 }
 
-/// Inspection reads two small pieces per segment and nothing else. The
-/// `inspect_10k_segments` bench holds the 1 s target at ten thousand; this
-/// test keeps a loose bound at two thousand, because building the directory
-/// (one fsynced sidecar per segment) is what dominates its run time.
+/// How long this takes is the `inspect_10k_segments` bench's question.
 #[test]
-fn many_segments_inspect_quickly() {
+fn every_one_of_many_segments_is_counted() {
     let tmp = tempfile::tempdir().unwrap();
-    synthetic_dir(tmp.path(), 2_000);
-    let start = std::time::Instant::now();
+    synthetic_dir(tmp.path(), 600);
     let report = inspect(tmp.path(), InspectOptions::default()).unwrap();
-    let took = start.elapsed();
     assert!(
         report.problems.is_empty(),
         "{:?}",
@@ -313,14 +308,10 @@ fn many_segments_inspect_quickly() {
     );
     assert_eq!(
         report.measurements.iter().map(|m| m.segments).sum::<u64>(),
-        2_000
+        600
     );
     // `id % 6` and `id % 50` repeat together every lcm(6, 50) = 150 segments.
     assert_eq!(report.series_total, Some(150));
-    assert!(
-        took < std::time::Duration::from_secs(3),
-        "inspect took {took:?}"
-    );
 }
 
 /// A synthetic data directory of `n` segments: real catalog entries, segment
@@ -332,7 +323,7 @@ fn synthetic_dir(root: &std::path::Path, n: u64) {
     use chronix::chronix_engine::segment::header::{SegmentFooter, SegmentHeader, VERSION};
 
     let seg_dir = root.join("segments");
-    let mut cat = SegmentCatalog::new(root.join("catalog")).unwrap();
+    let mut cat = SegmentCatalog::open(root.join("catalog")).unwrap();
     cat.in_one_sync(|cat| {
         for id in 1..=n {
             let measurement = format!("m{}", id % 6);
@@ -341,21 +332,17 @@ fn synthetic_dir(root: &std::path::Path, n: u64) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let header = SegmentHeader {
                 version: VERSION,
-                flags: 0,
                 created_at: id as i64,
                 min_timestamp: id as i64 * 1_000,
                 max_timestamp: id as i64 * 1_000 + 999,
                 row_count: 100,
                 column_count: 3,
                 series_count: 1,
-                compression: 0,
-                sort_order: 1,
             };
             let footer = SegmentFooter {
                 metadata_offset: 48,
                 row_group_count: 1,
                 checksum: 0,
-                metadata_checksum: 0,
             };
             let mut bytes = header.to_bytes();
             bytes.extend_from_slice(&footer.to_bytes());

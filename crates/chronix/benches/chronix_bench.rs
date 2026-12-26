@@ -672,23 +672,6 @@ fn bench_query_latency(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("query_latency");
 
-    // 1 series, narrow range
-    group.bench_function("single_series_1hr", |b| {
-        b.iter(|| {
-            let start = 1_700_000_000_000_000_000_i64;
-            let end = start + 3600 * 1_000_000_000;
-            let plan = db
-                .query()
-                .measurement("metrics")
-                .tag("host", "host-0")
-                .tag("region", "region-0")
-                .range(start, end)
-                .build()
-                .unwrap();
-            black_box(db.execute(&plan).unwrap());
-        });
-    });
-
     // LVC lookup
     group.bench_function("lvc_lookup", |b| {
         b.iter(|| {
@@ -871,7 +854,7 @@ fn bench_sql_forecast(c: &mut Criterion) {
         .unwrap();
     let ctx = create_session_context(db);
 
-    let sql = "SELECT forecast(usage_idle, 24) FROM cpu";
+    let sql = "SELECT forecast(usage_idle, _time, 24) FROM cpu";
 
     group.bench_function("forecast_168pts_24h", |b| {
         b.iter(|| {
@@ -925,7 +908,7 @@ fn bench_sql_anomaly(c: &mut Criterion) {
         .unwrap();
     let ctx = create_session_context(db);
 
-    let sql = "SELECT anomaly_score(usage_idle, 3.0) FROM cpu";
+    let sql = "SELECT anomaly_score(usage_idle, 3.0) OVER (ORDER BY _time) FROM cpu";
 
     group.bench_function("anomaly_score_720pts", |b| {
         b.iter(|| {
@@ -979,7 +962,7 @@ fn bench_sql_parallel_forecast(c: &mut Criterion) {
         .unwrap();
     let ctx = create_session_context(db);
 
-    let sql = "SELECT forecast(usage_idle, 24) FROM cpu";
+    let sql = "SELECT forecast(usage_idle, _time, 24) FROM cpu";
 
     group.bench_function("10_concurrent_forecast", |b| {
         b.iter(|| {
@@ -1002,7 +985,64 @@ fn bench_sql_parallel_forecast(c: &mut Criterion) {
     group.finish();
 }
 
-/// One maintenance pass of a declared detector at the design partner's
+/// One device's last hour at 1 Hz out of fifty, from segments: what a
+/// dashboard panel reads.
+fn bench_one_series_hour(c: &mut Criterion) {
+    const SERIES: usize = 50;
+    const SECONDS: i64 = 3_600;
+    let start = 1_700_000_000_000_000_000_i64 / 3_600_000_000_000 * 3_600_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let config = ChronixConfigBuilder::default()
+        .data_dir(dir.path())
+        .maintenance_interval(std::time::Duration::ZERO)
+        .build()
+        .unwrap();
+    let db = Chronix::open(config).unwrap();
+    let keys: Vec<SeriesKey> = (0..SERIES)
+        .map(|s| {
+            let tags = BTreeMap::from([("meter".to_string(), format!("m{s:02}"))]);
+            SeriesKey::new("power", tags).unwrap()
+        })
+        .collect();
+    for second in 0..SECONDS {
+        let batch: Vec<Point> = keys
+            .iter()
+            .enumerate()
+            .map(|(s, key)| {
+                let watts = 200.0 + ((second as usize * 7 + s * 13) % 5_000) as f64 / 100.0;
+                let fields = BTreeMap::from([("watts".to_string(), FieldValue::F64(watts))]);
+                Point::new(key.clone(), fields, start + second * 1_000_000_000).unwrap()
+            })
+            .collect();
+        let _ = db.insert_batch(&batch).unwrap();
+    }
+    db.flush().unwrap();
+    let end = start + SECONDS * 1_000_000_000;
+    let mut group = c.benchmark_group("one_series_hour");
+    group.bench_function("native", |b| {
+        let query = db.query().measurement("power").tag("meter", "m07");
+        let plan = query.range(start, end).build().unwrap();
+        b.iter(|| {
+            let batch = db.execute(&plan).unwrap();
+            assert_eq!(batch.num_rows(), 3_600);
+        });
+    });
+    group.bench_function("sql_avg", |b| {
+        b.iter(|| {
+            db.sql("SELECT avg(watts) FROM power WHERE meter = 'm07'")
+                .unwrap()
+        });
+    });
+    group.bench_function("promql_range", |b| {
+        b.iter(|| {
+            db.promql_range("power_watts{meter='m07'}", start, end, 15_000_000_000)
+                .unwrap()
+        });
+    });
+    group.finish();
+}
+
+/// One maintenance pass of a declared detector at a gateway's
 /// shape: 50 series, one new minute at 1 Hz each (3 000 points), scored
 /// and written as verdicts — once with one baseline per series, once with a
 /// Europe/Berlin quarter-hour season. Only the pass is timed, not the
@@ -1146,6 +1186,7 @@ criterion_group!(
     bench_concurrent_ingestion,
     bench_compression_ratio,
     bench_query_latency,
+    bench_one_series_hour,
     bench_parallelism,
     bench_compaction,
     bench_sql_select_with_time_range,
@@ -1182,7 +1223,7 @@ fn main() {
 // ── SQL Query Engine Benchmarks ────────────────────────────────────
 
 use chronix::promql::eval::QueryParams;
-use chronix::promql::{PromQLEvaluator, parse};
+use chronix::promql::{PromQLEvaluator, PromQLValue, parse};
 use chronix::sql::create_session_context;
 
 /// Create a seeded DB with `n` points and return it wrapped in Arc, plus a
@@ -1225,7 +1266,7 @@ fn bench_sql_group_by_time_bucket(c: &mut Criterion) {
     let (db, rt, _tmp) = seeded_sql_env(100_000);
     let ctx = create_session_context(db);
 
-    let sql = "SELECT time_bucket(300000000000, _time) AS bucket, \
+    let sql = "SELECT time_bucket('5m', _time) AS bucket, \
                AVG(usage_idle) AS avg_idle, COUNT(*) AS cnt \
                FROM cpu \
                GROUP BY bucket \
@@ -1363,6 +1404,15 @@ fn seeded_promql_env(
     (Arc::new(db), tmp)
 }
 
+/// A benchmark of an empty answer measures nothing.
+fn assert_series(result: &PromQLValue, expected: usize) {
+    let series = match result {
+        PromQLValue::Vector(series) | PromQLValue::Matrix(series) => series.len(),
+        PromQLValue::Scalar(_) | PromQLValue::String(_) => 0,
+    };
+    assert_eq!(series, expected);
+}
+
 /// Instant query (`rate(metric[5m])`): target < 10ms p99.
 fn bench_promql_instant_rate(c: &mut Criterion) {
     let (db, _tmp) = seeded_promql_env("http_requests_total", 100, 100);
@@ -1379,8 +1429,9 @@ fn bench_promql_instant_rate(c: &mut Criterion) {
                 time: eval_time,
                 ..Default::default()
             };
-            let result = evaluator.instant_query(black_box(&expr), &params);
-            black_box(result.unwrap());
+            let result = evaluator.instant_query(black_box(&expr), &params).unwrap();
+            assert_series(&result, 100);
+            black_box(result);
         });
     });
 }
@@ -1408,8 +1459,9 @@ fn bench_promql_range_query(c: &mut Criterion) {
                 step: Some(step),
                 ..Default::default()
             };
-            let result = evaluator.range_query(black_box(&expr), &params);
-            black_box(result.unwrap());
+            let result = evaluator.range_query(black_box(&expr), &params).unwrap();
+            assert_series(&result, 10);
+            black_box(result);
         });
     });
     group.finish();
@@ -1430,8 +1482,9 @@ fn bench_promql_aggregation(c: &mut Criterion) {
                 time: eval_time,
                 ..Default::default()
             };
-            let result = evaluator.instant_query(black_box(&expr), &params);
-            black_box(result.unwrap());
+            let result = evaluator.instant_query(black_box(&expr), &params).unwrap();
+            assert_series(&result, 100);
+            black_box(result);
         });
     });
 }
@@ -1465,7 +1518,7 @@ fn synthetic_dir(root: &std::path::Path, n: u64) {
     use chronix::chronix_engine::segment::header::{SegmentFooter, SegmentHeader, VERSION};
 
     let seg_dir = root.join("segments");
-    let mut cat = SegmentCatalog::new(root.join("catalog")).unwrap();
+    let mut cat = SegmentCatalog::open(root.join("catalog")).unwrap();
     cat.in_one_sync(|cat| {
         for id in 1..=n {
             let measurement = format!("m{}", id % 6);
@@ -1474,21 +1527,17 @@ fn synthetic_dir(root: &std::path::Path, n: u64) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let header = SegmentHeader {
                 version: VERSION,
-                flags: 0,
                 created_at: id as i64,
                 min_timestamp: id as i64 * 1_000,
                 max_timestamp: id as i64 * 1_000 + 999,
                 row_count: 100,
                 column_count: 3,
                 series_count: 1,
-                compression: 0,
-                sort_order: 1,
             };
             let footer = SegmentFooter {
                 metadata_offset: 48,
                 row_group_count: 1,
                 checksum: 0,
-                metadata_checksum: 0,
             };
             let mut bytes = header.to_bytes();
             bytes.extend_from_slice(&footer.to_bytes());

@@ -9,7 +9,11 @@
 //! its matching bucket — making the detector seasonally aware.
 
 use crate::anomaly::error::AnomalyError;
-use crate::anomaly::traits::{AnomalyDetector, AnomalyScore, DetectorType, validate_lengths};
+use crate::anomaly::seasonal_baseline::Welford;
+use crate::anomaly::traits::{
+    AnomalyDetector, AnomalyScore, DetectorType, scale_floor, validate_lengths,
+};
+use crate::compute::{simd_mean, simd_population_variance};
 
 /// Anomaly detector with an adaptive rolling threshold.
 ///
@@ -24,12 +28,9 @@ pub struct DynamicThresholdDetector {
     // Fitted baseline stats (used for detect_point)
     baseline_mean: f64,
     baseline_std: f64,
-    // Ring buffer for streaming
+    /// The last `lookback` points, oldest at `ring_pos`.
     ring: Vec<f64>,
-    ring_sum: f64,
-    ring_sum_sq: f64,
     ring_pos: usize,
-    ring_count: usize,
     /// Seasonal phase offset: the number of training data points mod period.
     /// Used by `detect_point` to select the correct seasonal bucket.
     seasonal_phase: usize,
@@ -60,10 +61,7 @@ impl DynamicThresholdDetector {
             baseline_mean: 0.0,
             baseline_std: 0.0,
             ring: vec![0.0; lb],
-            ring_sum: 0.0,
-            ring_sum_sq: 0.0,
             ring_pos: 0,
-            ring_count: 0,
             seasonal_phase: 0,
             seasonal_means: Vec::new(),
             seasonal_stds: Vec::new(),
@@ -90,37 +88,33 @@ impl DynamicThresholdDetector {
     /// Build per-bucket seasonal statistics from training data.
     fn build_seasonal_stats(&mut self, values: &[f64]) {
         if let Some(period) = self.period {
-            let mut bucket_sums = vec![0.0; period];
-            let mut bucket_sum_sqs = vec![0.0; period];
-            let mut bucket_counts = vec![0usize; period];
-
+            let mut buckets = vec![Welford::default(); period];
             for (i, &v) in values.iter().enumerate() {
-                let b = i % period;
-                bucket_sums[b] += v;
-                bucket_sum_sqs[b] += v * v;
-                bucket_counts[b] += 1;
+                buckets[i % period].update(v, 1.0);
             }
-
-            self.seasonal_means = Vec::with_capacity(period);
-            self.seasonal_stds = Vec::with_capacity(period);
-
-            for b in 0..period {
-                let n = bucket_counts[b] as f64;
-                if n > 1.0 {
-                    let mean = bucket_sums[b] / n;
-                    let var = ((bucket_sum_sqs[b] - n * mean * mean) / (n - 1.0)).max(0.0);
-                    self.seasonal_means.push(mean);
-                    self.seasonal_stds.push(var.sqrt());
-                } else if n > 0.0 {
-                    let mean = bucket_sums[b] / n;
-                    self.seasonal_means.push(mean);
-                    self.seasonal_stds.push(0.0);
-                } else {
-                    self.seasonal_means.push(self.baseline_mean);
-                    self.seasonal_stds.push(self.baseline_std);
-                }
-            }
+            (self.seasonal_means, self.seasonal_stds) = buckets
+                .iter()
+                .map(|b| {
+                    if b.weight > 0.0 {
+                        (b.mean, b.stddev())
+                    } else {
+                        (self.baseline_mean, self.baseline_std)
+                    }
+                })
+                .unzip();
         }
+    }
+
+    /// Mean and standard deviation of one window, taken from its values each
+    /// time: running sums of squares lose the variance of a series that sits
+    /// on a large offset, and keep the rounding error of a spike for ever.
+    fn window_stats(window: &[f64]) -> (f64, f64) {
+        let mean = simd_mean(window);
+        (mean, simd_population_variance(window, mean).sqrt())
+    }
+
+    fn zscore(value: f64, mean: f64, std: f64) -> f64 {
+        ((value - mean) / scale_floor(std, mean)).abs()
     }
 
     #[inline]
@@ -142,26 +136,10 @@ impl AnomalyDetector for DynamicThresholdDetector {
         }
 
         // Compute baseline from full training data
-        let n = values.len() as f64;
-        let mean = values.iter().sum::<f64>() / n;
-        let var = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
-        self.baseline_mean = mean;
-        self.baseline_std = var.sqrt();
+        (self.baseline_mean, self.baseline_std) = Self::window_stats(values);
 
-        // Initialise ring buffer with last `lookback` values
-        self.ring = vec![0.0; self.lookback];
-        self.ring_sum = 0.0;
-        self.ring_sum_sq = 0.0;
+        self.ring = values[values.len() - self.lookback..].to_vec();
         self.ring_pos = 0;
-        self.ring_count = 0;
-        let start = values.len().saturating_sub(self.lookback);
-        for &v in &values[start..] {
-            self.ring[self.ring_pos] = v;
-            self.ring_sum += v;
-            self.ring_sum_sq += v * v;
-            self.ring_pos = (self.ring_pos + 1) % self.lookback;
-            self.ring_count += 1;
-        }
         // Build per-bucket seasonal statistics when period is configured
         self.build_seasonal_stats(values);
 
@@ -189,8 +167,6 @@ impl AnomalyDetector for DynamicThresholdDetector {
 
         let use_seasonal = self.period.is_some() && !self.seasonal_means.is_empty();
         let mut scores = Vec::with_capacity(values.len());
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
 
         for (i, &v) in values.iter().enumerate() {
             // Determine reference mean/std: prefer per-bucket seasonal stats
@@ -201,52 +177,17 @@ impl AnomalyDetector for DynamicThresholdDetector {
                     .unwrap_or(0);
                 (self.seasonal_means[b], self.seasonal_stds[b])
             } else {
-                // Compute stats from the window BEFORE adding the current point,
-                // so the point being scored does not dilute its own z-score.
-                //
-                // The rolling window only speaks once it is full. A partial
-                // window is not a smaller window, it is a worse estimator:
-                // with one prior sample the variance is *exactly* zero, so
-                // the second point of every series scored `z = inf` and was
-                // reported as an anomaly — on every series, always. The
-                // sibling detector never had this because it scores against a
-                // residual std fixed at fit time. Until the window
-                // fills, the fitted baseline is the honest estimate.
-                let count = i.min(self.lookback);
-                let (m, var) = if count >= self.lookback {
-                    let c = count as f64;
-                    let m = sum / c;
-                    let var = (sum_sq / c) - m * m;
-                    (m, var)
-                } else {
-                    (self.baseline_mean, self.baseline_std * self.baseline_std)
-                };
-                // Now accumulate the current point for future iterations.
-                sum += v;
-                sum_sq += v * v;
-                if i >= self.lookback {
-                    sum -= values[i - self.lookback];
-                    sum_sq -= values[i - self.lookback] * values[i - self.lookback];
+                // The window before the current point, so that the point does
+                // not dilute its own score. A partial window is a worse
+                // estimator, not a smaller one (one sample has no variance at
+                // all), so the fitted baseline stands in until it is full.
+                match i.checked_sub(self.lookback) {
+                    Some(start) => Self::window_stats(&values[start..i]),
+                    None => (self.baseline_mean, self.baseline_std),
                 }
-                // Periodic FP drift recomputation every 1024 steps.
-                // Count-based strategy — see moving_average.rs for rationale.
-                if i > 0 && i % 1024 == 0 {
-                    let start = (i + 1).saturating_sub(self.lookback);
-                    sum = values[start..=i].iter().sum();
-                    sum_sq = values[start..=i].iter().map(|&x| x * x).sum();
-                }
-                (m, var.max(0.0).sqrt())
             };
 
-            let raw = if std < 1e-15 {
-                if (v - mean).abs() < 1e-15 {
-                    0.0
-                } else {
-                    f64::INFINITY
-                }
-            } else {
-                ((v - mean) / std).abs()
-            };
+            let raw = Self::zscore(v, mean, std);
             let is_anomaly = raw > self.k;
             scores.push(AnomalyScore {
                 timestamp: timestamps[i],
@@ -287,28 +228,11 @@ impl AnomalyDetector for DynamicThresholdDetector {
                 (self.baseline_mean, self.baseline_std)
             }
         } else {
-            // Same rule as the batch path: a partial window is not an
-            // estimator, it is a source of zero-variance z-scores.
-            let count = self.ring_count.min(self.lookback);
-            if count >= self.lookback {
-                let c = count as f64;
-                let m = self.ring_sum / c;
-                let var = (self.ring_sum_sq / c) - m * m;
-                (m, var.max(0.0).sqrt())
-            } else {
-                (self.baseline_mean, self.baseline_std)
-            }
+            // `fit` leaves the window full; its order does not matter here.
+            Self::window_stats(&self.ring)
         };
 
-        let raw = if std < 1e-15 {
-            if (value - mean).abs() < 1e-15 {
-                0.0
-            } else {
-                f64::INFINITY
-            }
-        } else {
-            ((value - mean) / std).abs()
-        };
+        let raw = Self::zscore(value, mean, std);
         let score = AnomalyScore {
             timestamp,
             value,
@@ -326,30 +250,13 @@ impl AnomalyDetector for DynamicThresholdDetector {
             self.seasonal_phase = (self.seasonal_phase + 1) % period;
         }
 
-        // Update ring buffer for non-seasonal rolling statistics.
-        // Save old value BEFORE overwriting so eviction subtracts the correct entry.
-        let evicted = self.ring[self.ring_pos];
         self.ring[self.ring_pos] = value;
         self.ring_pos = (self.ring_pos + 1) % self.lookback;
-        self.ring_count += 1;
-        self.ring_sum += value;
-        self.ring_sum_sq += value * value;
-        if self.ring_count > self.lookback {
-            self.ring_sum -= evicted;
-            self.ring_sum_sq -= evicted * evicted;
-        }
 
-        // Periodically refit the baseline from the ring buffer
-        // to track concept drift. Without this, the baseline_mean/std
-        // computed during initial fit() grows stale.
+        // The baseline follows the stream, so that it does not go stale.
         self.points_since_refit += 1;
         if self.refit_interval > 0 && self.points_since_refit >= self.refit_interval {
-            let count = self.ring_count.min(self.lookback) as f64;
-            if count > 0.0 {
-                self.baseline_mean = self.ring_sum / count;
-                let var = (self.ring_sum_sq / count) - self.baseline_mean * self.baseline_mean;
-                self.baseline_std = var.max(0.0).sqrt();
-            }
+            (self.baseline_mean, self.baseline_std) = Self::window_stats(&self.ring);
             self.points_since_refit = 0;
         }
 
@@ -413,6 +320,40 @@ mod tests {
         );
     }
     use super::*;
+
+    /// The same readings on a large offset give the same verdicts, in batch,
+    /// point by point and per season.
+    #[test]
+    fn an_offset_does_not_change_a_verdict() {
+        let run = |offset: f64, period: Option<usize>| {
+            let ts: Vec<i64> = (0..400).collect();
+            let mut vals: Vec<f64> = (0..400)
+                .map(|i| offset + 0.01 * f64::from((i * 7) % 11))
+                .collect();
+            vals[300] += 0.2;
+            let mut det = DynamicThresholdDetector::new(Some(40), Some(3.0));
+            det.period = period;
+            det.fit(&ts[..200], &vals[..200]).unwrap();
+            let points: Vec<bool> = ts[200..]
+                .iter()
+                .zip(&vals[200..])
+                .map(|(&t, &v)| det.detect_point(t, v).unwrap().is_anomaly)
+                .collect();
+            let batch: Vec<bool> = det
+                .detect(&ts, &vals)
+                .unwrap()
+                .iter()
+                .map(|s| s.is_anomaly)
+                .collect();
+            (points, batch)
+        };
+        for period in [None, Some(4)] {
+            let plain = run(0.0, period);
+            assert!(plain.0[100] && plain.1[300]);
+            assert_eq!(plain.0.iter().filter(|a| **a).count(), 1);
+            assert!(run(1e7, period) == plain, "period {period:?}");
+        }
+    }
 
     #[test]
     fn adapts_to_changing_baseline() {

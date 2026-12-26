@@ -20,7 +20,7 @@
 //!
 //! WAL files start with a header:
 //! ```text
-//! [magic: b"CXWL"][version: u16]
+//! [magic: b"CHXW"][version: u16]
 //! ```
 //!
 //! Files are named `wal_{sequence_start}.cxwl` and rotated when they exceed
@@ -39,7 +39,7 @@ pub use writer::WalWriter;
 pub use writer::list_wal_files;
 
 /// WAL file magic bytes.
-pub const WAL_MAGIC: &[u8; 4] = b"CXWL";
+pub const WAL_MAGIC: &[u8; 4] = b"CHXW";
 
 /// Current WAL format version — 1, the first that ships.
 ///
@@ -65,10 +65,6 @@ pub enum WalRecordType {
     Data = 0,
     /// Batch write (multiple points in one atomic record).
     Batch = 1,
-    /// Schema change (measurement schema registration).
-    Schema = 2,
-    /// Tombstone (series deletion marker).
-    Tombstone = 3,
 }
 
 impl WalRecordType {
@@ -78,8 +74,6 @@ impl WalRecordType {
         match val {
             0 => Some(Self::Data),
             1 => Some(Self::Batch),
-            2 => Some(Self::Schema),
-            3 => Some(Self::Tombstone),
             _ => None,
         }
     }

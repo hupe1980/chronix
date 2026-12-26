@@ -2,12 +2,10 @@
 //! Every destructive background pass, running at once, against live writes.
 //!
 //! `integration::concurrent_write_flush_compact_query_stress` covers writes,
-//! flush, compaction and reads. The passes that *remove* data — delete,
-//! retention, garbage collection, rollup materialisation — have only ever run
-//! one at a time, with the database quiet around them, and they are exactly
-//! the ones whose defects three earlier audit passes found: a derived value
-//! computed from an input that kept moving — a watermark, a tombstone's
-//! segment set, retention's view of which shards have expired.
+//! flush, compaction and reads. These cover the passes that *remove* data —
+//! delete, retention, garbage collection, rollup materialisation — while
+//! their input keeps moving: a watermark, a tombstone's segment set,
+//! retention's view of which shards have expired.
 //!
 //! The invariant is the one a user has: **a point that was acknowledged and
 //! not deleted is readable, and a point that was deleted stays deleted.**
@@ -226,12 +224,9 @@ fn concurrent_maintenance_never_loses_an_acknowledged_write() {
 
 /// A delete issued while every background pass is running stays deleted.
 ///
-/// The tombstone lifecycle is the part three audit passes found defects in,
-/// and each fix was verified with the database quiet. Compaction rewrites the
-/// segments a tombstone names, garbage collection reclaims tombstones whose
-/// segments have left the catalog, and retention drops segments outright —
-/// so the three of them running *while* a delete is applied is the
-/// interleaving the design is subtle about.
+/// Compaction rewrites the segments a tombstone names, garbage collection
+/// reclaims tombstones whose segments have left the catalog, and retention
+/// drops segments outright; here all three run *while* a delete is applied.
 #[test]
 fn a_delete_survives_concurrent_compaction_gc_and_retention() {
     const HOSTS: usize = 6;

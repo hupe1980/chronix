@@ -26,7 +26,9 @@
 //! With [`QuantileConfig::conformal`], the residual quantile is taken at the
 //! finite-sample-corrected rank `⌈(n+1)(1-α)⌉/n` (Vovk et al.; Gibbs & Candès,
 //! NeurIPS 2021), which under exchangeability gives marginal coverage of at
-//! least `1-α` at the small calibration sizes a gateway has.
+//! least `1-α` at the small calibration sizes a gateway has. A sample too small
+//! for that at any rank is refused: a tail of `t` needs `1/t - 1` residuals, so
+//! a 90 % interval needs 19 at every step of the horizon.
 
 use crate::forecast::error::ForecastError;
 use crate::forecast::result::ForecastResult;
@@ -177,8 +179,8 @@ pub struct QuantileForecast {
     pub quantiles: Vec<Vec<f64>>,
     /// Number of residuals backing each horizon step's calibration.
     ///
-    /// Small counts mean wide sampling error in the quantile estimate; the
-    /// caller can use this to decide whether to trust a given horizon.
+    /// Always enough for the levels; more of them mean less sampling error in
+    /// the quantile estimate.
     pub calibration_counts: Vec<usize>,
 }
 
@@ -348,57 +350,28 @@ impl QuantileForecaster {
 
     /// Produce point forecasts plus calibrated quantiles for `horizon` steps.
     ///
-    /// Horizons beyond the calibrated range reuse the last calibrated step's
-    /// residual distribution, which is the most conservative available
-    /// estimate rather than a silent extrapolation.
-    ///
     /// # Errors
     ///
     /// Returns [`ForecastError::NotFitted`] if [`fit`](Self::fit) has not
-    /// been called, or propagates the underlying model's prediction errors.
+    /// been called, [`ForecastError::InvalidInput`] if some step of `horizon`
+    /// has too few residuals for the configured levels (the message names the
+    /// longest horizon that has enough), or the underlying model's prediction
+    /// errors.
     pub fn predict(&self, horizon: usize) -> Result<QuantileForecast, ForecastError> {
-        if !self.fitted {
-            return Err(ForecastError::NotFitted);
-        }
-        let base = self.model.predict(horizon)?;
-
         let mut levels = self.config.levels.clone();
-        levels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut quantiles = vec![Vec::with_capacity(horizon); levels.len()];
-        let mut counts = Vec::with_capacity(horizon);
-
-        for h in 0..horizon {
-            // Fall back to the widest calibrated horizon rather than
-            // extrapolating a distribution we never observed.
-            let bucket = h.min(self.residuals.len().saturating_sub(1));
-            let sample = self.residuals.get(bucket).map_or(&[][..], Vec::as_slice);
-            counts.push(sample.len());
-
-            let mut sorted: Vec<f64> = sample.iter().copied().filter(|v| v.is_finite()).collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-            for (i, &q) in levels.iter().enumerate() {
-                let offset = empirical_quantile(&sorted, q, self.config.conformal);
-                quantiles[i].push(self.config.clamp(base.values[h] + offset));
-            }
-        }
+        levels.sort_by(f64::total_cmp);
+        let (base, mut quantiles) = self.calibrated(horizon, &levels)?;
 
         // Quantiles must not cross: a finite sample can otherwise produce a
         // 90% bound below the 50% bound at a given horizon.
         enforce_monotonicity(&mut quantiles);
 
-        // The bounds are a physical fact about the quantity, so they hold
-        // for the point forecast too: a PV forecast of −66 W at night with
-        // an interval of [0, 450] is a contradiction the reader has to
-        // resolve by hand.
-        let point = base.values.iter().map(|&v| self.config.clamp(v)).collect();
         Ok(QuantileForecast {
             timestamps: base.timestamps,
-            point,
+            point: base.values,
             levels,
             quantiles,
-            calibration_counts: counts,
+            calibration_counts: self.residuals[..horizon].iter().map(Vec::len).collect(),
         })
     }
 
@@ -407,55 +380,75 @@ impl QuantileForecaster {
     ///
     /// # Errors
     ///
-    /// As [`predict`](Self::predict).
+    /// As [`predict`](Self::predict), and if `level` is not in `(0, 1)`.
     pub fn predict_interval(
         &self,
         horizon: usize,
         level: f64,
     ) -> Result<ForecastResult, ForecastError> {
-        if !self.fitted {
-            return Err(ForecastError::NotFitted);
+        if !(level > 0.0 && level < 1.0) {
+            return Err(ForecastError::InvalidInput(format!(
+                "interval level must be in (0, 1), got {level}"
+            )));
         }
         let tail = (1.0 - level) / 2.0;
-        let base = self.model.predict(horizon)?;
-        let (lo, hi) = self.quantiles_only(&base, horizon, tail, 1.0 - tail);
-
-        // The point forecast is clamped for the same reason the bounds are:
-        // `predict` already does it, and an unclamped point inside a clamped
-        // interval is a contradiction the reader has to resolve by hand.
-        let values = base.values.iter().map(|&v| self.config.clamp(v)).collect();
-
+        let (base, mut quantiles) = self.calibrated(horizon, &[tail, 1.0 - tail])?;
         Ok(ForecastResult {
-            values,
+            values: base.values,
             timestamps: base.timestamps,
-            confidence_lower: lo,
-            confidence_upper: hi,
+            confidence_upper: quantiles.pop().unwrap_or_default(),
+            confidence_lower: quantiles.pop().unwrap_or_default(),
             confidence_level: level,
         })
     }
 
-    fn quantiles_only(
+    /// The point forecast and one row of `horizon` values per level, all
+    /// within the configured domain.
+    ///
+    /// The bounds are a physical fact about the quantity, so they hold for
+    /// the point forecast too: an unclamped point inside a clamped interval
+    /// is a contradiction the reader has to resolve by hand.
+    fn calibrated(
         &self,
-        base: &ForecastResult,
         horizon: usize,
-        lo_level: f64,
-        hi_level: f64,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let mut lo = Vec::with_capacity(horizon);
-        let mut hi = Vec::with_capacity(horizon);
-        for h in 0..horizon {
-            let bucket = h.min(self.residuals.len().saturating_sub(1));
-            let sample = self.residuals.get(bucket).map_or(&[][..], Vec::as_slice);
-            let mut sorted: Vec<f64> = sample.iter().copied().filter(|v| v.is_finite()).collect();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            lo.push(self.config.clamp(
-                base.values[h] + empirical_quantile(&sorted, lo_level, self.config.conformal),
-            ));
-            hi.push(self.config.clamp(
-                base.values[h] + empirical_quantile(&sorted, hi_level, self.config.conformal),
-            ));
+        levels: &[f64],
+    ) -> Result<(ForecastResult, Vec<Vec<f64>>), ForecastError> {
+        if !self.fitted {
+            return Err(ForecastError::NotFitted);
         }
-        (lo, hi)
+        let needed = levels
+            .iter()
+            .map(|&q| residuals_needed(q))
+            .max()
+            .unwrap_or(1);
+        let usable = self
+            .residuals
+            .iter()
+            .take_while(|r| r.len() >= needed)
+            .count();
+        if horizon > usable {
+            return Err(ForecastError::InvalidInput(format!(
+                "a horizon of {horizon} steps is not calibrated: these levels need \
+                 {needed} residuals at every step, which this fit has for up to \
+                 {usable} steps; calibrate on more data or a longer \
+                 QuantileConfig::horizon, or ask for less extreme levels"
+            )));
+        }
+
+        let mut base = self.model.predict(horizon)?;
+        let mut quantiles = vec![Vec::with_capacity(horizon); levels.len()];
+        for (value, residuals) in base.values.iter().zip(&self.residuals) {
+            let mut sorted = residuals.clone();
+            sorted.sort_by(f64::total_cmp);
+            for (row, &q) in quantiles.iter_mut().zip(levels) {
+                let offset = empirical_quantile(&sorted, q, self.config.conformal);
+                row.push(self.config.clamp(value + offset));
+            }
+        }
+        for v in &mut base.values {
+            *v = self.config.clamp(*v);
+        }
+        Ok((base, quantiles))
     }
 
     /// Number of calibration residuals collected for horizon step `h`
@@ -484,6 +477,18 @@ fn record(residuals: &mut [Vec<f64>], predicted: &[f64], actual: &[f64], avail: 
     }
 }
 
+/// Fewest residuals whose extremes can bound a tail at quantile level `q`.
+///
+/// A new error exceeds the largest of `n` exchangeable ones with probability
+/// `1 / (n + 1)`, so a tail of `t = min(q, 1 - q)` needs `n ≥ 1/t - 1`. With
+/// fewer, no order statistic reaches the level and the interval would cover
+/// less than it claims.
+fn residuals_needed(q: f64) -> usize {
+    let tail = q.min(1.0 - q);
+    // The margin absorbs the rounding of levels such as `(1.0 - 0.9) / 2.0`.
+    (1.0 / tail - 1.0 - 1e-9).ceil().max(1.0) as usize
+}
+
 /// Empirical quantile of a sorted sample using linear interpolation
 /// (Hyndman & Fan type 7, the R/NumPy default).
 ///
@@ -491,12 +496,8 @@ fn record(residuals: &mut [Vec<f64>], predicted: &[f64], actual: &[f64], avail: 
 /// finite-sample correction: `⌈(n+1)q⌉/n` for an upper quantile and its mirror
 /// `1 − ⌈(n+1)(1−q)⌉/n` for a lower one. Applying the upper form to both tails
 /// would narrow the interval on the low side and raise the alert rate of every
-/// forecast-deviation trigger. Returns 0.0 for an empty sample, which degrades
-/// the interval to the point forecast rather than inventing a spread.
+/// forecast-deviation trigger. The sample must not be empty.
 fn empirical_quantile(sorted: &[f64], q: f64, conformal: bool) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
     let n = sorted.len();
     if n == 1 {
         return sorted[0];
@@ -673,11 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_sample_degrades_to_point_forecast() {
-        assert_eq!(empirical_quantile(&[], 0.9, true), 0.0);
-    }
-
-    #[test]
     fn calibrates_and_orders_quantiles() {
         let (ts, vals) = seasonal_series(200, 24);
         let cfg = QuantileConfig {
@@ -782,6 +778,47 @@ mod tests {
             width(19),
             width(0)
         );
+    }
+
+    fn calibrated(n: usize, window: usize, horizon: usize) -> QuantileForecaster {
+        let (ts, vals) = seasonal_series(n, 24);
+        let cfg = QuantileConfig {
+            initial_window: window,
+            ..QuantileConfig::central(0.9, horizon)
+        };
+        let mut qf = QuantileForecaster::new(|| Box::new(SesModel::new(Some(0.5))), cfg);
+        qf.fit(&ts, &vals).unwrap();
+        qf
+    }
+
+    /// The largest of `n` residuals bounds the next one with probability
+    /// `n / (n + 1)`, so a 5 % tail needs 19 of them and a 1 % tail 99.
+    #[test]
+    fn too_few_residuals_for_the_level_are_refused() {
+        // 24 origins: step h has 25 - h residuals, so 6 steps hold 19.
+        let qf = calibrated(54, 30, 12);
+        assert_eq!(qf.calibration_size(6), 19);
+        assert!(qf.predict(6).is_ok());
+        assert!(qf.predict_interval(6, 0.9).is_ok());
+        for refused in [
+            qf.predict(7).map(|_| ()),
+            qf.predict_interval(7, 0.9).map(|_| ()),
+        ] {
+            let message = refused.unwrap_err().to_string();
+            assert!(message.contains("up to 6 steps"), "{message}");
+        }
+        assert!(qf.predict_interval(1, 0.99).is_err());
+        assert!(qf.predict_interval(12, 0.5).is_ok());
+        assert!(qf.predict_interval(1, 1.0).is_err());
+    }
+
+    /// Nothing was observed about the error of a step past the calibrated
+    /// range.
+    #[test]
+    fn a_horizon_past_the_calibrated_range_is_refused() {
+        let qf = calibrated(300, 100, 4);
+        assert!(qf.predict(4).is_ok());
+        assert!(qf.predict(5).is_err());
     }
 
     #[test]

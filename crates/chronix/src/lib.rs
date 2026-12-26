@@ -47,8 +47,8 @@
 //! | `analytics` | on | Forecasting, anomaly detection, declared detectors |
 //! | `field-encryption` | on | Per-column AES-256-GCM |
 //! | `streaming` | off | Change feed, subscriptions, triggers and webhooks |
-//! | `security` | off | API keys, JWT, mTLS, Cedar policies, audit, namespaces |
-//! | `pipeline` | off | The real-time pipeline; implies `streaming` and `security` |
+//! | `security` | off | API keys, JWT, Cedar policies, audit, namespaces |
+//! | `pipeline` | off | The real-time pipeline; implies `analytics`, `streaming` and `security` |
 //! | `object-store` | off | Parquet cold tier on S3, GCS or Azure; implies `sql` |
 //!
 //! `default-features = false` is the smallest build: storage, PromQL,
@@ -63,8 +63,8 @@
 //! 3. **The re-exported engine crates** promise nothing beyond their own API.
 //!
 //! Before 1.0 a breaking change bumps the minor version. The on-disk format
-//! is frozen at generation 2. Every change is in the
-//! [changelog](https://github.com/hupe1980/chronix/blob/main/CHANGELOG.md).
+//! is version 1 and may change with it; from 1.0 it is frozen. Every change is
+//! in the [changelog](https://github.com/hupe1980/chronix/blob/main/CHANGELOG.md).
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -144,8 +144,8 @@ pub use tenancy::{NamespaceLimits, NamespaceUsage};
 pub mod prelude {
     pub use chronix_core::{
         BucketWidth, ChronixConfig, ChronixConfigBuilder, ChronixError, ColumnDef, ColumnRole,
-        ColumnType, CompressionCodec, Decimal, FieldValue, FloatEncoding, FsyncPolicy,
-        MeasurementSchema, Parallelism, Point, SeriesKey, TimeBucket, Timestamp,
+        ColumnType, CompressionCodec, Decimal, FieldValue, FsyncPolicy, MeasurementSchema,
+        Parallelism, Point, SeriesKey, TimeBucket, Timestamp,
     };
     pub use chronix_query::{AggFn, QueryBuilder, QueryPlan};
 

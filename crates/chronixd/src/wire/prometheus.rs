@@ -64,13 +64,13 @@ use crate::{prom_proto, prom_proto_v2};
 /// - Each sample → a point with field `value` (float64)
 pub async fn remote_write_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     axum::extract::Query(backfill): axum::extract::Query<crate::util::BackfillParam>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
     let version = negotiate(&headers)?;
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     // Guard against decompression bombs: check the declared decompressed
     // size before allocating memory.  We cap at `max_body_size` (default
     // 10 MB) to bound memory usage.
@@ -216,10 +216,10 @@ impl Written {
 /// matchers are translated to Chronix tag filters.
 pub async fn remote_read_handler(
     State(state): State<AppState>,
-    ns_ctx: Option<axum::extract::Extension<crate::namespace::NamespaceContext>>,
+    caller: crate::namespace::Caller,
     body: Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
-    let scope = crate::namespace::scope(&state, ns_ctx.as_ref().map(|e| &e.0)).map(str::to_string);
+    let scope = caller.scope.clone();
     // Guard against decompression bombs.
     let max_decompressed = state.config.server.max_body_size;
     let declared_len = snap::raw::decompress_len(&body)
@@ -240,10 +240,23 @@ pub async fn remote_read_handler(
         .map_err(|e| ServerError::BadRequest(format!("protobuf decode error: {e}")))?;
 
     let db = state.db.clone();
-    let response =
-        tokio::task::spawn_blocking(move || execute_read_request(&db, scope.as_deref(), &read_req))
-            .await
-            .map_err(|e| ServerError::Internal(e.to_string()))??;
+    let server = &state.config.server;
+    let limits = crate::query_slots::QueryLimits {
+        timeout: std::time::Duration::from_secs(server.prom_query_timeout_secs),
+        ..state.query_limits()
+    };
+    let mut budget = ReadBudget {
+        deadline: chronix::promql::eval::Deadline::after(limits.timeout),
+        bytes_left: match server.prom_max_result_bytes {
+            0 => usize::MAX,
+            bytes => bytes,
+        },
+    };
+    let response = limits
+        .blocking("server.prom_query_timeout_secs", move || {
+            execute_read_request(&db, scope.as_deref(), &read_req, &mut budget)
+        })
+        .await?;
 
     // Encode + compress response
     let encoded = response.encode_to_vec();
@@ -320,7 +333,7 @@ fn convert_write_request_v2(
                 .map_err(|e| ServerError::BadRequest(e.to_string()))?;
             let mut fields = BTreeMap::new();
             fields.insert(VALUE_FIELD.to_string(), FieldValue::F64(value));
-            let point = Point::new(key, fields, sample.timestamp * 1_000_000)
+            let point = Point::new(key, fields, wire_time_ns(sample.timestamp)?)
                 .map_err(|e| ServerError::BadRequest(e.to_string()))?;
             let Some(point) = with_wire_start(point, sample.start_timestamp) else {
                 continue;
@@ -341,6 +354,13 @@ fn convert_write_request_v2(
     }
 
     Ok((points, written))
+}
+
+/// A sample's time in nanoseconds. One past the year 2262 has none, and
+/// wrapping would file it in another century.
+fn wire_time_ns(ms: i64) -> Result<i64, ServerError> {
+    ms.checked_mul(1_000_000)
+        .ok_or_else(|| ServerError::BadRequest(format!("sample time {ms} ms is out of range")))
 }
 
 /// A remote write 2.0 start timestamp in nanoseconds, or `None` when unset.
@@ -456,7 +476,7 @@ fn convert_write_request(
             };
 
             // Prometheus sends timestamps in milliseconds; Chronix uses nanoseconds
-            let timestamp_ns = sample.timestamp * 1_000_000;
+            let timestamp_ns = wire_time_ns(sample.timestamp)?;
 
             let key = SeriesKey::new(&measurement, tags.clone())
                 .map_err(|e| ServerError::BadRequest(e.to_string()))?;
@@ -549,7 +569,7 @@ fn histogram_point(
         VALUE_FIELD.to_string(),
         FieldValue::Histogram(Box::new(histogram)),
     );
-    Point::new(key, fields, w.timestamp * 1_000_000)
+    Point::new(key, fields, wire_time_ns(w.timestamp)?)
         .map(Some)
         .map_err(|e| ServerError::BadRequest(e.to_string()))
 }
@@ -591,15 +611,47 @@ fn execute_read_request(
     db: &Arc<Chronix>,
     namespace: Option<&str>,
     req: &prom_proto::ReadRequest,
+    budget: &mut ReadBudget,
 ) -> Result<prom_proto::ReadResponse, ServerError> {
     let mut results = Vec::new();
 
     for query in &req.queries {
-        let timeseries = execute_single_query(db, namespace, query)?;
+        let timeseries = execute_single_query(db, namespace, query, budget)?;
         results.push(prom_proto::QueryResult { timeseries });
     }
 
     Ok(prom_proto::ReadResponse { results })
+}
+
+/// What one remote read may still spend.
+///
+/// The answer is held whole before it is compressed, and a federating
+/// Prometheus asks for every series it can name.
+struct ReadBudget {
+    deadline: Option<chronix::promql::eval::Deadline>,
+    /// Bytes of samples.
+    bytes_left: usize,
+}
+
+impl ReadBudget {
+    /// Fail once the client has been told of a timeout, so that the scan ends
+    /// with the request.
+    fn check_deadline(&self) -> Result<(), ServerError> {
+        self.deadline
+            .map_or(Ok(()), chronix::promql::eval::Deadline::check)
+            .map_err(|e| ServerError::BadRequest(e.to_string()))
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<(), ServerError> {
+        self.bytes_left = self.bytes_left.checked_sub(bytes).ok_or_else(|| {
+            ServerError::BadRequest(
+                "the result is larger than server.prom_max_result_bytes; read a shorter range or \
+                 fewer series"
+                    .into(),
+            )
+        })?;
+        Ok(())
+    }
 }
 
 /// One sample read back out of a column, before it is filed by kind.
@@ -725,10 +777,11 @@ fn execute_single_query(
     db: &Arc<Chronix>,
     namespace: Option<&str>,
     query: &prom_proto::Query,
+    budget: &mut ReadBudget,
 ) -> Result<Vec<prom_proto::TimeSeries>, ServerError> {
     let mut out = Vec::new();
     for metric in resolve_metrics(db, namespace, query)? {
-        out.extend(read_one_metric(db, namespace, query, &metric)?);
+        out.extend(read_one_metric(db, namespace, query, &metric, budget)?);
     }
     Ok(out)
 }
@@ -739,6 +792,7 @@ fn read_one_metric(
     namespace: Option<&str>,
     query: &prom_proto::Query,
     metric: &chronix::promql::MetricRef,
+    budget: &mut ReadBudget,
 ) -> Result<Vec<prom_proto::TimeSeries>, ServerError> {
     let measurement = metric.measurement.as_str();
     // Equality matchers are pushed into the scan; the rest are applied per
@@ -812,6 +866,7 @@ fn read_one_metric(
     let mut series_map: BTreeMap<BTreeMap<String, String>, Collected> = BTreeMap::new();
 
     for batch in db.execute_iter(&plan).map_err(ServerError::Db)? {
+        budget.check_deadline()?;
         let batch = batch.map_err(ServerError::Db)?;
         let batch = &batch;
         let schema = batch.schema();
@@ -890,6 +945,10 @@ fn read_one_metric(
             }
 
             let entry = series_map.entry(row_tags).or_default();
+            budget.spend(match &sample {
+                Value::Float(_) => std::mem::size_of::<prom_proto::Sample>(),
+                Value::Histogram(h) => h.encoded_len(),
+            })?;
             match sample {
                 Value::Float(value) => entry.samples.push(prom_proto::Sample {
                     value,

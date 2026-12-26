@@ -1,17 +1,8 @@
 name: Benchmarks
 
-# A performance regression used to be found by somebody running Criterion on
-# purpose. This job runs it instead.
-#
-# The comparison is against the pull request's **merge base**, measured on the
-# same runner in the same job. That matters: GitHub's shared runners vary by
-# well over 20% between jobs, so a gate that compares against a number committed
-# to the repository measures the runner, not the change. Measuring both sides
-# back to back cancels most of that out.
-#
-# It is deliberately *not* part of the required CI set. A benchmark gate that
-# blocks merges on a noisy signal trains people to re-run it, which is how a
-# test stops being read (QUALITY.md §3).
+# Compares a pull request with its merge base, measured in the same job: shared
+# runners vary by more than 20% between jobs, so a committed number would measure
+# the runner. Not a required check, because the signal is noisy.
 
 on:
   pull_request:
@@ -47,10 +38,8 @@ jobs:
       - name: Install critcmp
         run: cargo install critcmp --locked
 
-      # The subset is the hot paths with a claim attached to them
-      # the codecs, the WAL and memtable write path,
-      # and the end-to-end engine benches. The analytics and server benches are
-      # slower and are left to the scheduled full run.
+      # The codecs, the write path and the engine end to end. The analytics and
+      # server benches are slower and not compared here.
       - name: Benchmark the pull request
         run: |
           set -euo pipefail

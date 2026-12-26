@@ -72,16 +72,19 @@ fn bench_insert_concurrent(c: &mut Criterion) {
     });
 }
 
-fn bench_scan_all(c: &mut Criterion) {
+fn bench_scan_measurement(c: &mut Criterion) {
     let mt = Memtable::new();
     for i in 0..10_000 {
         mt.insert(&make_point(i % 10, i as i64 * 1_000_000_000, i as f64))
             .unwrap();
     }
 
-    c.bench_function("memtable_scan_all_10K", |b| {
+    c.bench_function("memtable_scan_measurement_10K", |b| {
         b.iter(|| {
-            black_box(mt.scan_all());
+            black_box(
+                mt.scan_measurement("cpu", &|_| true, i64::MIN, i64::MAX)
+                    .unwrap(),
+            );
         });
     });
 }
@@ -112,7 +115,7 @@ criterion_group!(
     benches,
     bench_insert_sequential,
     bench_insert_concurrent,
-    bench_scan_all,
+    bench_scan_measurement,
     bench_scan_series,
 );
 criterion_main!(benches);

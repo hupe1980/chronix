@@ -3,10 +3,8 @@
 //!
 //! Every test here drives a database over a span longer than one sitting:
 //! writes that stop, devices that come and go, shards that expire while a
-//! rollup still needs them. That is the design partner's deployment — an
-//! unattended gateway with days-long offline stretches — and it is the one
-//! shape the rest of the suite never runs, because every other test writes
-//! its data and asserts within the same second.
+//! rollup still needs them. That is an unattended gateway with days-long
+//! offline stretches.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -323,10 +321,7 @@ fn resident_memory_is_the_sum_of_its_terms_at_every_size() {
     );
     assert_eq!(
         stats.resident_memory_bytes(),
-        stats.memtable_memory_bytes
-            + stats.interner_memory_bytes
-            + stats.wal_buffer_bytes
-            + stats.catalog_memory_bytes,
+        stats.memtable_memory_bytes + stats.wal_buffer_bytes + stats.catalog_memory_bytes,
         "resident memory must be the sum of every term it reports"
     );
     assert!(

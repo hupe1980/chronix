@@ -1,6 +1,6 @@
 //! Lifecycle methods for [`Chronix`] — flush, close, compaction, GC, retention.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use metrics::{counter, gauge, histogram};
@@ -11,7 +11,7 @@ use chronix_engine::index::{CatalogColumnStats, SegmentCatalogEntry};
 use chronix_engine::memtable::FlushResult;
 use chronix_query::plan::QueryPlan;
 
-use chronix_engine::compaction::CompactionExecutor;
+use chronix_engine::compaction::{CompactionExecutor, CompactionTask};
 
 use crate::error::{DbError, Result};
 use crate::export::ParquetExportConfig;
@@ -32,6 +32,23 @@ impl super::Chronix {
     /// lost by a failed flush.
     #[must_use = "flush errors may indicate data not persisted"]
     pub fn flush(&self) -> Result<Vec<FlushResult>> {
+        self.flush_where(|_| true)
+    }
+
+    /// Flush the memtables of shards that live writes can no longer reach.
+    ///
+    /// What the maintenance interval does on its own. The open shards stay in
+    /// memory, where the WAL already makes them durable, until they fill up
+    /// or close: writing them out every interval makes compaction rewrite
+    /// the open hour over and over.
+    pub(crate) fn flush_closed_shards(&self) -> Result<Vec<FlushResult>> {
+        let Some(oldest_live) = self.shards.oldest_live_shard() else {
+            return Ok(Vec::new());
+        };
+        self.flush_where(|shard| shard < oldest_live)
+    }
+
+    fn flush_where(&self, wanted: impl Fn(ShardId) -> bool) -> Result<Vec<FlushResult>> {
         let _active = self.write_operation("flush")?;
         let start = std::time::Instant::now();
         self.check_open()?;
@@ -40,6 +57,9 @@ impl super::Chronix {
         let mut all_results = Vec::new();
         let mut first_error: Option<DbError> = None;
         for shard_id in self.shards.shard_ids() {
+            if !wanted(shard_id) {
+                continue;
+            }
             match self.flush_shard(shard_id) {
                 Ok(results) => all_results.extend(results),
                 Err(e) => {
@@ -474,7 +494,7 @@ impl super::Chronix {
                 .filter(|e| !protected.contains(&e.segment_id))
                 .cloned()
                 .collect();
-            let retired = self.retire_segments(&doomed);
+            let retired = self.expire_segments(&doomed);
             total_segments += retired.total();
             total_bytes += retired.bytes_freed;
             segments_awaiting_readers += retired.deferred;
@@ -530,7 +550,7 @@ impl super::Chronix {
                 })
                 .collect();
 
-            let retired = self.retire_segments(&seg_to_drop);
+            let retired = self.expire_segments(&seg_to_drop);
             total_segments += retired.total();
             total_bytes += retired.bytes_freed;
             segments_awaiting_readers += retired.deferred;
@@ -677,22 +697,28 @@ impl super::Chronix {
 
     // ── Compaction ──────────────────────────────────────────────────
 
-    /// Run compaction on all eligible shards.
+    /// Flush everything, bring rollups up to date, and merge small segments.
     ///
-    /// Uses the `CompactionPicker` to identify shards with enough L0
-    /// segments to merit compaction, then runs the
-    /// [`CompactionExecutor`] for each task. Input segments are removed
-    /// from the catalog and disk after successful compaction.
+    /// The maintenance thread does the same on its interval, except that it
+    /// leaves the open shards in memory. One merge pass runs at a time; a
+    /// concurrent call returns `0`.
     ///
     /// # Returns
     ///
-    /// The number of compaction tasks executed.
+    /// The number of merges completed.
     ///
     /// # Errors
     ///
     /// Returns an error if the database is closed or I/O fails.
-    #[allow(clippy::too_many_lines)]
     pub fn compact(&self) -> Result<usize> {
+        let _active = self.write_operation("compaction")?;
+        self.check_open()?;
+        self.flush()?;
+        self.merge_segments()
+    }
+
+    /// The rollup and merge half of [`compact`](Self::compact).
+    pub(crate) fn merge_segments(&self) -> Result<usize> {
         let _active = self.write_operation("compaction")?;
         self.check_open()?;
 
@@ -710,9 +736,6 @@ impl super::Chronix {
         }
         let _guard = CompactionGuard(&self.compaction_running);
 
-        // Flush first so all memtable data is in segments
-        self.flush()?;
-
         // Rollups ride on the background pass whether or not anything gets
         // compacted: a bucket becomes final by time passing, not by segment
         // count — and a gateway writing a few megabytes an hour never
@@ -723,28 +746,34 @@ impl super::Chronix {
             warn!(error = %e, "Rollup materialisation failed");
         }
 
-        // Leased for the merge: a task opens its inputs on a worker thread,
-        // minutes after this snapshot on a large shard, and retention or a
-        // drop running beside it would otherwise unlink one and fail the
-        // task. Released before the results are processed, because this pass
-        // *retires* those same inputs and a pass holding its own lease would
-        // defer its own reclamation. See `db::leases`.
-        let (segments, input_lease) = {
-            let catalog = self.catalog.read();
-            let segs: Vec<SegmentCatalogEntry> = catalog
+        // Inputs are chosen, leased, and their outputs' ids reserved under one
+        // lock, so a segment flushed from here on sorts after the output and
+        // keeps winning over what the merge carries.
+        //
+        // The lease is there because a task opens its inputs on a worker
+        // thread, minutes later on a large shard, and retention or a drop
+        // would otherwise unlink one. It is released before the results are
+        // processed: this pass *retires* those inputs, and holding its own
+        // lease would defer its own reclamation. See `db::leases`.
+        let segments_dir = self.segments_dir();
+        let (tasks, tombstones, input_lease) = {
+            let mut catalog = self.catalog.write();
+            let segments: Vec<SegmentCatalogEntry> = catalog
                 .all_segments()
                 .into_iter()
                 .filter(|e| e.state == SegmentState::Active)
                 .cloned()
                 .collect();
-            let lease = self
-                .segment_leases
-                .acquire(segs.iter().map(|e| e.segment_id));
-            (segs, lease)
+            let tasks = self
+                .compaction_picker
+                .pick(&segments, &segments_dir, || catalog.next_segment_id());
+            let lease = self.segment_leases.acquire(
+                tasks
+                    .iter()
+                    .flat_map(|t| t.input_segments.iter().map(|e| e.segment_id)),
+            );
+            (tasks, std::sync::Arc::clone(catalog.tombstones()), lease)
         };
-
-        let segments_dir = self.config.data_dir.join("segments");
-        let tasks = self.compaction_picker.pick(&segments, &segments_dir);
 
         // Emit compaction backlog metrics.
         let pending_input_segments: usize = tasks.iter().map(|t| t.input_segments.len()).sum();
@@ -755,23 +784,12 @@ impl super::Chronix {
             return Ok(0);
         }
 
-        let executor = CompactionExecutor::new(
-            self.config.compression != chronix_core::CompressionCodec::None,
-            self.config.float_encoding,
-            65_536,
-            self.config.compression,
-            3,
-        );
-        // A compaction reads segments and writes a new one, so it has to
-        // carry both halves of the encryption or it decrypts the inputs and
-        // writes the column back in plaintext.
+        let executor = CompactionExecutor::new(self.segment_writer.clone());
         #[cfg(feature = "field-encryption")]
         let executor = match &self.field_encryption {
-            Some(enc) => executor
-                .with_field_encryption(enc.writer.clone(), std::sync::Arc::clone(&enc.reader)),
+            Some(enc) => executor.with_keys(std::sync::Arc::clone(&enc.reader)),
             None => executor,
         };
-        let tombstones = self.tombstones.read().clone();
         let mut completed = 0;
         let compaction_start = std::time::Instant::now();
 
@@ -793,7 +811,7 @@ impl super::Chronix {
                     .map(|task| {
                         let executor = &executor;
                         let tombstones = &tombstones;
-                        s.spawn(move || executor.execute(task, tombstones))
+                        s.spawn(move || executor.execute(task, tombstones, &self.stop_maintenance))
                     })
                     .collect();
                 for h in handles {
@@ -809,165 +827,24 @@ impl super::Chronix {
         // Every input has been read; from here the pass only opens outputs.
         drop(input_lease);
 
-        // Process results sequentially — catalog/index updates require
-        // write locks and must not race.
+        // Published one by one: each takes the locks a delete takes.
         for (task, result) in tasks.iter().zip(execution_results) {
-            match result {
-                Ok(meta) if meta.row_count == 0 => {
-                    // All rows tombstoned — no output segment to register,
-                    // so the inputs are simply retired.
-                    self.retire_segments(&task.input_segments);
-
-                    info!(
-                        shard = %task.shard_id,
-                        input = task.input_segments.len(),
-                        "Compaction: all rows tombstoned — input segments cleaned up"
-                    );
-                    completed += 1;
-                }
-                Ok(meta) => {
-                    // Register the new compacted segment
-                    let mut catalog = self.catalog.write();
-                    // A drop or retention may have retired an input while the
-                    // worker was merging it. Publishing the result would make
-                    // those rows visible again.
-                    let inputs: HashSet<_> =
-                        task.input_segments.iter().map(|e| e.segment_id).collect();
-                    let active = catalog
-                        .get_segments_for_shard(&task.shard_id)
-                        .iter()
-                        .filter(|e| {
-                            e.state == SegmentState::Active && inputs.contains(&e.segment_id)
-                        })
-                        .count();
-                    if active != inputs.len() {
-                        self.lock.unlink_segment_files(&task.output)?;
-                        continue;
-                    }
-                    let segment_id = catalog.next_segment_id();
-
-                    let col_stats: Vec<CatalogColumnStats> = match self.open_segment(&meta.path) {
-                        Ok(reader) => reader
-                            .column_metadata()
-                            .iter()
-                            .map(|cm| CatalogColumnStats {
-                                name: cm.name.clone(),
-                                data_type: cm.data_type,
-                                role: cm.role,
-                                decimal_scale: cm.decimal_scale,
-                                stats: cm.stats.clone(),
-                            })
-                            .collect(),
-                        Err(e) => {
-                            warn!(
-                                segment = %meta.path.display(),
-                                error = %e,
-                                "Could not read column stats for compacted segment"
-                            );
-                            Vec::new()
-                        }
-                    };
-
-                    let entry = SegmentCatalogEntry {
-                        segment_id,
-                        shard_id: task.shard_id,
-                        measurement: task.input_segments[0].measurement.clone(),
-                        file: task.output.clone(),
-                        min_timestamp: meta.min_timestamp,
-                        max_timestamp: meta.max_timestamp,
-                        row_count: meta.row_count,
-                        series_count: meta.series_count,
-                        byte_size: meta.byte_size,
-                        row_group_count: meta.row_group_count,
-                        column_count: meta.column_count,
-                        column_stats: col_stats,
-                        state: SegmentState::Active,
-                    };
-                    // Output in, inputs out, tombstones retargeted — one
-                    // step, so a delete issued during the merge keeps
-                    // masking the rows the merge carried over.
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let inputs: Vec<chronix_core::SegmentId> =
-                        task.input_segments.iter().map(|s| s.segment_id).collect();
-                    catalog.complete_compaction(entry, &inputs, now_ms)?;
-                    // Keep the in-memory set in step with the catalog's.
-                    self.tombstones.write().extend_to_compaction_output(
-                        &inputs.iter().map(|i| i.0).collect::<Vec<_>>(),
-                        segment_id.0,
-                    );
-
-                    // The writer already knows the compacted segment's
-                    // series; persist them beside it before the old index
-                    // entries go, so a concurrent tag-filtered query never
-                    // sees a window with neither.
-                    if let Err(e) = chronix_engine::index::series_index::write(
-                        &meta.path,
-                        &meta.series_keys,
-                        chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
-                    ) {
-                        warn!(
-                            segment = %meta.path.display(),
-                            error = %e,
-                            "Failed to write series index for compacted segment"
-                        );
-                    }
-
-                    // Clean up the inputs' derived index entries. Their
-                    // files are kept until the reclamation below.
-                    {
-                        let mut blooms = self.blooms.write();
-                        for input in &task.input_segments {
-                            blooms.remove(&input.segment_id.0);
-                            self.segment_cache.invalidate_segment(input.segment_id);
-                        }
-                    }
-
-                    // Atomically swap old tag index entries with new ones —
-                    // no window where concurrent queries miss data.
-                    let tag_pairs =
-                        chronix_engine::index::series_index::tag_pairs(&meta.series_keys);
-                    if !tag_pairs.is_empty() {
-                        let old_ids: Vec<chronix_core::SegmentId> =
-                            task.input_segments.iter().map(|s| s.segment_id).collect();
-                        self.tag_index
-                            .replace_segments(&old_ids, segment_id, &tag_pairs);
-                    }
-                    if let Some(bloom) =
-                        chronix_engine::index::series_index::bloom(&meta.series_keys)
-                    {
-                        self.blooms.write().insert(segment_id.0, bloom);
-                    }
-
-                    // The inputs are already out of every query — the catalog
-                    // swap above retired them in one transaction with the
-                    // output, which is what keeps a delete issued mid-merge
-                    // masking the rows the merge carried over. Their bytes go
-                    // now unless a scan snapshotted them first, in which case
-                    // the next `gc()` finishes the job.
-                    self.reclaim_retired(
-                        &mut catalog,
-                        &task.input_segments,
-                        &mut Retired::default(),
-                    );
-
-                    info!(
-                        shard = %task.shard_id,
-                        input = task.input_segments.len(),
-                        output_rows = meta.row_count,
-                        output_bytes = meta.byte_size,
-                        "Compaction task completed"
-                    );
-                    completed += 1;
-                }
+            if matches!(
+                result,
+                Err(chronix_engine::compaction::CompactionError::Cancelled)
+            ) {
+                info!(shard = %task.shard_id, "compaction stopped: the database is closing");
+                continue;
+            }
+            let outcome = result
+                .map_err(|e| DbError::Internal(format!("compaction: {e}")))
+                .and_then(|meta| self.publish_merge(task, meta.as_ref()));
+            match outcome {
+                Ok(true) => completed += 1,
+                Ok(false) => {}
                 Err(e) => {
-                    warn!(
-                        shard = %task.shard_id,
-                        error = %e,
-                        "Compaction task failed"
-                    );
+                    counter!("chronix_compaction_failures_total").increment(1);
+                    warn!(shard = %task.shard_id, error = %e, "Compaction task failed");
                 }
             }
         }
@@ -992,22 +869,85 @@ impl super::Chronix {
             self.gc_tombstones();
         }
 
-        if completed > 0 {
-            // After compaction, check for overlapping segments in
-            // all measurements that were compacted.
-            {
-                let compacted_measurements: HashSet<String> = tasks
-                    .iter()
-                    .filter_map(|t| t.input_segments.first())
-                    .map(|s| s.measurement.clone())
-                    .collect();
-                for m in &compacted_measurements {
-                    self.detect_segment_overlaps(m);
-                }
+        Ok(completed)
+    }
+
+    /// Put a finished merge in place of its inputs. Returns `false`, with the
+    /// output removed, if an input was retired while the merge ran.
+    fn publish_merge(
+        &self,
+        task: &CompactionTask,
+        meta: Option<&chronix_engine::segment::SegmentMeta>,
+    ) -> Result<bool> {
+        // A delete holds this for read from listing the segments it scans to
+        // recording its tombstones against them. Swapping them for the output
+        // in between would leave the deleted rows alive in it.
+        let _no_delete_in_flight = self.rollup_pass.write();
+
+        let Some(meta) = meta else {
+            // Every row was deleted: there is no output to publish.
+            self.retire_segments(&task.input_segments);
+            return Ok(true);
+        };
+
+        // Derived data first. The catalog entry is the moment the segment
+        // exists for anyone else.
+        chronix_engine::index::series_index::write(
+            &meta.path,
+            &meta.series_keys,
+            chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
+        )?;
+        let entry = catalog_entry(
+            task.output_id,
+            task.shard_id,
+            task.input_segments[0].measurement.clone(),
+            task.output.clone(),
+            meta,
+        );
+        let inputs: Vec<chronix_core::SegmentId> =
+            task.input_segments.iter().map(|s| s.segment_id).collect();
+
+        let mut catalog = self.catalog.write();
+        // Retention or a drop may have retired an input. Publishing the result
+        // would make those rows visible again.
+        let active = catalog
+            .get_segments_for_shard(&task.shard_id)
+            .iter()
+            .filter(|e| e.state == SegmentState::Active && inputs.contains(&e.segment_id))
+            .count();
+        if active != inputs.len() {
+            self.lock.unlink_segment_files(&task.output)?;
+            return Ok(false);
+        }
+        // Output in, inputs out, tombstones extended to the output: one record.
+        catalog.complete_compaction(entry, &inputs, super::unix_ms_now())?;
+
+        {
+            let mut blooms = self.blooms.write();
+            for input in &inputs {
+                blooms.remove(&input.0);
+            }
+            if let Some(bloom) = chronix_engine::index::series_index::bloom(&meta.series_keys) {
+                blooms.insert(task.output_id.0, bloom);
             }
         }
+        self.tag_index.replace_segments(
+            &inputs,
+            task.output_id,
+            &chronix_engine::index::series_index::tag_pairs(&meta.series_keys),
+        );
 
-        Ok(completed)
+        // The inputs' bytes go now, unless a scan snapshotted them first; then
+        // the next `gc()` finishes the job.
+        self.reclaim_retired(&mut catalog, &task.input_segments, &mut Retired::default());
+        info!(
+            shard = %task.shard_id,
+            input = inputs.len(),
+            output_rows = meta.row_count,
+            output_bytes = meta.byte_size,
+            "Compaction task completed"
+        );
+        Ok(true)
     }
 
     /// Retire a set of segments.
@@ -1027,6 +967,33 @@ impl super::Chronix {
     /// The caller must hold no catalog or bloom lock.
     pub(crate) fn retire_segments(&self, entries: &[SegmentCatalogEntry]) -> Retired {
         self.retire_segments_locked(&mut self.catalog.write(), entries)
+    }
+
+    /// Retire segments whose rows leave the database for good, after telling
+    /// every rollup that reads them. The record comes first: a crash between
+    /// the two leaves a tier that refuses a repair it could still have made,
+    /// and the other order leaves one that wipes its own history.
+    pub(crate) fn expire_segments(&self, entries: &[SegmentCatalogEntry]) -> Retired {
+        let mut changed = Vec::new();
+        {
+            let mut registry = self.rollup_registry.write();
+            for entry in entries {
+                changed.extend(
+                    registry
+                        .expire_source(&entry.measurement, entry.max_timestamp.saturating_add(1)),
+                );
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        if let Err(e) = self.persist_rollup_states(&changed) {
+            warn!(error = %e, "could not record which rollup input is expiring; keeping the segments");
+            return Retired {
+                failed: entries.len(),
+                ..Retired::default()
+            };
+        }
+        self.retire_segments(entries)
     }
 
     pub(super) fn retire_segments_locked(
@@ -1051,7 +1018,6 @@ impl super::Chronix {
                         Ok(true) => {
                             blooms.remove(&entry.segment_id.0);
                             self.tag_index.remove_segment(entry.segment_id);
-                            self.segment_cache.invalidate_segment(entry.segment_id);
                             marked.push(entry);
                         }
                         Ok(false) => {} // A concurrent pass already retired it.
@@ -1323,11 +1289,6 @@ impl super::Chronix {
         });
         match outcome {
             Ok(results) => {
-                let flushed_measurements: HashSet<&str> =
-                    results.iter().map(|r| r.measurement.as_str()).collect();
-                for m in flushed_measurements {
-                    self.detect_segment_overlaps(m);
-                }
                 let shard_label = shard_id.to_string();
                 histogram!("chronix_flush_shard_duration_seconds", "shard" => shard_label.clone())
                     .record(shard_flush_start.elapsed().as_secs_f64());
@@ -1344,22 +1305,29 @@ impl super::Chronix {
         }
     }
 
-    /// Register freshly written segments: catalog entry, metadata cache,
-    /// series sidecar, bloom and tag index.
+    /// Register the segments of one flush: all of them in one catalog record.
+    ///
+    /// Everything that can fail runs before that record, because on an error
+    /// the caller deletes the files and keeps the memtable. A catalog that
+    /// already named some of them would then refer to files that are gone.
     fn register_flushed(&self, shard_id: ShardId, results: &[FlushResult]) -> Result<()> {
         let segments_dir = self.segments_dir();
+        let mut files = Vec::with_capacity(results.len());
         for result in results {
             let meta = &result.segment_meta;
             // The writer is handed an absolute path and the catalog stores a
-            // relative one, so this is the one place the two meet. A segment
-            // written outside the segments directory is a bug in the flush
-            // configuration, not a row to record.
-            let segment_file = chronix_core::SegmentFile::from_absolute(&meta.path, &segments_dir)
+            // relative one, so this is the one place the two meet.
+            let file = chronix_core::SegmentFile::from_absolute(&meta.path, &segments_dir)
                 .map_err(|e| {
                     DbError::Internal(format!(
                         "flushed segment is not in the segments directory: {e}"
                     ))
                 })?;
+            chronix_engine::index::series_index::write(
+                &meta.path,
+                &result.segment_meta.series_keys,
+                chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
+            )?;
             debug!(
                 shard = %shard_id,
                 measurement = %result.measurement,
@@ -1367,119 +1335,44 @@ impl super::Chronix {
                 rows = meta.row_count,
                 "Shard flushed to segment"
             );
+            files.push(file);
+        }
+
+        let ids: Vec<chronix_core::SegmentId> = {
+            let mut catalog = self.catalog.write();
+            let entries: Vec<SegmentCatalogEntry> = results
+                .iter()
+                .zip(files)
+                .map(|(result, file)| {
+                    catalog_entry(
+                        catalog.next_segment_id(),
+                        shard_id,
+                        result.measurement.clone(),
+                        file,
+                        &result.segment_meta,
+                    )
+                })
+                .collect();
+            let ids = entries.iter().map(|e| e.segment_id).collect();
+            catalog.add_segments(entries)?;
+            ids
+        };
+
+        let mut blooms = self.blooms.write();
+        for (result, id) in results.iter().zip(ids) {
+            Self::index_series_keys(
+                &mut blooms,
+                &self.tag_index,
+                id,
+                &result.segment_meta.series_keys,
+            );
+            let meta = &result.segment_meta;
             if meta.uncompressed_bytes > 0 && meta.byte_size > 0 {
                 histogram!("chronix_segment_compression_ratio")
                     .record(meta.uncompressed_bytes as f64 / meta.byte_size as f64);
             }
-
-            // The sidecar first: it is derived data, and a segment without
-            // one is rebuilt at open, but the catalog entry is the moment the
-            // segment exists as far as anyone else is concerned.
-            chronix_engine::index::series_index::write(
-                &meta.path,
-                &result.series_keys,
-                chronix_engine::index::series_index::SegmentStamp::of(&meta.header),
-            )?;
-
-            let col_stats: Vec<CatalogColumnStats> = meta
-                .column_metas
-                .iter()
-                .map(|cm| CatalogColumnStats {
-                    name: cm.name.clone(),
-                    data_type: cm.data_type,
-                    role: cm.role,
-                    decimal_scale: cm.decimal_scale,
-                    stats: cm.stats.clone(),
-                })
-                .collect();
-
-            let segment_id = {
-                let mut catalog = self.catalog.write();
-                let seg_id = catalog.next_segment_id();
-                catalog.add_segment(SegmentCatalogEntry {
-                    segment_id: seg_id,
-                    shard_id,
-                    measurement: result.measurement.clone(),
-                    file: segment_file,
-                    min_timestamp: meta.min_timestamp,
-                    max_timestamp: meta.max_timestamp,
-                    row_count: meta.row_count,
-                    series_count: meta.series_count,
-                    byte_size: meta.byte_size,
-                    row_group_count: meta.row_group_count,
-                    column_count: meta.column_count,
-                    column_stats: col_stats,
-                    state: SegmentState::Active,
-                })?;
-                seg_id
-            };
-
-            {
-                let mut blooms = self.blooms.write();
-                Self::index_series_keys(
-                    &mut blooms,
-                    &self.tag_index,
-                    segment_id,
-                    &result.series_keys,
-                );
-            }
         }
         Ok(())
-    }
-
-    /// Detect overlapping segments at the same compaction level
-    /// for a given measurement.
-    ///
-    /// After compaction or flush, segments for the same measurement
-    /// should ideally have non-overlapping time ranges.  Overlapping
-    /// segments are not an error (sort-merge dedup handles them), but
-    /// they indicate potential compaction bugs or excessive out-of-order
-    /// writes.
-    ///
-    /// Emits a warning log and increments a metric counter for each
-    /// overlap detected.  Returns the number of overlapping segment
-    /// pairs found.
-    pub(super) fn detect_segment_overlaps(&self, measurement: &str) -> usize {
-        let mut segments: Vec<(chronix_core::SegmentId, i64, i64)> = {
-            let catalog = self.catalog.read();
-            catalog
-                .active_segments_for_measurement(measurement)
-                .iter()
-                .map(|e| (e.segment_id, e.min_timestamp, e.max_timestamp))
-                .collect()
-        };
-
-        if segments.len() < 2 {
-            return 0;
-        }
-
-        // Sort by min_timestamp for efficient overlap detection.
-        segments.sort_by_key(|s| s.1);
-
-        let mut overlap_count = 0usize;
-        for i in 0..segments.len() - 1 {
-            let (id_a, _min_a, max_a) = segments[i];
-            let (id_b, min_b, _max_b) = segments[i + 1];
-            // Overlap: segment A's max >= segment B's min
-            if max_a >= min_b {
-                overlap_count += 1;
-                warn!(
-                    measurement,
-                    segment_a = ?id_a,
-                    segment_b = ?id_b,
-                    overlap_start = min_b,
-                    overlap_end = max_a,
-                    "overlapping segments detected at same level"
-                );
-            }
-        }
-
-        if overlap_count > 0 {
-            counter!("chronix_segment_overlaps_detected_total").increment(overlap_count as u64);
-            gauge!("chronix_segment_overlaps_current").set(overlap_count as f64);
-        }
-
-        overlap_count
     }
 }
 
@@ -1519,5 +1412,40 @@ fn scan_measurement(plan: &QueryPlan) -> String {
         | QueryPlan::Aggregate { source, .. }
         | QueryPlan::Downsample { source, .. } => scan_measurement(source),
         _ => String::new(),
+    }
+}
+
+/// The catalog's description of a segment the writer has finished.
+fn catalog_entry(
+    segment_id: chronix_core::SegmentId,
+    shard_id: ShardId,
+    measurement: String,
+    file: chronix_core::SegmentFile,
+    meta: &chronix_engine::segment::SegmentMeta,
+) -> SegmentCatalogEntry {
+    SegmentCatalogEntry {
+        segment_id,
+        shard_id,
+        measurement,
+        file,
+        min_timestamp: meta.min_timestamp,
+        max_timestamp: meta.max_timestamp,
+        row_count: meta.row_count,
+        series_count: meta.series_count,
+        byte_size: meta.byte_size,
+        row_group_count: meta.row_group_count,
+        column_count: meta.column_count,
+        column_stats: meta
+            .column_metas
+            .iter()
+            .map(|cm| CatalogColumnStats {
+                name: cm.name.clone(),
+                data_type: cm.data_type,
+                role: cm.role,
+                decimal_scale: cm.decimal_scale,
+                stats: cm.stats.clone(),
+            })
+            .collect(),
+        state: SegmentState::Active,
     }
 }

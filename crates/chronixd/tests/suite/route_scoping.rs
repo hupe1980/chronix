@@ -16,7 +16,7 @@
 //! the other half of the property.
 //!
 //! The check is a source scan: a data handler must either name
-//! `NamespaceContext` (so it can resolve a scope) or be one of the
+//! `Caller` (so it can resolve a scope) or be one of the
 //! exemptions below, each with its reason.
 
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ const SERVER_SRC: &str = include_str!("../../src/server.rs");
 /// This was a list of `include_str!`s, and a handler in a module added after
 /// it was "signature not found" — the guard's scope was the list, not the
 /// tree.
-fn handler_sources() -> Vec<String> {
+pub fn handler_sources() -> Vec<String> {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut out = vec![std::fs::read_to_string(src.join("openapi.rs")).expect("openapi.rs")];
     for dir in ["http", "wire"] {
@@ -142,7 +142,7 @@ fn every_data_route_resolves_a_namespace() {
             unscoped.push(format!("{path} → {handler} (signature not found)"));
             continue;
         };
-        if !sig.contains("NamespaceContext") {
+        if !sig.contains("Caller") {
             unscoped.push(format!("{path} → {handler}"));
         }
     }

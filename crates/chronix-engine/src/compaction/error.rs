@@ -29,18 +29,9 @@ pub enum CompactionError {
     #[error("Internal compaction error: {0}")]
     Internal(String),
 
-    /// Compaction task exceeded the configured timeout.
-    #[error("Compaction timeout: task exceeded {0}ms limit")]
-    TaskTimeout(u64),
-
-    /// Input segments exceed the configured memory budget.
-    #[error("Compaction input too large: {loaded_bytes} bytes exceeds {limit_bytes} byte limit")]
-    InputTooLarge {
-        /// Bytes already loaded when the limit was hit.
-        loaded_bytes: u64,
-        /// Configured maximum.
-        limit_bytes: u64,
-    },
+    /// The merge was stopped before it finished; its inputs are untouched.
+    #[error("compaction cancelled")]
+    Cancelled,
 }
 
 /// A specialized `Result` type for compaction operations.

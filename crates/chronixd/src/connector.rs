@@ -2,19 +2,19 @@
 //!
 //! Provides the [`IngestionConnector`] trait for implementing pluggable
 //! data sources (e.g., Kafka, MQTT) and the [`ConnectorManager`] that
-//! orchestrates their lifecycle (start, stop, status, hot-reload).
+//! orchestrates their lifecycle (start, stop, status).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
-use chronix::Chronix;
-
-use crate::config::ServerConfig;
 use crate::error::ServerError;
+
+pub(crate) mod pump;
 
 // ── Connector trait ────────────────────────────────────────────────────
 
@@ -30,7 +30,7 @@ pub enum ConnectorStatus {
     Idle,
     /// Reconnecting after a failure.
     Reconnecting,
-    /// Permanently failed.
+    /// The last attempt failed; the connector keeps retrying.
     Failed(String),
 }
 
@@ -49,8 +49,11 @@ pub struct ConnectorMetrics {
     pub messages_total: u64,
     /// Total points ingested into the database.
     pub points_total: u64,
-    /// Total deserialization / decode errors.
+    /// Messages that could not be parsed.
     pub decode_errors: u64,
+    /// Points the database will never accept: a field of another type, a
+    /// timestamp in the future, a series beyond the cardinality limit.
+    pub points_refused: u64,
     /// Messages behind the source's newest offset, where the source has one.
     ///
     /// `None` for a source with no such measure — MQTT, which pushes.
@@ -59,11 +62,25 @@ pub struct ConnectorMetrics {
     pub throughput: f64,
 }
 
+/// How far behind its source a connector is on one partition it reads.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PartitionLag {
+    /// The topic.
+    pub topic: String,
+    /// The partition's number in the topic.
+    pub partition: i32,
+    /// Messages between the connector and the newest one.
+    pub lag: u64,
+    /// The broker has not said for a while where its newest message is, so
+    /// `lag` may be too small.
+    pub stale: bool,
+}
+
 /// Points per second since `started_at`.
 ///
 /// Cumulative rather than windowed, which is what "since it started" means and
 /// what an operator asking "is this connector doing anything" needs. A
-/// windowed rate belongs in Prometheus, over `chronix_*_points_total`.
+/// windowed rate belongs in Prometheus, over `chronix_connector_points_total`.
 #[must_use]
 pub fn throughput(points_total: u64, started_at: std::time::Instant) -> f64 {
     let secs = started_at.elapsed().as_secs_f64();
@@ -119,6 +136,12 @@ pub trait IngestionConnector: Send + Sync {
     /// Runtime metrics snapshot.
     async fn metrics(&self) -> ConnectorMetrics;
 
+    /// How far behind the connector is on each partition it holds right now.
+    /// Empty for a source without partitions.
+    fn partition_lag(&self) -> Vec<PartitionLag> {
+        Vec::new()
+    }
+
     /// Whether this connector is ingesting, or could be at any moment —
     /// `Running | Idle`. A connector with nothing to read is working; one
     /// that cannot reach its broker is not.
@@ -137,66 +160,17 @@ pub trait IngestionConnector: Send + Sync {
 
 // ── Connector manager ──────────────────────────────────────────────────
 
-/// Manages the lifecycle of all ingestion connectors.
-///
-/// Starts / stops connectors based on server configuration and provides
-/// a status API for the REST layer.
+/// Starts, stops and reports on the registered connectors.
+#[derive(Default)]
 pub struct ConnectorManager {
     connectors: RwLock<Vec<Arc<dyn IngestionConnector>>>,
-    db: Arc<Chronix>,
-    /// Maximum retries per connector on startup (0 = fail-fast).
-    max_start_retries: u32,
-    /// Initial backoff duration in milliseconds (doubles each retry).
-    start_retry_backoff_ms: u64,
-    /// The server's per-namespace ingestion limiter, handed to every
-    /// connector this manager builds.
-    ingest: crate::rate_limit::NamespaceIngestLimiter,
 }
 
 impl ConnectorManager {
-    /// Create a new connector manager for the given database.
-    pub fn new(db: Arc<Chronix>) -> Self {
-        Self {
-            connectors: RwLock::new(Vec::new()),
-            db,
-            max_start_retries: 0,
-            start_retry_backoff_ms: 1000,
-            ingest: crate::rate_limit::NamespaceIngestLimiter::new(),
-        }
-    }
-
-    /// Share the server's per-namespace ingestion limiter with every
-    /// connector this manager builds.
+    /// Create a manager with no connectors.
     #[must_use]
-    pub fn with_ingest_limiter(
-        mut self,
-        ingest: crate::rate_limit::NamespaceIngestLimiter,
-    ) -> Self {
-        self.ingest = ingest;
-        self
-    }
-
-    /// Set the maximum number of start retries per connector.
-    ///
-    /// `0` (default) means fail-fast — no retries. Each retry uses
-    /// exponential backoff starting from `start_retry_backoff_ms`.
-    pub fn with_max_start_retries(mut self, retries: u32) -> Self {
-        self.max_start_retries = retries;
-        self
-    }
-
-    /// Set the initial backoff in milliseconds for start retries.
-    ///
-    /// The backoff doubles on each subsequent retry: e.g. 1000 ms,
-    /// 2000 ms, 4000 ms, …
-    pub fn with_start_retry_backoff_ms(mut self, ms: u64) -> Self {
-        self.start_retry_backoff_ms = ms;
-        self
-    }
-
-    /// Reference to the database (for connector construction).
-    pub fn db(&self) -> &Arc<Chronix> {
-        &self.db
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Register a connector. Does **not** start it.
@@ -210,59 +184,26 @@ impl ConnectorManager {
         connectors.push(connector);
     }
 
-    /// Start all registered connectors, concurrently.
+    /// Start all registered connectors.
     ///
-    /// When `max_start_retries > 0`, each connector's `start()` is retried
-    /// with exponential backoff (`start_retry_backoff_ms`, doubling each
-    /// attempt).
+    /// Starting only checks the configuration and spawns a task; reaching the
+    /// broker, and retrying that, is the task's work. An error is therefore a
+    /// configuration that cannot work.
     ///
-    /// Connectors are started in parallel because they are independent: a
-    /// Kafka broker that is slow to hand out metadata, or an MQTT endpoint
-    /// working through its retry backoff, would otherwise hold up every
-    /// connector behind it and stall server startup for the sum of all their
-    /// timeouts rather than the longest one.
+    /// # Errors
     ///
-    /// All connectors are attempted even if one fails; the first error is
-    /// returned once they have all settled. Connectors that did start stay
-    /// started — the caller is expected to shut the manager down on error.
+    /// The first refusal, once every connector has been started. The caller
+    /// is expected to shut the manager down.
     pub async fn start_all(&self) -> Result<(), ServerError> {
-        let connectors = self.connectors.read().await;
-        let results = futures::future::join_all(connectors.iter().map(|c| async move {
+        let mut result = Ok(());
+        for c in self.connectors.read().await.iter() {
             info!(name = c.name(), "starting connector");
-            self.start_with_retry(c.as_ref()).await
-        }))
-        .await;
-        results.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(())
-    }
-
-    /// Start a single connector with retry + exponential backoff.
-    async fn start_with_retry(&self, c: &dyn IngestionConnector) -> Result<(), ServerError> {
-        let mut last_err: Option<ServerError> = None;
-        for attempt in 0..=self.max_start_retries {
-            if attempt > 0 {
-                let delay_ms = self.start_retry_backoff_ms * (1u64 << (attempt - 1).min(10));
-                warn!(
-                    name = c.name(),
-                    attempt = attempt,
-                    delay_ms = delay_ms,
-                    "retrying connector start"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-
-            match c.start().await {
-                Ok(()) => {
-                    return Ok(());
-                }
-                Err(e) => {
-                    error!(name = c.name(), %e, attempt = attempt, "failed to start connector");
-                    last_err = Some(e);
-                }
+            if let Err(e) = c.start().await {
+                warn!(name = c.name(), %e, "failed to start connector");
+                result = result.and(Err(e));
             }
         }
-
-        Err(last_err.unwrap_or_else(|| ServerError::Internal("connector start failed".into())))
+        result
     }
 
     /// Gracefully stop all connectors.
@@ -310,80 +251,46 @@ impl ConnectorManager {
         }
     }
 
-    /// Reload connectors from updated configuration.
+    /// The per-partition gauges, as Prometheus text.
     ///
-    /// Stops connectors whose configuration has been removed, and
-    /// registers + starts newly-configured connectors. Unchanged
-    /// connectors remain running without interruption.
-    pub async fn reload(&self, config: &ServerConfig) -> Result<(), ServerError> {
-        let mut connectors = self.connectors.write().await;
-
-        // Build a set of desired connector names from the new config
-        let mut desired: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        if config.kafka.is_some() {
-            desired.insert("kafka-default".to_string());
-        }
-        if config.mqtt.is_some() {
-            desired.insert("mqtt-default".to_string());
-        }
-
-        // Stop and remove connectors that are no longer configured
-        let mut to_keep = Vec::new();
-        for c in connectors.drain(..) {
-            if desired.contains(c.name()) {
-                // Already running and still desired — keep it
-                desired.remove(c.name());
-                to_keep.push(c);
-            } else {
-                // No longer desired — stop it
-                info!(name = c.name(), "stopping removed connector");
-                if let Err(e) = c.stop().await {
-                    warn!(name = c.name(), %e, "error stopping connector during reload");
-                }
+    /// Written here and not through the recorder, which keeps a gauge for ever:
+    /// a partition that moved to another consumer would stay at its last value.
+    pub async fn render_partition_lag(&self) -> String {
+        use std::fmt::Write;
+        let mut lag = String::new();
+        let mut stale = String::new();
+        for connector in self.connectors.read().await.iter() {
+            let name = escape_label(connector.name());
+            for p in connector.partition_lag() {
+                let labels = format!(
+                    "{{connector=\"{name}\",topic=\"{}\",partition=\"{}\"}}",
+                    escape_label(&p.topic),
+                    p.partition
+                );
+                let _ = writeln!(lag, "{LAG}{labels} {}", p.lag);
+                let _ = writeln!(stale, "{LAG_STALE}{labels} {}", u8::from(p.stale));
             }
         }
-        *connectors = to_keep;
-
-        // Register and start newly-configured connectors (with retry)
-        if desired.contains("kafka-default")
-            && let Some(ref kafka_cfg) = config.kafka
-        {
-            let consumer = crate::kafka::KafkaConsumer::new_arc(
-                "kafka-default",
-                kafka_cfg.clone(),
-                self.db.clone(),
-                config.server.multi_tenancy,
-            )
-            .with_ingest_limiter(self.ingest.clone());
-            info!(name = "kafka-default", "registering new Kafka connector");
-            connectors.push(consumer.clone());
-            self.start_with_retry(consumer.as_ref()).await?;
+        if lag.is_empty() {
+            return lag;
         }
-
-        if desired.contains("mqtt-default")
-            && let Some(ref mqtt_cfg) = config.mqtt
-        {
-            let subscriber = crate::mqtt::MqttSubscriber::new_arc(
-                "mqtt-default",
-                mqtt_cfg.clone(),
-                self.db.clone(),
-                config.server.multi_tenancy,
-            )
-            .with_ingest_limiter(self.ingest.clone());
-            info!(name = "mqtt-default", "registering new MQTT connector");
-            connectors.push(subscriber.clone());
-            self.start_with_retry(subscriber.as_ref()).await?;
-        }
-
-        info!(count = connectors.len(), "connector reload complete");
-        Ok(())
+        format!("# TYPE {LAG} gauge\n{lag}# TYPE {LAG_STALE} gauge\n{stale}")
     }
 
     /// Number of registered connectors.
     pub async fn count(&self) -> usize {
         self.connectors.read().await.len()
     }
+}
+
+const LAG: &str = "chronix_kafka_consumer_lag";
+const LAG_STALE: &str = "chronix_kafka_consumer_lag_stale";
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 // ── Connector configuration ───────────────────────────────────────────
@@ -458,9 +365,9 @@ pub struct MqttConfig {
     pub namespace: String,
     /// Broker hostname or IP.
     pub broker: String,
-    /// Broker port (default: 1883).
-    #[serde(default = "default_mqtt_port")]
-    pub port: u16,
+    /// Broker port (default: 8883 with TLS, otherwise 1883).
+    #[serde(default)]
+    pub port: Option<u16>,
     /// Client ID.
     pub client_id: String,
     /// Topics to subscribe to (supports wildcards).
@@ -471,15 +378,19 @@ pub struct MqttConfig {
     /// Payload format.
     #[serde(default = "default_mqtt_format")]
     pub format: ConnectorFormat,
-    /// Optional CA cert path for TLS.
+    /// Connect with TLS. Setting any certificate below implies it.
     #[serde(default)]
-    pub ca_cert: Option<String>,
-    /// Optional client cert path for mutual TLS.
+    pub tls: bool,
+    /// PEM CA bundle used to verify the broker, instead of the operating
+    /// system's trust store.
     #[serde(default)]
-    pub client_cert: Option<String>,
-    /// Optional client key path for mutual TLS.
+    pub ca_cert: Option<PathBuf>,
+    /// PEM client certificate, for a broker that asks for one.
     #[serde(default)]
-    pub client_key: Option<String>,
+    pub client_cert: Option<PathBuf>,
+    /// PEM private key of `client_cert`.
+    #[serde(default)]
+    pub client_key: Option<PathBuf>,
     /// MQTT username for broker authentication.
     #[serde(default)]
     pub username: Option<String>,
@@ -491,10 +402,8 @@ pub struct MqttConfig {
     pub credential_file: Option<String>,
     /// Explicit topic → measurement name mapping.
     ///
-    /// When a topic is not in this map, the last path segment is used
-    /// (preserving backward-compatible behaviour). Use this to prevent
-    /// measurement collisions when multiple topics share the same
-    /// last segment (e.g. `sensors/a/temperature` and `sensors/b/temperature`).
+    /// A topic that is not in it uses its last segment, which is the same for
+    /// `sensors/a/temperature` and `sensors/b/temperature`.
     #[serde(default)]
     pub topic_measurement_map: HashMap<String, String>,
 }
@@ -510,10 +419,6 @@ fn default_kafka_format() -> ConnectorFormat {
 
 fn default_auto_offset_reset() -> String {
     "latest".to_string()
-}
-
-fn default_mqtt_port() -> u16 {
-    1883
 }
 
 fn default_mqtt_qos() -> u8 {
@@ -559,14 +464,25 @@ impl KafkaConfig {
             let creds = ConnectorCredentials::load_from_file(path)?;
             return Ok(Some((creds.username, creds.password)));
         }
-        match (&self.sasl_username, &self.sasl_password) {
-            (Some(u), Some(p)) => Ok(Some((resolve_secret(u)?, resolve_secret(p)?))),
-            _ => Ok(None),
-        }
+        both_or_neither(
+            &self.sasl_username,
+            &self.sasl_password,
+            "sasl_username",
+            "sasl_password",
+        )
     }
 }
 
 impl MqttConfig {
+    /// Whether the connection is encrypted.
+    #[must_use]
+    pub fn uses_tls(&self) -> bool {
+        self.tls
+            || self.ca_cert.is_some()
+            || self.client_cert.is_some()
+            || self.client_key.is_some()
+    }
+
     /// Returns the effective credentials, preferring `credential_file`
     /// over inline `username`/`password`.
     pub fn effective_credentials(&self) -> Result<Option<(String, String)>, ServerError> {
@@ -574,10 +490,26 @@ impl MqttConfig {
             let creds = ConnectorCredentials::load_from_file(path)?;
             return Ok(Some((creds.username, creds.password)));
         }
-        match (&self.username, &self.password) {
-            (Some(u), Some(p)) => Ok(Some((resolve_secret(u)?, resolve_secret(p)?))),
-            _ => Ok(None),
+        both_or_neither(&self.username, &self.password, "username", "password")
+    }
+}
+
+/// A credential pair, or an error for half of one: connecting without the
+/// credentials somebody meant to configure is not a default.
+fn both_or_neither(
+    user: &Option<String>,
+    password: &Option<String>,
+    user_key: &str,
+    password_key: &str,
+) -> Result<Option<(String, String)>, ServerError> {
+    match (user, password) {
+        (Some(user), Some(password)) => {
+            Ok(Some((resolve_secret(user)?, resolve_secret(password)?)))
         }
+        (None, None) => Ok(None),
+        _ => Err(ServerError::BadRequest(format!(
+            "`{user_key}` and `{password_key}` go together"
+        ))),
     }
 }
 
@@ -610,6 +542,7 @@ mod tests {
         started: AtomicBool,
         stopped: AtomicBool,
         messages: AtomicU64,
+        partitions: std::sync::Mutex<Vec<PartitionLag>>,
     }
 
     impl MockConnector {
@@ -619,6 +552,7 @@ mod tests {
                 started: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 messages: AtomicU64::new(0),
+                partitions: std::sync::Mutex::default(),
             }
         }
     }
@@ -631,6 +565,10 @@ mod tests {
 
         fn connector_type(&self) -> &str {
             "mock"
+        }
+
+        fn partition_lag(&self) -> Vec<PartitionLag> {
+            self.partitions.lock().unwrap().clone()
         }
 
         async fn start(&self) -> Result<(), ServerError> {
@@ -664,14 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn connector_lifecycle_start_stop() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = chronix_core::ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .build()
-            .unwrap();
-        let db = Arc::new(Chronix::open(config).unwrap());
-
-        let manager = ConnectorManager::new(db);
+        let manager = ConnectorManager::new();
         let mock = Arc::new(MockConnector::new("test-connector"));
 
         // Register
@@ -700,16 +631,41 @@ mod tests {
         assert_eq!(infos[0].status, ConnectorStatus::Stopped);
     }
 
+    /// Each partition has its own series, and one that moves to another
+    /// consumer takes its series with it.
+    #[tokio::test]
+    async fn lag_is_shown_for_the_partitions_held_now() {
+        let partition = |partition, lag, stale| PartitionLag {
+            topic: "meters".into(),
+            partition,
+            lag,
+            stale,
+        };
+        let manager = ConnectorManager::new();
+        let mock = Arc::new(MockConnector::new("plant \"a\""));
+        manager.register(Arc::clone(&mock) as _).await;
+        assert_eq!(manager.render_partition_lag().await, "");
+
+        *mock.partitions.lock().unwrap() = vec![partition(0, 7, false), partition(1, 90, true)];
+        let labels = |p| format!(r#"{{connector="plant \"a\"",topic="meters",partition="{p}"}}"#);
+        let text = manager.render_partition_lag().await;
+        for line in [
+            format!("chronix_kafka_consumer_lag{} 7", labels(0)),
+            format!("chronix_kafka_consumer_lag{} 90", labels(1)),
+            format!("chronix_kafka_consumer_lag_stale{} 0", labels(0)),
+            format!("chronix_kafka_consumer_lag_stale{} 1", labels(1)),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} is not in\n{text}");
+        }
+
+        *mock.partitions.lock().unwrap() = vec![partition(1, 90, true)];
+        let text = manager.render_partition_lag().await;
+        assert!(!text.contains(r#"partition="0""#), "{text}");
+    }
+
     #[tokio::test]
     async fn connector_manager_empty() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = chronix_core::ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .build()
-            .unwrap();
-        let db = Arc::new(Chronix::open(config).unwrap());
-
-        let manager = ConnectorManager::new(db);
+        let manager = ConnectorManager::new();
 
         assert_eq!(manager.count().await, 0);
         manager.refresh_gauges().await;
@@ -722,14 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn connector_manager_multiple_connectors() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = chronix_core::ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .build()
-            .unwrap();
-        let db = Arc::new(Chronix::open(config).unwrap());
-
-        let manager = ConnectorManager::new(db);
+        let manager = ConnectorManager::new();
 
         let c1 = Arc::new(MockConnector::new("kafka-main"));
         let c2 = Arc::new(MockConnector::new("mqtt-sensors"));
@@ -796,10 +745,10 @@ mod tests {
 
         let cfg: MqttConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.broker, "mqtt.example.com");
-        assert_eq!(cfg.port, 8883);
+        assert_eq!(cfg.port, Some(8883));
         assert_eq!(cfg.client_id, "chronix-sub");
         assert_eq!(cfg.qos, 1);
-        assert_eq!(cfg.ca_cert.as_deref(), Some("/etc/certs/ca.pem"));
+        assert_eq!(cfg.ca_cert, Some("/etc/certs/ca.pem".into()));
     }
 
     #[test]
@@ -811,7 +760,7 @@ mod tests {
         "#;
 
         let cfg: MqttConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(cfg.port, 1883);
+        assert_eq!(cfg.port, None);
         assert_eq!(cfg.qos, 1);
         assert_eq!(cfg.format, ConnectorFormat::Json);
         assert!(cfg.ca_cert.is_none());
@@ -825,89 +774,6 @@ mod tests {
         assert_eq!(m.decode_errors, 0);
         assert_eq!(m.lag, None);
         assert!((m.throughput - 0.0).abs() < f64::EPSILON);
-    }
-
-    // -- Retry tests ------------------------------------------------------
-
-    /// A connector that fails the first N `start()` calls, then succeeds.
-    struct FailingConnector {
-        name: String,
-        remaining_failures: AtomicU64,
-    }
-
-    impl FailingConnector {
-        fn new(name: &str, fail_count: u64) -> Self {
-            Self {
-                name: name.to_string(),
-                remaining_failures: AtomicU64::new(fail_count),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl IngestionConnector for FailingConnector {
-        fn name(&self) -> &str {
-            &self.name
-        }
-        fn connector_type(&self) -> &str {
-            "failing-mock"
-        }
-        async fn start(&self) -> Result<(), ServerError> {
-            let remaining = self.remaining_failures.load(Ordering::SeqCst);
-            if remaining > 0 {
-                self.remaining_failures.fetch_sub(1, Ordering::SeqCst);
-                return Err(ServerError::Internal("transient start failure".into()));
-            }
-            Ok(())
-        }
-        async fn stop(&self) -> Result<(), ServerError> {
-            Ok(())
-        }
-        async fn status(&self) -> ConnectorStatus {
-            ConnectorStatus::Stopped
-        }
-        async fn metrics(&self) -> ConnectorMetrics {
-            ConnectorMetrics::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn start_all_fail_fast_default() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = chronix_core::ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .build()
-            .unwrap();
-        let db = Arc::new(Chronix::open(config).unwrap());
-
-        // Default: max_start_retries = 0 → fail-fast
-        let manager = ConnectorManager::new(db);
-        let c = Arc::new(FailingConnector::new("fail-connector", 1));
-        manager.register(c.clone()).await;
-
-        let result = manager.start_all().await;
-        assert!(result.is_err(), "should fail immediately with no retries");
-    }
-
-    #[tokio::test]
-    async fn start_all_retry_succeeds_after_failures() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = chronix_core::ChronixConfig::builder()
-            .data_dir(tmp.path())
-            .build()
-            .unwrap();
-        let db = Arc::new(Chronix::open(config).unwrap());
-
-        // Connector fails twice, then succeeds → need at least 2 retries
-        let manager = ConnectorManager::new(db)
-            .with_max_start_retries(3)
-            .with_start_retry_backoff_ms(10); // fast for tests
-        let c = Arc::new(FailingConnector::new("flaky", 2));
-        manager.register(c.clone()).await;
-
-        let result = manager.start_all().await;
-        assert!(result.is_ok(), "should succeed after retries");
-        assert_eq!(c.remaining_failures.load(Ordering::SeqCst), 0);
     }
 
     // ── Credential rotation tests ─────────────────────
@@ -993,11 +859,12 @@ mod tests {
         let config = MqttConfig {
             namespace: "default".to_string(),
             broker: "localhost".into(),
-            port: 1883,
+            port: None,
             client_id: "test_client".into(),
             topics: vec!["test".into()],
             qos: 0,
             format: ConnectorFormat::LineProtocol,
+            tls: false,
             ca_cert: None,
             client_cert: None,
             client_key: None,

@@ -1,13 +1,7 @@
 name: Fuzz
 
-# Nightly, plus on demand. The three targets are the adversarial half of the
-# decoder-robustness story: `crates/chronix-encoding/tests/decoder_robustness.rs`
-# is the deterministic few seconds that runs on every commit, and this is the
-# coverage-guided run that finds what a proptest generator never will.
-#
-# It exists because that test file said it did. A comment claiming a scheduled
-# fuzz job, with no such job in the tree, is the same defect class as a fuzz
-# target whose comment claimed 21 encodings while it reached 12 (R3).
+# Nightly, plus on demand: the coverage-guided counterpart of
+# `crates/chronix-encoding/tests/hostile_input.rs`, which runs on every commit.
 on:
   schedule:
     - cron: "0 3 * * *"

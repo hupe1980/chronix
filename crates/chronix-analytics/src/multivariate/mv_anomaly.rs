@@ -2,6 +2,7 @@
 //! and PCA reconstruction error.
 
 use crate::compute::simd_dot_product;
+use crate::forecast::diagnostics::chi_squared_quantile;
 use rand::{RngExt, SeedableRng};
 
 /// Seed for the randomized-SVD sketch in [`PcaAnomalyDetector`].
@@ -41,27 +42,46 @@ pub trait MultivariateAnomalyDetector: Send + Sync {
 
 // ─── Mahalanobis ────────────────────────────────────────────────────
 
+/// Share of Gaussian observations the default threshold lets pass, the same
+/// 99.73 % a three-sigma rule lets pass on one series.
+const MAHALANOBIS_COVERAGE: f64 = 0.9973;
+
 /// Multivariate anomaly detection via Mahalanobis distance.
 ///
-/// Points with distance > `threshold` are flagged.
+/// Every series is standardised by its own mean and standard deviation, so
+/// neither its unit nor its offset changes a distance. Points farther than
+/// the threshold are flagged; the default threshold is
+/// `sqrt(χ²_k(0.9973))` for `k` series, which is 3 for one series and grows
+/// with `k` as the distance of ordinary points does.
+///
+/// A contribution is the share of the squared distance that a series
+/// accounts for, `z_i·(R⁻¹z)_i / D²`. The shares sum to 1; one is negative
+/// when that series makes the point less unusual given the others.
 pub struct MahalanobisDetector {
-    threshold: f64,
+    threshold: Option<f64>,
     epsilon: f64,
     means: Vec<f64>,
-    /// Inverse covariance matrix (k × k flattened row-major).
-    inv_cov: Vec<f64>,
+    /// Standard deviation of each series.
+    scales: Vec<f64>,
+    /// Inverse correlation matrix (k × k flattened row-major).
+    inv_corr: Vec<f64>,
     k: usize,
     fitted: bool,
 }
 
 impl MahalanobisDetector {
-    /// Creates a new detector with the given threshold and regularisation epsilon.
+    /// Creates a new detector.
+    ///
+    /// `threshold` is a distance; `None` derives it from the number of
+    /// series. `epsilon` (default `1e-6`) is added to the diagonal of the
+    /// correlation matrix so that collinear series stay invertible.
     pub fn new(threshold: Option<f64>, epsilon: Option<f64>) -> Self {
         Self {
-            threshold: threshold.unwrap_or(3.0),
+            threshold,
             epsilon: epsilon.unwrap_or(1e-6),
             means: Vec::new(),
-            inv_cov: Vec::new(),
+            scales: Vec::new(),
+            inv_corr: Vec::new(),
             k: 0,
             fitted: false,
         }
@@ -94,11 +114,7 @@ impl MahalanobisDetector {
         cov
     }
 
-    /// Invert the k×k covariance matrix using LU decomposition.
-    ///
-    /// Single LU factorisation O(k³) + k back-substitutions
-    /// O(k²) each = O(k³) total, replacing the previous O(k⁴) approach
-    /// that called batch_matrix_solve k separate times.
+    /// Invert a k×k matrix with one LU factorisation and k substitutions.
     fn invert_matrix(cov: &[f64], k: usize) -> Result<Vec<f64>, MultivariateError> {
         // LU decomposition with partial pivoting (in-place on a copy).
         let mut lu = cov.to_vec();
@@ -115,9 +131,9 @@ impl MahalanobisDetector {
                     max_row = row;
                 }
             }
-            if max_val < 1e-15 {
+            if max_val.is_nan() || max_val < 1e-15 {
                 return Err(MultivariateError::Compute(
-                    "covariance matrix is singular".into(),
+                    "correlation matrix is singular or not finite".into(),
                 ));
             }
             piv.swap(col, max_row);
@@ -162,24 +178,17 @@ impl MahalanobisDetector {
         Ok(inv)
     }
 
-    fn mahalanobis_distance(&self, point: &[f64]) -> f64 {
-        let k = self.k;
-        // d² = (x-μ)ᵀ Σ⁻¹ (x-μ)
-        let diff: Vec<f64> = point
-            .iter()
-            .zip(self.means.iter())
-            .map(|(a, b)| a - b)
+    /// The terms of `D² = zᵀR⁻¹z`, one per series.
+    fn squared_distance_terms(&self, point: &[f64]) -> Vec<f64> {
+        let z: Vec<f64> = (0..self.k)
+            .map(|i| (point[i] - self.means[i]) / self.scales[i])
             .collect();
-        let mut d2 = 0.0;
-        for i in 0..k {
-            let mut row_sum = 0.0;
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..k {
-                row_sum += self.inv_cov[i * k + j] * diff[j];
-            }
-            d2 += diff[i] * row_sum;
-        }
-        d2.max(0.0).sqrt()
+        (0..self.k)
+            .map(|i| {
+                let row = &self.inv_corr[i * self.k..(i + 1) * self.k];
+                z[i] * row.iter().zip(&z).map(|(a, b)| a * b).sum::<f64>()
+            })
+            .collect()
     }
 }
 
@@ -199,12 +208,27 @@ impl MultivariateAnomalyDetector for MahalanobisDetector {
             .map(|s| s.iter().sum::<f64>() / s.len() as f64)
             .collect();
 
-        let mut cov = Self::compute_covariance(&ctx.matrix.data, &self.means);
-        // Regularize
+        let mut corr = Self::compute_covariance(&ctx.matrix.data, &self.means);
+        self.scales = (0..k)
+            .map(|i| {
+                let sd = corr[i * k + i].sqrt();
+                let mean = self.means[i].abs();
+                // A constant series has rounding error for a spread. Measured
+                // against its own level, any later departure stands out.
+                if sd <= mean * 1e-12 {
+                    if mean > 0.0 { mean } else { 1.0 }
+                } else {
+                    sd
+                }
+            })
+            .collect();
         for i in 0..k {
-            cov[i * k + i] += self.epsilon;
+            for j in 0..k {
+                corr[i * k + j] /= self.scales[i] * self.scales[j];
+            }
+            corr[i * k + i] += self.epsilon;
         }
-        self.inv_cov = Self::invert_matrix(&cov, k)?;
+        self.inv_corr = Self::invert_matrix(&corr, k)?;
         self.fitted = true;
         Ok(())
     }
@@ -224,22 +248,27 @@ impl MultivariateAnomalyDetector for MahalanobisDetector {
                 got: k,
             });
         }
+        let threshold = self
+            .threshold
+            .unwrap_or_else(|| chi_squared_quantile(MAHALANOBIS_COVERAGE, k).sqrt());
         let n = ctx.matrix.n_timestamps();
         let mut scores = Vec::with_capacity(n);
 
         for t in 0..n {
             let point: Vec<f64> = (0..k).map(|s| ctx.matrix.data[s][t]).collect();
-            let dist = self.mahalanobis_distance(&point);
-            let is_anomaly = dist > self.threshold;
-
-            // Per-series contribution: |diff_i| / dist
-            let contributions: Vec<(String, f64)> = (0..k)
-                .map(|s| {
-                    let diff = (point[s] - self.means[s]).abs();
-                    let contribution = if dist > 1e-15 { diff / dist } else { 0.0 };
-                    (ctx.matrix.series_ids[s].clone(), contribution)
+            let terms = self.squared_distance_terms(&point);
+            let squared: f64 = terms.iter().sum();
+            let contributions: Vec<(String, f64)> = terms
+                .iter()
+                .zip(&ctx.matrix.series_ids)
+                .map(|(term, id)| {
+                    let share = if squared > 0.0 { term / squared } else { 0.0 };
+                    (id.clone(), share)
                 })
                 .collect();
+            // Rounding can leave a point at the centre below zero.
+            let dist = if squared < 0.0 { 0.0 } else { squared.sqrt() };
+            let is_anomaly = dist > threshold;
 
             scores.push(MultivariateAnomalyScore {
                 timestamp: ctx.matrix.timestamps[t],
@@ -1079,6 +1108,83 @@ mod tests {
         det.fit(&ctx).unwrap();
         let scores = det.detect(&ctx).unwrap();
         assert_eq!(scores[50].contributions.len(), 2);
+    }
+
+    /// Two uncorrelated series of equal spread around `offset`, 64 points.
+    fn uncorrelated(scale: f64, offset: f64, extra: &[(f64, f64)]) -> MultiSeriesContext {
+        let sign = |bit: usize| if bit == 0 { 1.0 } else { -1.0 };
+        let pairs = (0..64)
+            .map(|i| (sign(i & 1), sign((i >> 1) & 1)))
+            .chain(extra.iter().copied());
+        let (a, b): (Vec<f64>, Vec<f64>) = pairs
+            .map(|(a, b)| (offset + scale * a, offset + scale * b))
+            .unzip();
+        MultiSeriesContext {
+            matrix: crate::multivariate::ColumnarMatrix {
+                timestamps: (0..a.len() as i64).collect(),
+                data: vec![a, b],
+                series_ids: vec!["a".into(), "b".into()],
+            },
+        }
+    }
+
+    /// `D²` is a sum over the series, and a contribution is a series' share.
+    #[test]
+    fn mahalanobis_contributions_are_shares_of_the_squared_distance() {
+        let mut det = MahalanobisDetector::new(None, None);
+        det.fit(&uncorrelated(1.0, 0.0, &[])).unwrap();
+        let scores = det
+            .detect(&uncorrelated(1.0, 0.0, &[(2.0, 1.0), (0.0, 3.0)]))
+            .unwrap();
+        // Uncorrelated with equal variance: shares are d_a² : d_b².
+        for (at, expected) in [(64, [0.8, 0.2]), (65, [0.0, 1.0])] {
+            for (got, want) in scores[at].contributions.iter().zip(expected) {
+                assert!((got.1 - want).abs() < 1e-9, "{at}: {got:?} != {want}");
+            }
+        }
+    }
+
+    /// Neither the unit nor the offset of a series changes its distance.
+    #[test]
+    fn mahalanobis_does_not_depend_on_the_unit() {
+        let extra = [(2.0, 1.0)];
+        // n = 64 with each coordinate ±1: variance 64/63.
+        let expected = (5.0_f64 * 63.0 / 64.0).sqrt();
+        for (scale, offset) in [(1.0, 0.0), (1e-6, 0.0), (1e6, 0.0), (1e-3, 50.0)] {
+            let mut det = MahalanobisDetector::new(None, None);
+            det.fit(&uncorrelated(scale, offset, &[])).unwrap();
+            let scores = det.detect(&uncorrelated(scale, offset, &extra)).unwrap();
+            assert!(
+                (scores[64].score - expected).abs() < 1e-5,
+                "scale {scale}: {} != {expected}",
+                scores[64].score
+            );
+        }
+    }
+
+    /// The default flags 0.27 % of Gaussian data whatever the number of
+    /// series: sqrt(-2 ln 0.0027) = 3.4393 for two.
+    #[test]
+    fn mahalanobis_default_threshold_follows_the_dimension() {
+        let mut det = MahalanobisDetector::new(None, None);
+        det.fit(&uncorrelated(1.0, 0.0, &[])).unwrap();
+        let unit = (64.0_f64 / 63.0).sqrt();
+        let scores = det
+            .detect(&uncorrelated(
+                1.0,
+                0.0,
+                &[(3.42 * unit, 0.0), (3.46 * unit, 0.0)],
+            ))
+            .unwrap();
+        assert!(!scores[64].is_anomaly);
+        assert!(scores[65].is_anomaly);
+    }
+
+    #[test]
+    fn mahalanobis_refuses_nan() {
+        let mut ctx = uncorrelated(1.0, 0.0, &[]);
+        ctx.matrix.data[1][3] = f64::NAN;
+        assert!(MahalanobisDetector::new(None, None).fit(&ctx).is_err());
     }
 
     #[test]

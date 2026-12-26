@@ -32,7 +32,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 authors = ["hupe1980"]
 license = "MIT OR Apache-2.0"
@@ -44,17 +44,17 @@ rust-version = "1.95"
 [workspace.dependencies]
 # Internal crates. `cargo publish` needs the `version`; members inherit these with
 # `chronix-core.workspace = true`.
-chronix = { path = "crates/chronix", version = "0.13.0" }
-chronix-core = { path = "crates/chronix-core", version = "0.13.0" }
-chronix-engine = { path = "crates/chronix-engine", version = "0.13.0" }
-chronix-security = { path = "crates/chronix-security", version = "0.13.0" }
-chronix-streaming = { path = "crates/chronix-streaming", version = "0.13.0" }
-chronix-encoding = { path = "crates/chronix-encoding", version = "0.13.0" }
-chronix-query = { path = "crates/chronix-query", version = "0.13.0" }
-chronix-analytics = { path = "crates/chronix-analytics", version = "0.13.0" }
+chronix = { path = "crates/chronix", version = "0.14.0" }
+chronix-core = { path = "crates/chronix-core", version = "0.14.0" }
+chronix-engine = { path = "crates/chronix-engine", version = "0.14.0" }
+chronix-security = { path = "crates/chronix-security", version = "0.14.0" }
+chronix-streaming = { path = "crates/chronix-streaming", version = "0.14.0" }
+chronix-encoding = { path = "crates/chronix-encoding", version = "0.14.0" }
+chronix-query = { path = "crates/chronix-query", version = "0.14.0" }
+chronix-analytics = { path = "crates/chronix-analytics", version = "0.14.0" }
 # Frozen and not published, so a path-only dependency is enough.
 chronix-meta = { path = "crates/chronix-meta" }
-chronixd = { path = "crates/chronixd", version = "0.13.0" }
+chronixd = { path = "crates/chronixd", version = "0.14.0" }
 chronix-cluster = { path = "crates/chronix-cluster" }
 
 # Optional, off by default: the `rust_decimal` interop feature on
@@ -170,8 +170,7 @@ cap-fs-ext = "4.0.3"
 # Who holds a data directory: a safe pid probe and the host name
 rustix = { version = "1.1", default-features = false, features = ["std", "process", "system"] }
 
-# Auth & crypto. A major argon2 bump changes the stored API-key hash format.
-argon2 = "0.6"
+# Auth & crypto.
 # `aws_lc_rs`, never `rust_crypto`: the latter pulls `rsa` (RUSTSEC-2023-0071,
 # a timing side channel) into JWT verification.
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
@@ -195,7 +194,6 @@ form_urlencoded = "1"
 # CA store for verification.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # No default features: ureq's default `rustls` forces `ring` as a second provider.
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 # Authorization
 cedar-policy = "4"
@@ -207,10 +205,10 @@ snap = "1"
 redb = "4"
 
 # Optional ingestion connectors.
-krafka = { version = "0.33.1", default-features = false, features = ["rustls-aws-lc-rs"] }
-# No default features: `use-rustls` is unused here and pulls a vulnerable
-# `rustls-webpki` and `ring`. MQTT is plaintext.
-rumqttc = { version = "0.25", default-features = false }
+krafka = { version = "0.42.0", default-features = false, features = ["rustls-aws-lc-rs"] }
+# `rumqttc` itself still pins a vulnerable `rustls-webpki`; this is its
+# maintained fork, on the rustls and the provider above.
+rumqttc = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["use-rustls-no-provider"] }
 
 # Testing
 proptest = "1"
@@ -232,6 +230,8 @@ opt-level = 3
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
+# Every `unsafe` block states why it is sound.
+undocumented_unsafe_blocks = "deny"
 # Correctness
 panic = "warn"
 unwrap_used = "warn"

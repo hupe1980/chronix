@@ -773,3 +773,142 @@ fn the_le_values_are_the_schemas_boundaries_not_the_ones_asked_for() {
     );
     db.close().unwrap();
 }
+
+// ── Range functions and arithmetic ───────────────────────────────────
+
+const SEC: i64 = 1_000_000_000;
+
+/// Two routes, each observing 2 values per second in one bucket, scraped
+/// every 15 s for five minutes. Route `/b` restarts at 150 s.
+fn histogram_counters(dir: &tempfile::TempDir) -> Chronix {
+    let db = Chronix::open_small(dir.path()).unwrap();
+    for route in ["/a", "/b"] {
+        for i in 0..=20i64 {
+            let elapsed = if route == "/b" && i >= 10 { i - 10 } else { i };
+            let mut h = Histogram::empty(0);
+            h.count = (elapsed * 30) as f64;
+            h.sum = h.count * 1.5;
+            if h.count > 0.0 {
+                h.positive = vec![Bucket {
+                    index: 1,
+                    count: h.count,
+                }];
+            }
+            let key = SeriesKey::new("http", tags! { "route" => route }).unwrap();
+            let fields =
+                BTreeMap::from([("latency".to_string(), FieldValue::Histogram(Box::new(h)))]);
+            db.insert(&Point::new(key, fields, i * 15 * SEC).unwrap())
+                .unwrap();
+        }
+    }
+    db
+}
+
+fn near(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() < 1e-6, "{what}: got {got}, want {want}");
+}
+
+#[test]
+fn rate_and_sum_of_a_native_histogram_are_histograms() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = histogram_counters(&dir);
+    let at = 300 * SEC;
+    for (query, want) in [
+        (
+            r#"histogram_count(rate(http_latency{route="/a"}[1m]))"#,
+            2.0,
+        ),
+        (r#"histogram_sum(rate(http_latency{route="/a"}[1m]))"#, 3.0),
+        (
+            r#"histogram_count(increase(http_latency{route="/a"}[1m]))"#,
+            120.0,
+        ),
+        (
+            r#"histogram_count(irate(http_latency{route="/a"}[1m]))"#,
+            2.0,
+        ),
+        ("histogram_count(sum(rate(http_latency[1m])))", 4.0),
+        ("histogram_count(avg(rate(http_latency[1m])))", 2.0),
+        ("histogram_count(sum(rate(http_latency[1m])) * 2)", 8.0),
+        ("histogram_count(sum(rate(http_latency[1m])) / 2)", 2.0),
+        (
+            "histogram_count(sum(http_latency) - sum(http_latency offset 1m))",
+            240.0,
+        ),
+        ("count(http_latency)", 2.0),
+        // The restart at 150 s is a counter reset, not a negative rate: 60
+        // observed over the 45 s between the samples, extrapolated to 60 s.
+        (
+            r#"histogram_count(increase(http_latency{route="/b"}[1m] @ 180))"#,
+            80.0,
+        ),
+        (r#"resets(http_latency{route="/b"}[5m])"#, 1.0),
+    ] {
+        near(one_value(&db, query, at), want, query);
+    }
+    let q = one_value(
+        &db,
+        "histogram_quantile(0.5, sum(rate(http_latency[1m])))",
+        at,
+    );
+    assert!(q > 1.0 && q <= 2.0, "the median is inside the bucket: {q}");
+}
+
+#[test]
+fn presence_and_counting_see_histogram_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = histogram_counters(&dir);
+    let at = 300 * SEC;
+    let a = r#"http_latency{route="/a"}"#;
+    near(
+        one_value(&db, &format!("count_over_time({a}[1m])"), at),
+        4.0,
+        "count",
+    );
+    near(
+        one_value(&db, &format!("present_over_time({a}[1m])"), at),
+        1.0,
+        "present",
+    );
+    near(
+        one_value(
+            &db,
+            &format!("histogram_count(last_over_time({a}[1m]))"),
+            at,
+        ),
+        600.0,
+        "last",
+    );
+    near(
+        one_value(
+            &db,
+            &format!("histogram_count(sum_over_time({a}[30s]))"),
+            at,
+        ),
+        600.0 + 570.0,
+        "sum_over_time",
+    );
+    for absent in [format!("absent({a})"), format!("absent_over_time({a}[1m])")] {
+        assert!(vector(&db, &absent, at).is_empty(), "{absent}");
+    }
+}
+
+#[test]
+fn a_range_query_returns_histograms() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = histogram_counters(&dir);
+    let got = db
+        .promql_range(
+            "sum(rate(http_latency[1m]))",
+            120 * SEC,
+            300 * SEC,
+            60 * SEC,
+        )
+        .unwrap();
+    let chronix::promql::ast::PromQLValue::Matrix(series) = got else {
+        panic!("a range query returns a matrix");
+    };
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].histograms.len(), 4, "one distribution per step");
+    near(series[0].histograms[3].histogram.count, 4.0, "last step");
+}

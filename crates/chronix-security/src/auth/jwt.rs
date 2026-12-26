@@ -1,98 +1,58 @@
-//! JWT and OIDC token validation.
+//! JWT validation, against a configured key or an OIDC issuer's published
+//! ones.
 //!
-//! Supports the HMAC (`HS*`), RSA (`RS*`, `PS*`), elliptic-curve (`ES*`)
-//! and Edwards-curve (`EdDSA`) families.
-//! Can fetch JWKS from an OIDC discovery endpoint or use a static secret.
+//! Supports the HMAC (`HS*`), RSA (`RS*`, `PS*`), elliptic-curve (`ES*`) and
+//! Edwards-curve (`EdDSA`) families.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use chronix_security::auth::jwt::{JwtValidator, JwtConfig};
+//! use chronix_security::auth::jwt::{JwtConfig, JwtValidator};
 //! use zeroize::Zeroizing;
 //!
-//! let config = JwtConfig {
+//! let validator = JwtValidator::new(JwtConfig {
 //!     secret: Some(Zeroizing::new("my-secret-key-at-least-32-bytes!".to_string())),
 //!     issuer: Some("https://auth.example.com".to_string()),
 //!     audience: Some("chronix".to_string()),
 //!     ..Default::default()
-//! };
-//! let validator = JwtValidator::new(config).unwrap();
+//! })
+//! .unwrap();
 //! ```
 
 use std::collections::HashMap;
 
-use std::sync::Arc;
-
-use dashmap::DashMap;
-use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode, decode_header};
-use serde::{Deserialize, Serialize};
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::auth::authenticator::{AuthContext, AuthMethod};
 use crate::auth::error::AuthError;
 use crate::auth::oidc::JwksCache;
 
-/// Serialize `Option<Zeroizing<String>>` as `Option<String>`.
-fn ser_zeroizing_opt<S: serde::Serializer>(
-    val: &Option<Zeroizing<String>>,
-    ser: S,
-) -> Result<S::Ok, S::Error> {
-    match val {
-        Some(z) => ser.serialize_some(z.as_str()),
-        None => ser.serialize_none(),
-    }
-}
-
-/// Deserialize `Option<String>` into `Option<Zeroizing<String>>`.
-fn de_zeroizing_opt<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Option<Zeroizing<String>>, D::Error> {
-    let opt: Option<String> = Option::deserialize(de)?;
-    Ok(opt.map(Zeroizing::new))
-}
-
-/// Serde default helper that returns `true`.
-fn default_true() -> bool {
-    true
-}
-
 /// JWT validation configuration.
 ///
-/// **Security:** The `secret` and `public_key_pem` fields are redacted
-/// in `Debug` output to prevent credential leakage in logs.
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// The keys come from exactly one place: `secret`, `public_key_pem`,
+/// `jwks_url`, or — when none of those is set — the discovery document of
+/// `issuer`.
+#[derive(Clone, Default)]
 pub struct JwtConfig {
-    /// HMAC secret for HS256/HS384/HS512 (base64-encoded or raw).
-    #[serde(
-        serialize_with = "ser_zeroizing_opt",
-        deserialize_with = "de_zeroizing_opt",
-        default
-    )]
+    /// Secret for the HMAC family, at least 32 bytes.
     pub secret: Option<Zeroizing<String>>,
-    /// Public key PEM for the asymmetric families: RSA (`RS*`, `PS*`) and
-    /// elliptic-curve (`ES*`). The family comes from `algorithm`.
-    #[serde(
-        serialize_with = "ser_zeroizing_opt",
-        deserialize_with = "de_zeroizing_opt",
-        default
-    )]
-    pub public_key_pem: Option<Zeroizing<String>>,
-    /// Expected issuer (`iss` claim).
-    pub issuer: Option<String>,
-    /// Expected audience (`aud` claim).
-    pub audience: Option<String>,
-    /// Whether to require audience validation.  When `true` (default)
-    /// and `audience` is `None`, validator construction fails.
-    /// Set to `false` only if tokens legitimately carry no audience.
-    #[serde(default = "default_true")]
-    pub require_audience: bool,
-    /// JWKS URL for fetching public keys (OIDC discovery).
+    /// Public key for the asymmetric families.
+    pub public_key_pem: Option<String>,
+    /// Where the issuer publishes its keys.
     pub jwks_url: Option<String>,
-    /// Claim name for the principal identity (default: `sub`).
-    pub subject_claim: Option<String>,
-    /// Algorithm to use. Default: HS256.
+    /// The signature algorithm. Defaults to `HS256` with a `secret` and is
+    /// read from each published key otherwise; a `public_key_pem` needs it.
     pub algorithm: Option<String>,
-    /// Claim name or dot-separated path for role extraction (default: `roles`).
-    /// Examples: `"roles"`, `"realm_access.roles"`, `"https://example.com/roles"`.
+    /// Required `iss`. Unset, the issuer is not checked.
+    pub issuer: Option<String>,
+    /// Required `aud`. Unset, the audience is not checked, and a token the
+    /// issuer made for another service is accepted.
+    pub audience: Option<String>,
+    /// Claim name or dot-separated path roles are read from (default:
+    /// `roles`), such as `realm_access.roles` or `https://example.com/roles`.
     pub role_claim: Option<String>,
 }
 
@@ -100,17 +60,12 @@ impl std::fmt::Debug for JwtConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JwtConfig")
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
-            .field(
-                "public_key_pem",
-                &self.public_key_pem.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("jwks_url", &self.jwks_url)
+            .field("algorithm", &self.algorithm)
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
-            .field("jwks_url", &self.jwks_url)
-            .field("subject_claim", &self.subject_claim)
             .field("role_claim", &self.role_claim)
-            .field("algorithm", &self.algorithm)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -121,923 +76,479 @@ impl std::fmt::Debug for JwtConfig {
 /// looks like a URI is treated as one key.
 #[must_use]
 pub fn resolve_claim_path<'a>(
-    claims: &'a std::collections::HashMap<String, serde_json::Value>,
+    claims: &'a HashMap<String, serde_json::Value>,
     path: &str,
 ) -> Option<&'a serde_json::Value> {
     if !path.contains('.') || path.contains("://") {
         return claims.get(path);
     }
-    let segments: Vec<&str> = path.split('.').collect();
-    let mut current: &serde_json::Value = claims.get(*segments.first()?)?;
-    for segment in &segments[1..] {
-        current = current.as_object()?.get(*segment)?;
+    let mut segments = path.split('.');
+    let first = claims.get(segments.next()?)?;
+    segments.try_fold(first, |value, segment| value.get(segment))
+}
+
+/// The strings of a claim that is a list, or a list an identity provider
+/// flattened to its only element. A string is not split: `"data science"` is
+/// one role.
+fn strings(claim: Option<&serde_json::Value>) -> Vec<String> {
+    match claim {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        Some(serde_json::Value::String(one)) => vec![one.clone()],
+        _ => Vec::new(),
     }
-    Some(current)
 }
 
-/// Validated JWT claims.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JwtClaims {
-    /// Subject — the principal identity.
-    #[serde(default)]
-    pub sub: Option<String>,
-    /// Issuer.
-    #[serde(default)]
-    pub iss: Option<String>,
-    /// Audience.
-    #[serde(default)]
-    pub aud: Option<JwtAudience>,
-    /// Expiration time (Unix timestamp).
-    #[serde(default)]
-    pub exp: Option<u64>,
-    /// Issued at (Unix timestamp).
-    #[serde(default)]
-    pub iat: Option<u64>,
-    /// Email claim.
-    #[serde(default)]
-    pub email: Option<String>,
-    /// JWT ID for replay detection. Optional per RFC 7519.
-    #[serde(default)]
-    pub jti: Option<String>,
-    /// Custom claims.
+/// The claims read here. The registered ones that decide validity are checked
+/// by [`Validation`].
+#[derive(Deserialize)]
+struct Claims {
+    sub: Option<String>,
     #[serde(flatten)]
-    pub extra: HashMap<String, serde_json::Value>,
+    other: HashMap<String, serde_json::Value>,
 }
 
-/// JWT audience can be a single string or an array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum JwtAudience {
-    /// Single audience string.
-    Single(String),
-    /// Multiple audience strings.
-    Multiple(Vec<String>),
+/// Where verification keys come from.
+enum Keys {
+    Configured(Algorithm, Box<DecodingKey>),
+    Published(JwksCache),
 }
 
-/// JWT token validator.
-///
-/// Supports three key sources (checked in order):
-/// 1. Static secret or RSA PEM key
-/// 2. JWKS cache (fetched from OIDC discovery or direct JWKS URL)
-#[derive(Clone)]
+/// Validates JWTs and reads what they grant.
 pub struct JwtValidator {
-    config: JwtConfig,
-    decoding_key: Option<DecodingKey>,
+    keys: Keys,
     validation: Validation,
-    /// Optional JWKS cache for OIDC / dynamic key rotation.
-    jwks_cache: Option<Arc<JwksCache>>,
-    /// Bounded `jti` replay cache. Key is the jti string,
-    /// value is the token expiry timestamp (Unix seconds). Entries
-    /// are evicted when they exceed `exp`.
-    jti_cache: Arc<DashMap<String, u64>>,
+    role_claim: String,
 }
 
 impl std::fmt::Debug for JwtValidator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JwtValidator")
-            .field("config", &self.config)
-            .field("has_decoding_key", &self.decoding_key.is_some())
-            .field("has_jwks_cache", &self.jwks_cache.is_some())
-            .finish()
+        let mut f = f.debug_struct("JwtValidator");
+        match &self.keys {
+            Keys::Configured(algorithm, _) => f.field("algorithm", algorithm),
+            Keys::Published(cache) => f.field("keys", cache),
+        };
+        f.field("role_claim", &self.role_claim)
+            .finish_non_exhaustive()
     }
 }
 
 impl JwtValidator {
-    /// Create a new JWT validator from configuration.
+    /// Create a validator.
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError::Config`] if the configured algorithm string
-    /// is unrecognized (fail-closed).
+    /// Returns [`AuthError::Config`] for anything that could never verify a
+    /// token: key material from no place or from several, an unknown
+    /// algorithm, or a key of another family than the algorithm's.
     pub fn new(config: JwtConfig) -> Result<Self, AuthError> {
-        let algorithm = match config.algorithm.as_deref() {
-            Some(s) => parse_algorithm(s)?,
-            None => Algorithm::HS256,
+        let algorithm = config
+            .algorithm
+            .as_deref()
+            .map(parse_algorithm)
+            .transpose()?;
+        let bad = |message: String| Err(AuthError::Config(message));
+
+        let keys = match (config.secret, config.public_key_pem, config.jwks_url) {
+            (Some(secret), None, None) => {
+                let algorithm = algorithm.unwrap_or(Algorithm::HS256);
+                if !is_hmac(algorithm) {
+                    return bad(format!(
+                        "{algorithm:?} verifies with a public key, not a secret"
+                    ));
+                }
+                // NIST SP 800-107: the key is at least as long as the hash.
+                if secret.len() < 32 {
+                    return bad("the JWT secret must be at least 32 bytes".into());
+                }
+                let key = DecodingKey::from_secret(secret.as_bytes());
+                Keys::Configured(algorithm, Box::new(key))
+            }
+            (None, Some(pem), None) => {
+                let Some(algorithm) = algorithm else {
+                    return bad("a JWT public key needs `algorithm`, such as RS256".into());
+                };
+                Keys::Configured(algorithm, Box::new(public_key(algorithm, &pem)?))
+            }
+            (None, None, jwks_url) => {
+                if algorithm.is_some_and(is_hmac) {
+                    return bad("published keys are public; HS* needs `secret`".into());
+                }
+                Keys::Published(match (jwks_url, &config.issuer) {
+                    (Some(url), _) => JwksCache::from_url(url, algorithm)?,
+                    (None, Some(issuer)) => JwksCache::from_issuer(issuer.clone(), algorithm)?,
+                    (None, None) => {
+                        return bad("no JWT key: set a secret, a public key, a JWKS URL or an \
+                                    issuer to discover it from"
+                            .into());
+                    }
+                })
+            }
+            _ => {
+                return bad("set only one of a JWT secret, a public key and a JWKS URL".into());
+            }
         };
 
-        let mut validation = Validation::new(algorithm);
-
-        if let Some(ref iss) = config.issuer {
-            validation.set_issuer(&[iss]);
+        // The algorithm is set per key, from what the key is.
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_nbf = true;
+        // Checking a claim's value does not make it required.
+        let mut required = vec!["exp"];
+        if let Some(issuer) = &config.issuer {
+            validation.set_issuer(&[issuer]);
+            required.push("iss");
         }
-
-        if let Some(ref aud) = config.audience {
-            validation.set_audience(&[aud]);
-        } else if config.require_audience {
-            return Err(AuthError::Config(
-                "audience is required but not configured; set `audience` or \
-                 set `require_audience = false` to opt out"
-                    .into(),
-            ));
+        if let Some(audience) = &config.audience {
+            validation.set_audience(&[audience]);
+            required.push("aud");
         } else {
             validation.validate_aud = false;
         }
-
-        // Require exp claim
-        validation.set_required_spec_claims(&["exp"]);
-
-        // Validate `nbf` (not-before) claim when present.
-        // The claim is not required — many IdPs omit it — but when
-        // present, the token must not be accepted before that time.
-        validation.validate_nbf = true;
-
-        // **The key is chosen by the algorithm's family, not by which
-        // field happens to be set.** A configuration naming RS256 while a
-        // `secret` was present built an HMAC key from the secret and
-        // verified an RSA signature against it, so every token was
-        // rejected — a 401 with nothing in the log to say why. Picking the
-        // key from the algorithm makes the mismatch a startup error.
-        // **The key is chosen by the algorithm's family, not by whichever
-        // field happens to be set.** A configuration naming RS256 while a
-        // `secret` was present built an HMAC key from that secret and
-        // verified an RSA signature against it, so every token was
-        // rejected — a 401 with nothing in the log to say why.
-        //
-        // No key material at all stays `None`: a JWKS cache may be attached
-        // afterwards, and that is the whole point of an OIDC deployment.
-        // Material that cannot belong to this algorithm is a startup error,
-        // because it can never verify anything.
-        let hmac_family = matches!(
-            algorithm,
-            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
-        );
-        if hmac_family && config.public_key_pem.is_some() {
-            return Err(AuthError::Config(format!(
-                "{algorithm:?} is an HMAC algorithm and takes `secret`, not `public_key_pem`"
-            )));
-        }
-        if !hmac_family && config.secret.is_some() && config.public_key_pem.is_none() {
-            return Err(AuthError::Config(format!(
-                "{algorithm:?} verifies with a public key; set `public_key_pem` \
-                 (a `secret` cannot verify an asymmetric signature)"
-            )));
-        }
-
-        let decoding_key = match (
-            algorithm,
-            config.secret.as_ref(),
-            config.public_key_pem.as_ref(),
-        ) {
-            (_, None, None) => None,
-            (Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512, Some(secret), _) => {
-                // NIST SP 800-107: the key is at least as long as the hash.
-                if secret.len() < 32 {
-                    return Err(AuthError::Config(
-                        "HMAC secret must be at least 32 bytes".into(),
-                    ));
-                }
-                Some(DecodingKey::from_secret(secret.as_bytes()))
-            }
-            (
-                Algorithm::RS256
-                | Algorithm::RS384
-                | Algorithm::RS512
-                | Algorithm::PS256
-                | Algorithm::PS384
-                | Algorithm::PS512,
-                _,
-                Some(pem),
-            ) => Some(DecodingKey::from_rsa_pem(pem.as_bytes()).map_err(|e| {
-                AuthError::Config(format!(
-                    "{algorithm:?} public key is not valid RSA PEM: {e}"
-                ))
-            })?),
-            (Algorithm::ES256 | Algorithm::ES384, _, Some(pem)) => {
-                Some(DecodingKey::from_ec_pem(pem.as_bytes()).map_err(|e| {
-                    AuthError::Config(format!("{algorithm:?} public key is not valid EC PEM: {e}"))
-                })?)
-            }
-            (Algorithm::EdDSA, _, Some(pem)) => {
-                Some(DecodingKey::from_ed_pem(pem.as_bytes()).map_err(|e| {
-                    AuthError::Config(format!("EdDSA public key is not valid PEM: {e}"))
-                })?)
-            }
-            (other, _, _) => {
-                return Err(AuthError::Config(format!(
-                    "JWT algorithm {other:?} is not supported"
-                )));
-            }
-        };
+        validation.set_required_spec_claims(&required);
 
         Ok(Self {
-            config,
-            decoding_key,
+            keys,
             validation,
-            jwks_cache: None,
-            jti_cache: Arc::new(DashMap::new()),
+            role_claim: config.role_claim.unwrap_or_else(|| "roles".into()),
         })
     }
 
-    /// Attach a [`JwksCache`] for dynamic OIDC key resolution.
+    /// Fetch the issuer's keys now, if they are published ones.
     ///
-    /// When set, [`validate_async`](Self::validate_async) will try the JWKS
-    /// cache if no static key is configured (or if static validation fails).
-    #[must_use]
-    pub fn with_jwks_cache(mut self, cache: Arc<JwksCache>) -> Self {
-        self.jwks_cache = Some(cache);
-        self
+    /// # Errors
+    ///
+    /// Returns [`AuthError::IssuerUnavailable`] if there are none to be had.
+    pub async fn load_issuer_keys(&self) -> Result<(), AuthError> {
+        match &self.keys {
+            Keys::Configured(..) => Ok(()),
+            Keys::Published(cache) => cache.load().await,
+        }
     }
 
-    /// Returns a reference to the attached JWKS cache, if any.
-    #[must_use]
-    pub fn jwks_cache(&self) -> Option<&Arc<JwksCache>> {
-        self.jwks_cache.as_ref()
+    /// Validate a token and read what it grants.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the token is refused, or [`AuthError::IssuerUnavailable`]
+    /// if it cannot be judged.
+    pub async fn authenticate(&self, token: &str) -> Result<AuthContext, AuthError> {
+        let claims = match &self.keys {
+            Keys::Configured(algorithm, key) => self.verify(token, *algorithm, key)?,
+            Keys::Published(cache) => {
+                let header =
+                    decode_header(token).map_err(|e| AuthError::InvalidJwt(e.to_string()))?;
+                let mut refusal =
+                    AuthError::InvalidJwt("no published key matches the token".into());
+                let mut verified = None;
+                for key in cache.keys_for(header.kid.as_deref()).await? {
+                    if key.algorithm != header.alg {
+                        continue;
+                    }
+                    match self.verify(token, key.algorithm, &key.key) {
+                        Ok(claims) => verified = Some(claims),
+                        Err(e) => refusal = e,
+                    }
+                    // An expired token was signed with this key.
+                    if verified.is_some() || matches!(refusal, AuthError::ExpiredJwt) {
+                        break;
+                    }
+                }
+                verified.ok_or(refusal)?
+            }
+        };
+
+        Ok(AuthContext {
+            principal: claims
+                .sub
+                .filter(|sub| !sub.is_empty())
+                .ok_or_else(|| AuthError::InvalidJwt("the token names no `sub`".into()))?,
+            method: AuthMethod::Jwt,
+            admin: claims
+                .other
+                .get("admin")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+            roles: strings(resolve_claim_path(&claims.other, &self.role_claim)),
+            namespaces: strings(claims.other.get("namespaces")),
+        })
     }
 
-    /// Validate a JWT token string and return the claims.
-    pub fn validate(&self, token: &str) -> Result<JwtClaims, AuthError> {
-        let key = self
-            .decoding_key
-            .as_ref()
-            .ok_or_else(|| AuthError::Config("no decoding key configured".into()))?;
-
-        let token_data: TokenData<JwtClaims> =
-            decode(token, key, &self.validation).map_err(|e| match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::ExpiredJwt,
+    fn verify(
+        &self,
+        token: &str,
+        algorithm: Algorithm,
+        key: &DecodingKey,
+    ) -> Result<Claims, AuthError> {
+        let mut validation = self.validation.clone();
+        validation.algorithms = vec![algorithm];
+        decode(token, key, &validation)
+            .map(|data| data.claims)
+            .map_err(|e| match e.kind() {
+                ErrorKind::ExpiredSignature => AuthError::ExpiredJwt,
                 _ => AuthError::InvalidJwt(e.to_string()),
-            })?;
-
-        // Replay protection — if `jti` is present, reject duplicates.
-        self.check_jti_replay(&token_data.claims)?;
-
-        Ok(token_data.claims)
-    }
-
-    /// Check for JWT replay attacks using the `jti` claim.
-    ///
-    /// If a `jti` is present, ensures it hasn't been seen before. The cache
-    /// is bounded: expired entries are evicted on each check to prevent
-    /// unbounded growth.
-    fn check_jti_replay(&self, claims: &JwtClaims) -> Result<(), AuthError> {
-        // Evict expired entries (bounded maintenance).
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.jti_cache.retain(|_, exp| *exp > now);
-
-        if let Some(ref jti) = claims.jti {
-            // Hard cap to prevent DoS via large cache.
-            // Fail-closed when cache is exhausted — reject the
-            // token instead of silently skipping replay detection.
-            const MAX_JTI_CACHE: usize = 100_000;
-            if self.jti_cache.len() >= MAX_JTI_CACHE {
-                tracing::error!(
-                    cache_size = self.jti_cache.len(),
-                    "jti replay cache exhausted — rejecting token (fail-closed)"
-                );
-                return Err(AuthError::InvalidJwt(
-                    "replay cache exhausted — try again later".into(),
-                ));
-            }
-            let exp = claims.exp.unwrap_or(now + 3600);
-            if self.jti_cache.insert(jti.clone(), exp).is_some() {
-                return Err(AuthError::InvalidJwt(
-                    "token replay detected (duplicate jti)".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Validate a JWT token with JWKS cache support (async).
-    ///
-    /// Resolution order:
-    /// 1. Try static key (secret / RSA PEM) if configured.
-    /// 2. Fall back to the JWKS cache: decode the JWT header to extract `kid`,
-    ///    fetch the matching key from the cache, and validate.
-    /// 3. If no `kid` header, try all cached keys.
-    pub async fn validate_async(&self, token: &str) -> Result<JwtClaims, AuthError> {
-        // 1. Try static key first — if configured, errors are authoritative.
-        if self.decoding_key.is_some() {
-            match self.validate(token) {
-                ok @ Ok(_) => return ok,
-                Err(e) => {
-                    // If we also have a JWKS cache, give it a chance.
-                    // But for expiry errors there is no point retrying.
-                    if self.jwks_cache.is_none() || matches!(e, AuthError::ExpiredJwt) {
-                        return Err(e);
-                    }
-                    tracing::debug!(error = %e, "static key validation failed, falling back to JWKS");
-                }
-            }
-        }
-
-        // 2. Try JWKS cache.
-        let cache = self
-            .jwks_cache
-            .as_ref()
-            .ok_or_else(|| AuthError::Config("no decoding key or JWKS cache configured".into()))?;
-
-        // Decode header to get kid.
-        let header = decode_header(token)
-            .map_err(|e| AuthError::InvalidJwt(format!("failed to decode JWT header: {e}")))?;
-
-        if let Some(kid) = &header.kid {
-            let cached = cache.get_key(kid).await?;
-            let mut validation = self.validation.clone();
-            validation.algorithms = vec![cached.algorithm];
-            let token_data: TokenData<JwtClaims> = decode(token, &cached.key, &validation)
-                .map_err(|e| match e.kind() {
-                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::ExpiredJwt,
-                    _ => AuthError::InvalidJwt(e.to_string()),
-                })?;
-            return Ok(token_data.claims);
-        }
-
-        // 3. No kid — try all cached keys.
-        let all_keys = cache.get_all_keys().await?;
-        let mut last_err = AuthError::Config("no JWKS keys available".into());
-        for cached in &all_keys {
-            let mut validation = self.validation.clone();
-            validation.algorithms = vec![cached.algorithm];
-            match decode::<JwtClaims>(token, &cached.key, &validation) {
-                Ok(td) => return Ok(td.claims),
-                Err(e) => {
-                    match e.kind() {
-                        jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
-                            // The signature matched this key but the token is
-                            // expired — return immediately. Trying further keys
-                            // cannot fix an expired `exp` claim, and continuing
-                            // would risk overwriting this informative error with
-                            // a misleading `InvalidJwt` from a non-matching key.
-                            return Err(AuthError::ExpiredJwt);
-                        }
-                        _ => {
-                            last_err = AuthError::InvalidJwt(e.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        Err(last_err)
-    }
-
-    /// Extract the principal identity from JWT claims.
-    /// The claim path roles are read from (`roles` unless configured).
-    #[must_use]
-    pub fn role_claim(&self) -> &str {
-        self.config.role_claim.as_deref().unwrap_or("roles")
-    }
-
-    /// The roles this token carries, as `Chronix::Role` names.
-    ///
-    /// Resolved here rather than at a gate, so every gate sees the same set.
-    /// Accepts an array of strings or a single string — identity providers emit
-    /// both. A space-separated string is not split: `scope` is space-separated and
-    /// `roles` is not, and splitting would turn `"data science"` into two roles.
-    #[must_use]
-    pub fn extract_roles(&self, claims: &JwtClaims) -> Vec<String> {
-        match resolve_claim_path(&claims.extra, self.role_claim()) {
-            Some(serde_json::Value::Array(items)) => items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-            Some(serde_json::Value::String(s)) => vec![s.clone()],
-            _ => Vec::new(),
-        }
-    }
-
-    /// The principal this token names, from `subject_claim` (default `sub`).
-    #[must_use]
-    pub fn extract_principal(&self, claims: &JwtClaims) -> Option<String> {
-        let claim_name = self.config.subject_claim.as_deref().unwrap_or("sub");
-
-        match claim_name {
-            "sub" => claims.sub.clone(),
-            "email" => claims.email.clone(),
-            other => claims
-                .extra
-                .get(other)
-                .and_then(|v| v.as_str())
-                .map(String::from),
-        }
+            })
     }
 }
 
-/// Parse algorithm string to `jsonwebtoken::Algorithm`.
-///
-/// Returns an error for unrecognized algorithm strings so that
-/// configuration typos are caught at startup (fail-closed).
-fn parse_algorithm(s: &str) -> Result<Algorithm, AuthError> {
-    match s.to_uppercase().as_str() {
-        "HS256" => Ok(Algorithm::HS256),
-        "HS384" => Ok(Algorithm::HS384),
-        "HS512" => Ok(Algorithm::HS512),
-        "RS256" => Ok(Algorithm::RS256),
-        "RS384" => Ok(Algorithm::RS384),
-        "RS512" => Ok(Algorithm::RS512),
-        "ES256" => Ok(Algorithm::ES256),
-        "ES384" => Ok(Algorithm::ES384),
-        "PS256" => Ok(Algorithm::PS256),
-        "PS384" => Ok(Algorithm::PS384),
-        "PS512" => Ok(Algorithm::PS512),
-        "EDDSA" => Ok(Algorithm::EdDSA),
-        unknown => Err(AuthError::Config(format!(
-            "unrecognized JWT algorithm: {unknown}"
-        ))),
+fn is_hmac(algorithm: Algorithm) -> bool {
+    matches!(
+        algorithm,
+        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
+    )
+}
+
+fn public_key(algorithm: Algorithm, pem: &str) -> Result<DecodingKey, AuthError> {
+    let pem = pem.as_bytes();
+    match algorithm {
+        Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512 => DecodingKey::from_rsa_pem(pem),
+        Algorithm::ES256 | Algorithm::ES384 => DecodingKey::from_ec_pem(pem),
+        Algorithm::EdDSA => DecodingKey::from_ed_pem(pem),
+        _ => {
+            return Err(AuthError::Config(format!(
+                "{algorithm:?} verifies with a secret, not a public key"
+            )));
+        }
     }
+    .map_err(|e| AuthError::Config(format!("not a public key for {algorithm:?}: {e}")))
+}
+
+fn parse_algorithm(name: &str) -> Result<Algorithm, AuthError> {
+    name.parse()
+        .map_err(|_| AuthError::Config(format!("unknown JWT algorithm {name:?}")))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jsonwebtoken::{EncodingKey, Header, encode};
+    use serde_json::json;
 
-    fn make_token(claims: &JwtClaims, secret: &str) -> String {
-        let header = Header::new(Algorithm::HS256);
-        let key = EncodingKey::from_secret(secret.as_bytes());
-        encode(&header, claims, &key).unwrap()
+    /// A throwaway P-256 key pair, used nowhere else.
+    const EC_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgftsCo6PP58Bktonn\nIQQdJB0xhCZr5vaXReMirLL6vfmhRANCAATI63Cp8AxIz8oL4Sfzwp/1r5j8o5v5\nQ2O3+N41eKFkFT/bk1oF8zP6Zz6OaOU7nfw77Pcn+DZz9GFp3ISD9rJK\n-----END PRIVATE KEY-----";
+    const EC_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyOtwqfAMSM/KC+En88Kf9a+Y/KOb\n+UNjt/jeNXihZBU/25NaBfMz+mc+jmjlO538O+z3J/g2c/RhadyEg/aySg==\n-----END PUBLIC KEY-----";
+    const SECRET: &str = "a-secret-of-at-least-32-bytes!!!";
+
+    /// The public half as a JWK, with whatever else a provider puts in one.
+    pub(crate) fn ec_jwk(extra: &serde_json::Value) -> serde_json::Value {
+        let mut jwk = json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "yOtwqfAMSM_KC-En88Kf9a-Y_KOb-UNjt_jeNXihZBU",
+            "y": "P9uTWgXzM_pnPo5o5Tud_Dvs9yf4NnP0YWnchIP2sko",
+        });
+        jwk.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        jwk
     }
 
-    fn future_exp() -> u64 {
-        std::time::SystemTime::now()
+    fn with_expiry(mut claims: serde_json::Value) -> serde_json::Value {
+        let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
-            + 3600
+            + 3600;
+        claims
+            .as_object_mut()
+            .unwrap()
+            .entry("exp")
+            .or_insert(json!(exp));
+        claims
     }
 
-    #[test]
-    fn reject_short_hmac_secret() {
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new("too-short".into())),
+    pub(crate) fn ec_token(kid: Option<&str>, claims: serde_json::Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = kid.map(str::to_owned);
+        let key = EncodingKey::from_ec_pem(EC_PRIVATE_PEM.as_bytes()).unwrap();
+        encode(&header, &with_expiry(claims), &key).unwrap()
+    }
+
+    fn hs_token(claims: serde_json::Value) -> String {
+        let key = EncodingKey::from_secret(SECRET.as_bytes());
+        encode(&Header::default(), &with_expiry(claims), &key).unwrap()
+    }
+
+    fn hs_config() -> JwtConfig {
+        JwtConfig {
+            secret: Some(Zeroizing::new(SECRET.into())),
             ..Default::default()
-        };
-        let err = JwtValidator::new(config).unwrap_err();
-        assert!(matches!(err, AuthError::Config(_)));
-    }
-
-    #[test]
-    fn reject_missing_audience_when_required() {
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new("test-secret-at-least-32-bytes!!!".into())),
-            require_audience: true,
-            audience: None,
-            ..Default::default()
-        };
-        let err = JwtValidator::new(config).unwrap_err();
-        assert!(matches!(err, AuthError::Config(_)));
-    }
-
-    #[test]
-    fn allow_missing_audience_when_not_required() {
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new("test-secret-at-least-32-bytes!!!".into())),
-            require_audience: false,
-            audience: None,
-            ..Default::default()
-        };
-        assert!(JwtValidator::new(config).is_ok());
-    }
-
-    #[test]
-    fn validate_valid_token() {
-        let secret = "test-secret-key-for-unit-tests!!"; // 32 bytes
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new(secret.into())),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user-123".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, secret);
-        let validated = validator.validate(&token).unwrap();
-        assert_eq!(validated.sub, Some("user-123".into()));
-    }
-
-    #[test]
-    fn reject_expired_token() {
-        let secret = "test-secret-at-least-32-bytes!!!";
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new(secret.into())),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            exp: Some(0), // expired
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, secret);
-        let err = validator.validate(&token).unwrap_err();
-        assert!(matches!(err, AuthError::ExpiredJwt));
-    }
-
-    #[test]
-    fn reject_wrong_secret() {
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new("correct-secret-at-least-32bytes!".into())),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, "wrong-secret--at-least-32bytes!");
-        let err = validator.validate(&token).unwrap_err();
-        assert!(matches!(err, AuthError::InvalidJwt(_)));
-    }
-
-    #[test]
-    fn validate_with_issuer() {
-        let secret = "test-secret-at-least-32-bytes!!!";
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new(secret.into())),
-            issuer: Some("https://auth.example.com".into()),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            iss: Some("https://auth.example.com".into()),
-            exp: Some(future_exp()),
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, secret);
-        validator.validate(&token).unwrap();
-    }
-
-    #[test]
-    fn reject_wrong_issuer() {
-        let secret = "test-secret-at-least-32-bytes!!!";
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new(secret.into())),
-            issuer: Some("https://auth.example.com".into()),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            iss: Some("https://evil.com".into()),
-            exp: Some(future_exp()),
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, secret);
-        assert!(validator.validate(&token).is_err());
-    }
-
-    #[test]
-    fn extract_principal_from_sub() {
-        let config = JwtConfig::default();
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("principal-1".into()),
-            email: Some("user@example.com".into()),
-            exp: None,
-            iss: None,
-            aud: None,
-            iat: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        assert_eq!(
-            validator.extract_principal(&claims),
-            Some("principal-1".into())
-        );
-    }
-
-    #[test]
-    fn extract_principal_from_email() {
-        let config = JwtConfig {
-            subject_claim: Some("email".into()),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user-id".into()),
-            email: Some("admin@chronix.io".into()),
-            exp: None,
-            iss: None,
-            aud: None,
-            iat: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        assert_eq!(
-            validator.extract_principal(&claims),
-            Some("admin@chronix.io".into())
-        );
-    }
-
-    #[test]
-    fn extract_principal_from_custom_claim() {
-        let config = JwtConfig {
-            subject_claim: Some("username".into()),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let mut extra = HashMap::new();
-        extra.insert("username".into(), serde_json::json!("admin"));
-
-        let claims = JwtClaims {
-            sub: None,
-            email: None,
-            exp: None,
-            iss: None,
-            aud: None,
-            iat: None,
-            jti: None,
-            extra,
-        };
-
-        assert_eq!(validator.extract_principal(&claims), Some("admin".into()));
-    }
-
-    // ------------------------------------------------------------------
-    // JWKS cache integration tests
-    // ------------------------------------------------------------------
-
-    fn make_token_with_kid(claims: &JwtClaims, secret: &str, kid: &str) -> String {
-        let mut header = Header::new(Algorithm::HS256);
-        header.kid = Some(kid.to_string());
-        let key = EncodingKey::from_secret(secret.as_bytes());
-        encode(&header, claims, &key).unwrap()
-    }
-
-    #[tokio::test]
-    async fn validate_async_with_static_key() {
-        let secret = "static-secret-at-least-32-bytes!";
-        let config = JwtConfig {
-            secret: Some(Zeroizing::new(secret.into())),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user-static".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, secret);
-        let validated = validator.validate_async(&token).await.unwrap();
-        assert_eq!(validated.sub, Some("user-static".into()));
-    }
-
-    #[tokio::test]
-    async fn validate_async_with_jwks_cache() {
-        let secret = "jwks-secret-at-least-32-bytes!!!";
-
-        // Pre-populate JWKS cache with the HS256 key under kid="key-1"
-        let mut keys = std::collections::HashMap::new();
-        keys.insert(
-            "key-1".to_string(),
-            crate::auth::oidc::CachedKey {
-                key: DecodingKey::from_secret(secret.as_bytes()),
-                algorithm: Algorithm::HS256,
-            },
-        );
-        let cache = Arc::new(crate::auth::oidc::JwksCache::from_keys(keys));
-
-        // No static key configured — only JWKS cache
-        let config = JwtConfig::default();
-        let validator = JwtValidator::new(config).unwrap().with_jwks_cache(cache);
-
-        let claims = JwtClaims {
-            sub: Some("oidc-user".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token_with_kid(&claims, secret, "key-1");
-        let validated = validator.validate_async(&token).await.unwrap();
-        assert_eq!(validated.sub, Some("oidc-user".into()));
-    }
-
-    #[tokio::test]
-    async fn validate_async_jwks_no_kid_tries_all() {
-        let secret = "no-kid-secret-at-least-32bytes!!";
-
-        let mut keys = std::collections::HashMap::new();
-        keys.insert(
-            "default".to_string(),
-            crate::auth::oidc::CachedKey {
-                key: DecodingKey::from_secret(secret.as_bytes()),
-                algorithm: Algorithm::HS256,
-            },
-        );
-        let cache = Arc::new(crate::auth::oidc::JwksCache::from_keys(keys));
-
-        let config = JwtConfig::default();
-        let validator = JwtValidator::new(config).unwrap().with_jwks_cache(cache);
-
-        let claims = JwtClaims {
-            sub: Some("anon".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        // Token without kid header
-        let token = make_token(&claims, secret);
-        let validated = validator.validate_async(&token).await.unwrap();
-        assert_eq!(validated.sub, Some("anon".into()));
-    }
-
-    #[tokio::test]
-    async fn validate_async_jwks_wrong_kid_fails() {
-        let secret = "wrong-kid-secret-at-least-32byte";
-
-        let mut keys = std::collections::HashMap::new();
-        keys.insert(
-            "real-kid".to_string(),
-            crate::auth::oidc::CachedKey {
-                key: DecodingKey::from_secret(secret.as_bytes()),
-                algorithm: Algorithm::HS256,
-            },
-        );
-        let cache = Arc::new(crate::auth::oidc::JwksCache::from_keys(keys));
-
-        let config = JwtConfig::default();
-        let validator = JwtValidator::new(config).unwrap().with_jwks_cache(cache);
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token_with_kid(&claims, secret, "unknown-kid");
-        let err = validator.validate_async(&token).await.unwrap_err();
-        assert!(matches!(err, AuthError::Config(_)));
-    }
-
-    #[tokio::test]
-    async fn validate_async_no_key_no_cache_fails() {
-        let config = JwtConfig::default();
-        let validator = JwtValidator::new(config).unwrap();
-
-        let claims = JwtClaims {
-            sub: Some("user".into()),
-            exp: Some(future_exp()),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
-        };
-
-        let token = make_token(&claims, "any-secret");
-        let err = validator.validate_async(&token).await.unwrap_err();
-        assert!(matches!(err, AuthError::Config(_)));
-    }
-}
-
-#[cfg(test)]
-mod algorithm_family_tests {
-    use super::*;
-    use jsonwebtoken::{EncodingKey, Header, encode};
-    use std::collections::HashMap;
-    use zeroize::Zeroizing;
-
-    /// A throwaway P-256 keypair, generated for this test alone and used
-    /// nowhere else. It is in the source so the test needs no fixtures.
-    const EC_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgftsCo6PP58Bktonn\nIQQdJB0xhCZr5vaXReMirLL6vfmhRANCAATI63Cp8AxIz8oL4Sfzwp/1r5j8o5v5\nQ2O3+N41eKFkFT/bk1oF8zP6Zz6OaOU7nfw77Pcn+DZz9GFp3ISD9rJK\n-----END PRIVATE KEY-----";
-    const EC_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyOtwqfAMSM/KC+En88Kf9a+Y/KOb\n+UNjt/jeNXihZBU/25NaBfMz+mc+jmjlO538O+z3J/g2c/RhadyEg/aySg==\n-----END PUBLIC KEY-----";
-
-    fn claims() -> JwtClaims {
-        JwtClaims {
-            sub: Some("ec-user".into()),
-            exp: Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-                    + 3600,
-            ),
-            iss: None,
-            aud: None,
-            iat: None,
-            email: None,
-            jti: None,
-            extra: HashMap::new(),
         }
     }
 
-    /// ES256 had no key path at all: the only asymmetric branch parsed the
-    /// PEM as RSA, an EC key failed that, and the validator was left with
-    /// no key — so every token from an ES256 issuer got a 401.
-    #[test]
-    fn es256_verifies_a_token_signed_with_its_key() {
-        let config = JwtConfig {
-            algorithm: Some("ES256".into()),
-            public_key_pem: Some(Zeroizing::new(EC_PUBLIC_PEM.to_string())),
-            ..Default::default()
-        };
-        let validator = JwtValidator::new(config).expect("ES256 config must build");
-
-        let token = encode(
-            &Header::new(Algorithm::ES256),
-            &claims(),
-            &EncodingKey::from_ec_pem(EC_PRIVATE_PEM.as_bytes()).unwrap(),
-        )
+    #[tokio::test]
+    async fn a_token_carries_its_grant_however_often_it_is_used() {
+        let validator = JwtValidator::new(JwtConfig {
+            role_claim: Some("realm_access.roles".into()),
+            ..hs_config()
+        })
         .unwrap();
-
-        let validated = validator.validate(&token).expect("a valid ES256 token");
-        assert_eq!(validated.sub, Some("ec-user".into()));
+        // A `jti` identifies the token; it does not make it single-use.
+        let token = hs_token(json!({
+            "sub": "alice", "jti": "1", "admin": true, "namespaces": "a",
+            "realm_access": {"roles": ["reader", "data science"]},
+        }));
+        for _ in 0..3 {
+            let ctx = validator.authenticate(&token).await.unwrap();
+            assert_eq!((ctx.principal.as_str(), ctx.admin), ("alice", true));
+            assert_eq!(ctx.namespaces, ["a"]);
+            assert_eq!(ctx.roles, ["reader", "data science"]);
+        }
     }
 
-    /// An asymmetric algorithm with a `secret` is a configuration error, not an
-    /// HMAC key that rejects every real token.
-    #[test]
-    fn an_asymmetric_algorithm_with_a_secret_is_a_startup_error() {
-        let config = JwtConfig {
-            algorithm: Some("RS256".into()),
-            secret: Some(Zeroizing::new("a-secret-that-is-at-least-32-bytes!".into())),
-            ..Default::default()
-        };
-        let err = JwtValidator::new(config).expect_err("a secret cannot verify an RSA signature");
-        assert!(
-            err.to_string().contains("public key"),
-            "the error must say what to set instead: {err}"
-        );
+    #[tokio::test]
+    async fn a_token_that_proves_less_than_is_asked_is_refused() {
+        let validator = JwtValidator::new(JwtConfig {
+            issuer: Some("https://auth.example.com".into()),
+            audience: Some("chronix".into()),
+            ..hs_config()
+        })
+        .unwrap();
+        let good = json!({"sub": "a", "iss": "https://auth.example.com", "aud": ["x", "chronix"]});
+        validator
+            .authenticate(&hs_token(good.clone()))
+            .await
+            .unwrap();
+
+        for (claim, value) in [
+            ("sub", None),
+            ("sub", Some(json!(""))),
+            ("iss", None),
+            ("iss", Some(json!("https://evil.example"))),
+            ("aud", None),
+            ("aud", Some(json!("another-service"))),
+            ("exp", Some(json!(1))),
+            ("exp", Some(json!("never"))),
+            ("nbf", Some(json!(32_503_680_000_u64))),
+        ] {
+            let mut claims = good.clone();
+            let map = claims.as_object_mut().unwrap();
+            match value.clone() {
+                Some(v) => map.insert(claim.into(), v),
+                None => map.remove(claim),
+            };
+            let result = validator.authenticate(&hs_token(claims)).await;
+            assert!(result.is_err(), "{claim} = {value:?} was accepted");
+        }
     }
 
-    /// The mirror case, so neither family can be configured with the
-    /// other's key material.
-    #[test]
-    fn an_hmac_algorithm_with_a_public_key_is_a_startup_error() {
-        let config = JwtConfig {
-            algorithm: Some("HS256".into()),
-            public_key_pem: Some(Zeroizing::new(EC_PUBLIC_PEM.to_string())),
+    #[tokio::test]
+    async fn an_ec_key_verifies_only_its_own_algorithm() {
+        let validator = JwtValidator::new(JwtConfig {
+            algorithm: Some("ES256".into()),
+            public_key_pem: Some(EC_PUBLIC_PEM.into()),
             ..Default::default()
-        };
-        assert!(JwtValidator::new(config).is_err());
+        })
+        .unwrap();
+        let ctx = validator
+            .authenticate(&ec_token(None, json!({"sub": "a"})))
+            .await;
+        assert_eq!(ctx.unwrap().principal, "a");
+        let forged = hs_token(json!({"sub": "a"}));
+        assert!(validator.authenticate(&forged).await.is_err());
     }
 
-    /// Neither kind of material is fine: an OIDC deployment attaches a
-    /// JWKS cache afterwards and resolves each token by its `kid`.
     #[test]
-    fn no_key_material_is_allowed_for_jwks() {
-        let config = JwtConfig {
-            algorithm: Some("RS256".into()),
-            ..Default::default()
-        };
-        assert!(JwtValidator::new(config).is_ok());
+    fn a_configuration_that_verifies_nothing_does_not_start() {
+        let pem = || Some(EC_PUBLIC_PEM.to_owned());
+        let url = || Some("https://auth.example.com/jwks".to_owned());
+        let alg = |name: &str| Some(name.to_owned());
+        for (why, config) in [
+            ("no key", JwtConfig::default()),
+            (
+                "two keys",
+                JwtConfig {
+                    public_key_pem: pem(),
+                    ..hs_config()
+                },
+            ),
+            (
+                "two sources",
+                JwtConfig {
+                    jwks_url: url(),
+                    ..hs_config()
+                },
+            ),
+            (
+                "secret for RSA",
+                JwtConfig {
+                    algorithm: alg("RS256"),
+                    ..hs_config()
+                },
+            ),
+            (
+                "unknown algorithm",
+                JwtConfig {
+                    algorithm: alg("none"),
+                    ..hs_config()
+                },
+            ),
+            (
+                "short secret",
+                JwtConfig {
+                    secret: Some(Zeroizing::new("short".into())),
+                    ..Default::default()
+                },
+            ),
+            (
+                "PEM, no algorithm",
+                JwtConfig {
+                    public_key_pem: pem(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "PEM for HMAC",
+                JwtConfig {
+                    public_key_pem: pem(),
+                    algorithm: alg("HS256"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "PEM of another family",
+                JwtConfig {
+                    public_key_pem: pem(),
+                    algorithm: alg("RS256"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "HMAC from a JWKS",
+                JwtConfig {
+                    jwks_url: url(),
+                    algorithm: alg("HS256"),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(
+                matches!(JwtValidator::new(config), Err(AuthError::Config(_))),
+                "{why} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_path_follows_objects_and_leaves_uris_whole() {
+        let claims: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+            "roles": ["r"],
+            "realm_access": {"roles": ["k"]},
+            "https://example.com/roles": ["u"],
+        }))
+        .unwrap();
+        let at = |path| strings(resolve_claim_path(&claims, path));
+        assert_eq!(at("roles"), ["r"]);
+        assert_eq!(at("realm_access.roles"), ["k"]);
+        assert_eq!(at("https://example.com/roles"), ["u"]);
+        for missing in ["nope", "realm_access.nope", "roles.x", "a.b.c"] {
+            assert!(at(missing).is_empty(), "{missing}");
+        }
     }
 }

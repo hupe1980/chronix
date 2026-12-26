@@ -31,9 +31,6 @@ fn state(db: Arc<Chronix>, auth: chronixd::auth::AuthState, engine: AuthzEngine)
         connector_manager: None,
         auth_state: Some(auth),
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: Some(Arc::new(engine)),
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),

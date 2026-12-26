@@ -1,33 +1,45 @@
-//! # chronix-memtable
+//! The write buffer between the log and the segments.
 //!
-//! High-performance concurrent memtable for the Chronix time-series database.
-//!
-//! This crate provides the in-memory write buffer that sits between the WAL
-//! and on-disk segment files. Points are inserted into a lock-free concurrent
-//! skip list and can be scanned in sorted order. When the memtable reaches a
-//! configurable size threshold, it is frozen and flushed to a columnar segment
-//! file via [`crate::segment::SegmentWriter`].
-//!
-//! # Architecture
-//!
-//! - **[`Memtable`]** — Concurrent skip-list-backed write buffer
-//! - **[`FlushController`]** — Freeze-and-swap lifecycle management
-//! - **[`ShardRouter`]** — Time-shard routing for out-of-order writes
+//! A [`Memtable`] is a concurrent skip list ordered by series and time. The
+//! [`ShardRouter`] keeps one per time shard, and its [`FlushController`] swaps a
+//! full one for an empty one, so that writes go on while it becomes segments.
 
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
 
+mod batch;
 pub mod error;
 pub mod flush;
-pub mod interner;
-pub mod key;
+mod key;
 #[allow(clippy::module_inception)]
 pub mod memtable;
 pub mod shard;
 
+pub use batch::MeasurementBatch;
 pub use error::MemtableError;
 pub use flush::{FlushConfig, FlushController, FlushResult};
-pub use interner::StringInterner;
-pub use key::{MemtableEntry, MemtableKey};
 pub use memtable::Memtable;
 pub use shard::{ShardRouter, ShardRouterConfig};
+
+#[cfg(test)]
+mod testing {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float64Type, Int64Type};
+    use arrow::record_batch::RecordBatch;
+
+    /// `(host, time, value)` of every row, batch by batch.
+    pub fn rows<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Vec<(String, i64, f64)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let host = batch.column_by_name("host").unwrap().as_string::<i32>();
+            let time = batch.column_by_name(chronix_core::TIME_COLUMN).unwrap();
+            let time = time.as_primitive::<Int64Type>();
+            let value = batch.column_by_name("value").unwrap();
+            let value = value.as_primitive::<Float64Type>();
+            for i in 0..batch.num_rows() {
+                rows.push((host.value(i).to_owned(), time.value(i), value.value(i)));
+            }
+        }
+        rows
+    }
+}

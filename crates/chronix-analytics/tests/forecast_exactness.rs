@@ -154,6 +154,32 @@ fn holt_winters_additive_handles_season_plus_trend() {
     }
 }
 
+/// A noiseless trend plus season is inside the model class, so the forecast is
+/// exact for any smoothing constants: the starting season must not carry the
+/// trend, and the starting level must be the level at the end of that season.
+#[test]
+fn holt_winters_is_exact_on_a_noiseless_trend_and_season() {
+    let period = 24usize;
+    let season = |i: usize| (2.0 * std::f64::consts::PI * i as f64 / period as f64).sin();
+    let additive = |i: usize| 50.0 + 0.5 * i as f64 + 10.0 * season(i);
+    let multiplicative = |i: usize| (50.0 + 0.5 * i as f64) * (1.0 + 0.2 * season(i));
+    let n = 120;
+    for (what, scaled, series) in [
+        ("additive", false, &additive as &dyn Fn(usize) -> f64),
+        ("multiplicative", true, &multiplicative),
+    ] {
+        let values: Vec<f64> = (0..n).map(series).collect();
+        let mut m = HoltWintersModel::new(Some(0.3), Some(0.1), Some(0.2), Some(period), scaled);
+        m.fit(&timestamps(n), &values).unwrap();
+        // The multiplicative trend estimate averages differences that carry the
+        // season, so only the additive form starts exact.
+        let tol = if scaled { 0.5 } else { 1e-9 };
+        for (h, v) in m.predict(48).unwrap().values.iter().enumerate() {
+            assert_close(*v, series(n + h), tol, &format!("{what} step {h}"));
+        }
+    }
+}
+
 /// Multiplicative Holt-Winters on a multiplicative pattern.
 #[test]
 fn holt_winters_multiplicative_reproduces_a_scaled_season() {

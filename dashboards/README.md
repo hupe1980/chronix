@@ -6,11 +6,10 @@ Grafana dashboards for monitoring a Chronix server through its own metrics.
 
 | File | Description |
 |------|-------------|
-| `cluster-overview.json` | Node status, region count, replication health, leader changes |
 | `query-performance.json` | Query and write latency percentiles, throughput, plan- and scan-cache hit ratios, segment pruning |
 | `analytics.json` | Forecast and anomaly-detection latency, compute engine metrics |
 | `storage.json` | Disk usage, object store tiering, cache hit ratios, WAL metrics, checkpoint rate and duration |
-| `ingestion.json` | Write rate, write latency percentiles, WAL size, memtable flushes, batch distribution |
+| `ingestion.json` | Write rate, write latency percentiles, WAL size, memtable flushes, batch distribution, namespace quota use |
 | `signals.json` | Active signals, signal fire rate, delivery latency, anomaly detections, channel health |
 
 ## Setup
@@ -41,8 +40,6 @@ draws "No data" for it.
 - **Feature-gated panels stay empty until that feature is configured and
   used**: the object-store panels need a cold tier, `signals.json` needs
   triggers, the analytics panels need a forecast or a detector to run.
-- **`cluster-overview.json` needs the `chronixd-cluster` binary.** `chronixd`
-  does not emit cluster metrics.
 
 ## Export bundled dashboards
 

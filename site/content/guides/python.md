@@ -5,13 +5,10 @@ weight = 120
 aliases = ["/docs/client-sdks/"]
 +++
 
-Chronix provides official client SDKs for popular languages, plus protocol-level compatibility for ecosystem tools.
+`chronix-client` is an async Python client for a [Chronix server](@/learn/server.md),
+built on `httpx`.
 
-## Python SDK
-
-The official Python client (`chronix-client`) is an async-first library built on `httpx`.
-
-### Installation
+## Install
 
 ```bash
 pip install chronix-client
@@ -23,7 +20,7 @@ With pandas support:
 pip install "chronix-client[pandas]"
 ```
 
-### Quick Start
+## Write and query
 
 ```python
 import asyncio
@@ -58,7 +55,7 @@ async def main():
 asyncio.run(main())
 ```
 
-### Write Formats
+## Write formats
 
 **JSON writes:**
 ```python
@@ -75,15 +72,17 @@ await client.write_line_protocol([
 ])
 ```
 
-**Idempotent writes:**
+**Idempotent writes.** A second write with the same key raises `WriteError` with
+status 409, so a retry cannot store a batch twice:
+
 ```python
-await client.write(
-    points,
-    idempotency_key="batch-001",
-)
+await client.write(points, idempotency_key="batch-001")
 ```
 
-### PromQL Queries
+**History.** `await client.write(points, backfill=True)` accepts points older than
+the out-of-order window.
+
+## PromQL
 
 ```python
 # Instant query
@@ -102,9 +101,10 @@ labels = await client.prom_labels()
 values = await client.prom_label_values("host")
 ```
 
-### Arrow Flight SQL (Zero-Copy)
+## Arrow Flight SQL
 
-For maximum throughput analytical queries:
+For large results, read Arrow tables through the ADBC driver,
+which the client installs:
 
 ```python
 import adbc_driver_flightsql.dbapi
@@ -117,7 +117,7 @@ table = cursor.fetch_arrow_table()
 df = table.to_pandas()
 ```
 
-### Authentication & Multi-Tenancy
+## Authentication and namespaces
 
 ```python
 client = ChronixClient(
@@ -127,7 +127,10 @@ client = ChronixClient(
 )
 ```
 
-### Exception Handling
+## Errors
+
+A `BackpressureError` (429, 503, 507) is worth retrying after `.retry_after`
+seconds. Every error carries the server's `.hint`.
 
 ```python
 from chronix_client import ChronixError, WriteError, QueryError, ConnectionError
@@ -139,5 +142,3 @@ except WriteError as e:
 except ConnectionError as e:
     print(f"Cannot reach server: {e}")
 ```
-
----

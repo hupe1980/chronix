@@ -5,9 +5,8 @@ weight = 80
 aliases = ["/docs/data-model/"]
 +++
 
-Five ideas cover almost everything you will do with Chronix. If you have used
-InfluxDB or Prometheus, most of this will be familiar; the places it differs are
-called out.
+Five ideas cover almost everything you will do with Chronix. If you know
+InfluxDB or Prometheus, most of them are familiar.
 
 ## Point, series, measurement
 
@@ -119,7 +118,7 @@ fields.insert("latency".into(), FieldValue::Histogram(Box::new(latency)));
 db.insert(&Point::new(key, fields, now)?)?;
 ```
 
-Reading one back gives you the distribution, not a summary of it:
+Reading one back gives you the distribution:
 
 ```rust
 h.quantile(0.99);            // interpolated inside the bucket
@@ -129,14 +128,16 @@ h.classic_buckets();         // the `le`-bucketed view
 ```
 
 Schemas −4 to 8 (exponential) and −53 (explicit boundaries); the zero bucket;
-positive and negative observations; merging two histograms of one schema. A
+positive and negative observations. Histograms of different resolutions merge
+at the coarser one; custom boundaries must match. A
 histogram with unsorted buckets is refused when the point is built — an invalid
 one interpolates to a quantile that is plausible and wrong.
 
 #### Querying
 
 ```promql
-histogram_quantile(0.99, http_latency)    # p99, from the native buckets
+histogram_quantile(0.99, sum(rate(http_latency[5m]))) # p99 of the last 5 minutes
+histogram_quantile(0.99, http_latency)    # p99 of everything counted so far
 histogram_count(http_latency)             # observations
 histogram_sum(http_latency)               # their sum
 histogram_avg(http_latency)               # sum / count
@@ -150,8 +151,8 @@ by name**: `histogram_count` of a gauge is not the gauge.
 
 A rollup tier over a histogram column **merges** its samples: `sum` is the
 merge, `avg` scales it by 1/n, `min` and `max` are NULL because distributions
-have no ordering, and two schemas in one bucket are refused rather than
-silently re-bucketed.
+have no ordering. Samples of different resolutions merge at the coarser one. A
+bucket whose samples have different custom boundaries is NULL.
 
 #### Ingest
 
@@ -221,7 +222,7 @@ Chronix stores no **exemplars**, and tells a 2.0 sender so with
 
 `f64` cannot represent `0.1`. For a temperature or a load average that does
 not matter; for a meter register a bill is computed from, it is the whole
-problem. Chronix has a sixth field type for those:
+problem. Chronix has an exact field type for those:
 
 ```rust
 // A quarter-hour register in kWh to four decimal places.

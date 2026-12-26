@@ -127,7 +127,7 @@ pub fn compute_accuracy(
     let rmse = (sum_sq_error / n as f64).sqrt();
     // Return NaN (not 0.0) when ALL actuals are zero,
     // making MAPE correctly distinguishable from "perfect forecast".
-    // Callers (AccuracyTracker, ABTestEvaluator) already guard on
+    // Callers (AccuracyTracker) already guard on
     // `is_nan()` before comparisons.
     let mape = if pct_count > 0 {
         100.0 * sum_abs_pct_error / pct_count as f64

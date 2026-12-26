@@ -1,6 +1,6 @@
 +++
 title = "Storage engine"
-description = "The Chronix LSM write path and read path: WAL, memtable, time-sharded .csx segments, the catalog and the on-disk format generation."
+description = "The Chronix LSM write path and read path: WAL, memtable, time-sharded .csx segments, the catalog and the on-disk format."
 weight = 20
 aliases = ["/internals/storage-engine/", "/reference/storage-engine/"]
 +++
@@ -51,9 +51,10 @@ The maintenance thread runs on its own OS thread, every `maintenance_interval`
 
 | Step | Does |
 |---|---|
-| Flush | Writes frozen memtables as segments |
-| Compact | Merges a shard's small segments; materialises rollups |
+| Flush | Writes a full memtable, and every shard too old to accept more writes, as segments |
+| Compact | Materialises rollups, then merges each shard's newest segments |
 | Garbage collection | Removes retired files and spent tombstones |
+| Detectors | Advances [declared detectors](@/guides/forecast-and-detect.md) over the new data |
 | Retention | Drops shards past `retention`, once every rollup that needs them has caught up |
 | Checkpoints | Takes and prunes scheduled backups, when configured |
 
@@ -118,14 +119,16 @@ Paths in the catalog are relative to `segments/`, so a data directory can be
 moved or restored anywhere. `chronixd inspect <dir>` reads all of this without
 opening the database.
 
-**Format generation 2.** The segment, WAL, catalog and series-sidecar formats
-carry one generation, checked for equality: a directory written by another
-generation is refused at open by name, never misread. The formats are frozen
-from chronix 0.8.
+**Format version 1.** The segment, WAL, catalog and series-sidecar files carry the
+format version, checked for equality at open: another version is refused by name
+and the files stay untouched. There is no migration: until 1.0 the format changes
+in place at version 1, a release that changes it says so in the [changelog](https://github.com/hupe1980/chronix/blob/main/CHANGELOG.md),
+and data moves by exporting it from the old version and importing it into the new
+one.
 
 **Compression.** Columns are encoded per block — pco for numbers and
 timestamps, dictionaries for tags — and optionally LZ4- or Zstd-compressed.
-On two-decimal meter readings a whole segment is **6.2×** smaller than the raw
+On two-decimal meter readings a whole segment is about **6×** smaller than the raw
 values; individual columns reach far more. See [Encoding](@/explanation/encoding.md).
 
 ## Related

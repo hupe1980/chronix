@@ -643,28 +643,112 @@ fn merging_is_the_same_as_observing_everything_once() {
     assert_eq!(a.positive, both.positive, "bucket for bucket");
 }
 
+/// Merging two resolutions equals observing everything at the coarser one.
 #[test]
-fn merging_different_schemas_is_refused_rather_than_guessed() {
-    let mut a = Histogram::empty(1);
-    let b = Histogram::empty(2);
-    assert!(
-        a.merge(&b).is_err(),
-        "two resolutions cannot be added without re-bucketing, and silently \
-         picking one would change what the data means"
+fn merging_different_schemas_uses_the_coarser_one() {
+    for (fine, coarse) in [(3, 2), (5, 0), (0, -2), (8, -4)] {
+        let mut a = Histogram::empty(fine);
+        let mut b = Histogram::empty(coarse);
+        let mut both = Histogram::empty(coarse);
+        for i in 1..200 {
+            let v = f64::from(i) * 0.037 * if i % 3 == 0 { -1.0 } else { 1.0 };
+            if i % 2 == 0 { &mut a } else { &mut b }.observe(v);
+            both.observe(v);
+        }
+        for (mut into, other) in [(a.clone(), &b), (b.clone(), &a)] {
+            into.merge(other).unwrap();
+            assert_eq!(into.schema, coarse);
+            assert_eq!(into.positive, both.positive, "{fine} into {coarse}");
+            assert_eq!(into.negative, both.negative, "{fine} into {coarse}");
+        }
+    }
+}
+
+/// The wider zero bucket wins, and swallows whole any bucket it cuts.
+#[test]
+fn merging_different_zero_buckets_loses_no_observation() {
+    let mut a = Histogram::empty(0);
+    for v in [0.3, -0.3, 0.7, 5.0] {
+        a.observe(v);
+    }
+    let mut b = Histogram::empty(0);
+    b.zero_threshold = 0.4;
+    b.observe(0.1);
+    b.observe(0.6);
+    a.merge(&b).unwrap();
+    // 0.4 cuts the bucket (0.25, 0.5], so the zero bucket grows to 0.5.
+    assert_eq!(a.zero_threshold, 0.5);
+    assert_eq!(a.zero_count, 3.0);
+    assert_eq!(
+        a.positive,
+        vec![
+            Bucket {
+                index: 0,
+                count: 2.0
+            },
+            Bucket {
+                index: 3,
+                count: 1.0
+            }
+        ]
     );
+    assert!(a.negative.is_empty());
+    a.validate().unwrap();
 }
 
 #[test]
-fn merging_different_zero_thresholds_is_refused() {
-    let mut a = Histogram::empty(0);
-    a.observe(1.0);
-    let mut b = Histogram::empty(0);
-    b.zero_threshold = 0.5;
-    b.observe(1.0);
-    assert!(
-        a.merge(&b).is_err(),
-        "the zero buckets cover different intervals"
+fn custom_buckets_with_other_boundaries_cannot_be_merged() {
+    let custom = |bounds: &[f64]| {
+        let mut h = Histogram::empty(CUSTOM_BUCKETS_SCHEMA);
+        h.custom_values = bounds.to_vec();
+        h.observe(1.0);
+        h
+    };
+    assert!(custom(&[1.0, 2.0]).merge(&custom(&[1.0, 3.0])).is_err());
+    assert!(custom(&[1.0, 2.0]).merge(&custom(&[1.0, 2.0])).is_ok());
+    let mut exponential = Histogram::empty(0);
+    exponential.observe(1.0);
+    assert!(exponential.merge(&custom(&[1.0])).is_err());
+}
+
+#[test]
+fn a_reset_is_what_a_growing_counter_cannot_do() {
+    let mut before = Histogram::empty(2);
+    before.observe(1.5);
+    before.observe(0.0);
+    let mut grown = before.clone();
+    grown.observe(9.0);
+    assert!(!grown.is_reset_after(&before));
+    let mut coarser = grown.clone();
+    coarser.coarsen(0);
+    assert!(!coarser.is_reset_after(&before), "a lower resolution");
+    // More observations in all, but one bucket lost its own.
+    let mut restarted = Histogram::empty(2);
+    for _ in 0..5 {
+        restarted.observe(9.0);
+    }
+    assert!(restarted.is_reset_after(&before));
+    restarted.reset_hint = ResetHint::NoReset;
+    assert!(!restarted.is_reset_after(&before), "the producer knew");
+    grown.reset_hint = ResetHint::Reset;
+    assert!(grown.is_reset_after(&before), "the producer knew");
+}
+
+#[test]
+fn subtracting_what_was_added_leaves_what_was_there() {
+    let mut a = Histogram::empty(1);
+    a.observe(3.0);
+    let was = a.clone();
+    let mut b = Histogram::empty(1);
+    b.observe(3.0);
+    b.observe(-7.0);
+    a.merge(&b).unwrap();
+    a.subtract(&b).unwrap();
+    assert_eq!(
+        (a.count, a.sum, &a.positive),
+        (was.count, was.sum, &was.positive)
     );
+    assert!(a.negative.is_empty());
 }
 
 #[test]

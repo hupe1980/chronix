@@ -24,7 +24,9 @@
 use crate::compute::simd_mean;
 
 use crate::anomaly::error::AnomalyError;
-use crate::anomaly::traits::{AnomalyDetector, AnomalyScore, DetectorType, validate_lengths};
+use crate::anomaly::traits::{
+    AnomalyDetector, AnomalyScore, DetectorType, scale_floor, validate_lengths,
+};
 
 /// Two-sided tabular CUSUM detector.
 ///
@@ -33,11 +35,14 @@ use crate::anomaly::traits::{AnomalyDetector, AnomalyScore, DetectorType, valida
 /// (O(1) per point after fitting).
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct CusumDetector {
-    /// Decision threshold — triggers alarm when cumulative sum exceeds this.
+    /// Decision threshold in force — a cumulative sum above it is an alarm.
     h: f64,
-    /// Slack (allowance) value — minimum shift magnitude to detect.
-    /// Commonly set to half the expected shift: k = δ/2.
+    /// Slack in force — half the shift worth detecting.
     k: f64,
+    /// Threshold set by the caller; `None` derives it at every fit.
+    configured_h: Option<f64>,
+    /// Slack set by the caller; `None` derives it at every fit.
+    configured_k: Option<f64>,
     /// Reference mean (μ₀), estimated during fit.
     target_mean: f64,
     /// Reference std dev, used for score normalization.
@@ -62,10 +67,16 @@ impl CusumDetector {
     ///
     /// - `h`: Decision threshold (default: 4.0 × σ). Higher = fewer false alarms.
     /// - `k`: Slack parameter (default: 0.5 × σ). The minimum shift to detect.
+    ///
+    /// Both are in the unit of the data. A default is taken from the σ of the
+    /// training data at every [`fit`](AnomalyDetector::fit), so it follows a
+    /// refit; a positive value given here stays.
     pub fn new(h: Option<f64>, k: Option<f64>) -> Self {
         Self {
-            h: h.unwrap_or(0.0), // will be set from data if 0
-            k: k.unwrap_or(0.0), // will be set from data if 0
+            h: h.unwrap_or(0.0),
+            k: k.unwrap_or(0.0),
+            configured_h: h.filter(|h| *h > 0.0),
+            configured_k: k.filter(|k| *k > 0.0),
             target_mean: 0.0,
             target_std: 0.0,
             s_pos: 0.0,
@@ -87,7 +98,7 @@ impl CusumDetector {
     /// Normalize the raw CUSUM statistic into [0, 1] using a sigmoid.
     #[inline]
     fn normalize(raw: f64, h: f64) -> f64 {
-        let x = (raw / h.max(1e-15) - 1.0) * 4.0;
+        let x = (raw / h.max(f64::MIN_POSITIVE) - 1.0) * 4.0;
         1.0 / (1.0 + (-x).exp())
     }
 }
@@ -110,19 +121,14 @@ impl AnomalyDetector for CusumDetector {
             .map(|&v| (v - self.target_mean).powi(2))
             .sum::<f64>()
             / (values.len() - 1) as f64;
-        self.target_std = variance.sqrt().max(1e-15);
+        // The floor keeps constant training data from making every later
+        // rounding error an alarm.
+        self.target_std = scale_floor(variance.sqrt(), self.target_mean);
 
-        // Default h = 4σ (common choice for ARL₀ ≈ 170)
-        // Floor values prevent underflow when σ ≈ 0
-        // (constant training data). Without floors, h ≈ 0 causes
-        // every subsequent point to trigger a false alarm.
-        if self.h <= 0.0 {
-            self.h = (4.0 * self.target_std).max(1e-3);
-        }
-        // Default k = 0.5σ (detects ~1σ shifts optimally)
-        if self.k <= 0.0 {
-            self.k = (0.5 * self.target_std).max(1e-4);
-        }
+        // 4σ is a common choice for ARL₀ ≈ 170, and 0.5σ detects shifts of
+        // about 1σ optimally.
+        self.h = self.configured_h.unwrap_or(4.0 * self.target_std);
+        self.k = self.configured_k.unwrap_or(0.5 * self.target_std);
 
         // Reset cumulative sums
         self.s_pos = 0.0;
@@ -370,6 +376,44 @@ mod tests {
         let mut det = CusumDetector::new(None, None);
         let result = det.fit(&[1, 2, 3], &[1.0, 2.0, 3.0]);
         assert!(result.is_err());
+    }
+
+    /// Derived limits follow every fit; configured ones never move.
+    #[test]
+    fn cusum_limits_follow_a_refit() {
+        let ts: Vec<i64> = (0..100).collect();
+        let quiet: Vec<f64> = (0..100).map(|i| noise(i, 0.5)).collect();
+        let loud: Vec<f64> = quiet.iter().map(|v| v * 100.0).collect();
+
+        let mut derived = CusumDetector::new(None, None);
+        derived.fit(&ts, &quiet).unwrap();
+        let (h, k) = (derived.h, derived.k);
+        derived.fit(&ts, &loud).unwrap();
+        assert!((derived.h / h - 100.0).abs() < 1e-9);
+        assert!((derived.k / k - 100.0).abs() < 1e-9);
+
+        let mut configured = CusumDetector::new(Some(10.0), Some(2.0));
+        configured.fit(&ts, &loud).unwrap();
+        assert_eq!((configured.h, configured.k), (10.0, 2.0));
+    }
+
+    /// A shift is found at the same point whatever unit it is recorded in.
+    #[test]
+    fn cusum_does_not_depend_on_the_unit() {
+        let first_alarm = |scale: f64| {
+            let ts: Vec<i64> = (0..200).collect();
+            let vals: Vec<f64> = (0..200)
+                .map(|i| scale * ((i * 7 % 11) as f64 / 11.0 + if i < 100 { 0.0 } else { 2.0 }))
+                .collect();
+            let mut det = CusumDetector::new(None, None);
+            det.fit(&ts[..100], &vals[..100]).unwrap();
+            let scores = det.detect(&ts, &vals).unwrap();
+            scores.iter().position(|s| s.is_anomaly)
+        };
+        let at = first_alarm(1.0);
+        assert!(at.is_some_and(|i| (100..105).contains(&i)), "{at:?}");
+        assert_eq!(first_alarm(1e-5), at);
+        assert_eq!(first_alarm(1e5), at);
     }
 
     #[test]

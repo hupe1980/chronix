@@ -3,15 +3,13 @@
 //!
 //! The consolidated security layer for Chronix:
 //!
-//! - [`auth`] — authentication: API keys (Argon2), JWT/OIDC (JWKS discovery,
-//!   `jti` replay protection), mTLS client certificates, encryption at rest
-//!   (AES-256-GCM with pluggable key providers and automated rotation).
-//! - [`authz`] — authorization: Cedar-based RBAC + ABAC with default-deny
-//!   semantics, policy hot-reload, schema validation, and row-level policies.
-//! - [`audit`] — tamper-evident audit trail: HMAC-SHA256 hash-chained records
-//!   with pluggable sinks (memory, file, tracing, webhook).
-//! - [`tenant`] — multi-tenancy: namespace registry and per-tenant quota
-//!   enforcement.
+//! - [`auth`] — who a caller is: API keys, JWT and OIDC. Also the AES-256-GCM
+//!   used for encryption at rest.
+//! - [`authz`] — what a caller may do: Cedar policies, checked against a
+//!   schema, denied by default, reloadable.
+//! - [`audit`] — what was done: a hash-chained trail that shows tampering,
+//!   written to a file, the log or a sink of your own.
+//! - [`tenant`] — the namespaces and their quotas.
 //!
 //! All submodules are independent; embedded deployments that need none of
 //! this simply never construct the types.

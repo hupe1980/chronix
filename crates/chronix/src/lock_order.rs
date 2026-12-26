@@ -12,8 +12,7 @@
 //! |-------|--------------------|------------------------------------------|
 //! | 1     | `catalog`          | `RwLock<SegmentCatalog>`                 |
 //! | 2     | `blooms`           | `RwLock<BTreeMap<u64, SeriesBloomFilter>>`|
-//! | 3     | `tombstones`       | `RwLock<TombstoneSet>`                   |
-//! | 4     | `rollup_registry`  | `RwLock<RollupRegistry>`                 |
+//! | 3     | `rollup_registry`  | `RwLock<RollupRegistry>`                 |
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -23,10 +22,8 @@ pub mod level {
     pub const CATALOG: usize = 1;
     /// Level 2: per-segment bloom filters.
     pub const BLOOMS: usize = 2;
-    /// Level 3: tombstoned series set.
-    pub const TOMBSTONES: usize = 3;
-    /// Level 4: rollup definitions.
-    pub const ROLLUP_REGISTRY: usize = 4;
+    /// Level 3: rollup definitions.
+    pub const ROLLUP_REGISTRY: usize = 3;
 }
 
 // ── Thread-local ordering tracker (debug builds only) ───────────────
@@ -48,7 +45,7 @@ fn push_level(level: usize) {
                 level > top,
                 "lock ordering violation — attempted to acquire level {level} \
                  while holding level {top}. Required order: catalog(1) → \
-                 blooms(2) → tombstones(3) → rollup_registry(4)"
+                 blooms(2) → rollup_registry(3)"
             );
         }
         stack.push(level);
@@ -168,9 +165,7 @@ impl<const LEVEL: usize, T: ?Sized> Drop for OrderedWriteGuard<'_, LEVEL, T> {
 pub type CatalogLock<T> = OrderedRwLock<{ level::CATALOG }, T>;
 /// Level-2 lock protecting per-segment bloom filters.
 pub type BloomsLock<T> = OrderedRwLock<{ level::BLOOMS }, T>;
-/// Level-3 lock protecting tombstoned series.
-pub type TombstonesLock<T> = OrderedRwLock<{ level::TOMBSTONES }, T>;
-/// Level-4 lock protecting rollup definitions.
+/// Level-3 lock protecting rollup definitions.
 pub type RollupRegistryLock<T> = OrderedRwLock<{ level::ROLLUP_REGISTRY }, T>;
 
 #[cfg(test)]

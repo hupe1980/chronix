@@ -392,7 +392,9 @@ fn the_engine_settings_a_server_operator_needs_are_settable() {
         cdc_capacity = 1024
         wal_max_unflushed = 3
         soft_delete_ttl_secs = 86400
+        retention_secs = 2592000
         lvc_measurements = ["power", "energy"]
+        measurement_retention = { debug = 604800 }
     "#;
     let server: ServerConfig = toml::from_str(toml).expect("the documented form must load");
     let engine = server
@@ -413,6 +415,14 @@ fn the_engine_settings_a_server_operator_needs_are_settable() {
     assert_eq!(
         engine.soft_delete_ttl,
         Some(std::time::Duration::from_secs(86_400))
+    );
+    assert_eq!(
+        engine.retention,
+        Some(std::time::Duration::from_secs(2_592_000))
+    );
+    assert_eq!(
+        engine.measurement_retention["debug"],
+        std::time::Duration::from_secs(604_800)
     );
     let lvc = engine
         .lvc_measurements

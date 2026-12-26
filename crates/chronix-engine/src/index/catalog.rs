@@ -96,28 +96,41 @@ pub struct SegmentCatalogEntry {
 /// Manifest entry types for WAL-style persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ManifestEntry {
-    /// A segment was added.
-    AddSegment(SegmentCatalogEntry),
+    /// Segments were added, or replaced under their own ids.
+    ///
+    /// One record for a whole flush: a flush that registered half its
+    /// segments would name files its own error path has to delete.
+    AddSegments(Vec<SegmentCatalogEntry>),
+    /// Queries stop reading a segment; its file awaits reclamation.
+    RetireSegment {
+        /// The segment.
+        id: u64,
+        /// When, in unix milliseconds.
+        at_ms: u64,
+    },
     /// A segment was removed.
     RemoveSegment(u64),
     /// A schema was registered or updated.
     SetSchema(MeasurementSchema),
     /// A schema was removed.
     RemoveSchema(String),
-    /// A tombstone was recorded by a delete.
-    AddTombstone(Tombstone),
-    /// A tombstone was reclaimed — every segment it was issued against is gone.
-    RemoveTombstone(Tombstone),
+    /// The tombstones of one delete.
+    AddTombstones(Vec<Tombstone>),
+    /// Tombstones were reclaimed: every segment they name is gone.
+    RemoveTombstones(Vec<Tombstone>),
     /// Every WAL record with a sequence number at or below this is in a
     /// segment. Replay starts after it.
     SetWalFloor(u64),
-    /// Compaction merged `inputs` into `output`: every tombstone that named
-    /// an input now names the output too.
+    /// Compaction merged `inputs` into `output`. The output becomes active,
+    /// the inputs are retired, and every tombstone that named an input names
+    /// the output too.
     Compacted {
         /// The input segment ids.
         inputs: Vec<u64>,
-        /// The output segment id.
-        output: u64,
+        /// The merged segment.
+        output: Box<SegmentCatalogEntry>,
+        /// When the inputs were retired, in unix milliseconds.
+        at_ms: u64,
     },
     /// A declared object — a rollup, a detector — was created or replaced.
     /// The payload is the facade's definition, opaque here: the catalog
@@ -236,7 +249,10 @@ pub struct SegmentCatalog {
     /// These live in the catalog, not the data WAL: the data WAL is truncated
     /// after a flush, and the manifest is only rewritten by a snapshot that
     /// carries its full contents forward.
-    tombstones: TombstoneSet,
+    ///
+    /// Shared with scans: a scan takes the set and its segment list under one
+    /// catalog lock, so a delete or a compaction cannot fall between them.
+    tombstones: std::sync::Arc<TombstoneSet>,
     /// The WAL floor: every data-WAL record with `sequence_no <= wal_floor`
     /// has been flushed into a segment that this catalog registers.
     ///
@@ -296,6 +312,29 @@ pub struct SegmentCatalog {
 /// neither approaches it.
 const MAX_MANIFEST_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// First bytes of `manifest.wal`, followed by the format version (`u32` LE).
+const LOG_MAGIC: [u8; 4] = *b"CXML";
+
+/// First bytes of `manifest.snapshot.bin`, followed by the format version, the
+/// postcard body and a CRC32c over everything before it.
+const SNAPSHOT_MAGIC: [u8; 4] = *b"CXMS";
+
+/// Magic plus version.
+const HEADER_LEN: usize = 8;
+
+fn header(magic: [u8; 4]) -> [u8; HEADER_LEN] {
+    let mut out = [0; HEADER_LEN];
+    out[..4].copy_from_slice(&magic);
+    out[4..].copy_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+    out
+}
+
+/// The version a file with this magic declares, or `None` without the magic.
+fn declared_version(buf: &[u8], magic: [u8; 4]) -> Option<u32> {
+    let rest = buf.strip_prefix(&magic)?;
+    Some(u32::from_le_bytes(rest.get(..4)?.try_into().ok()?))
+}
+
 /// What sits at an offset in the manifest log.
 enum RecordAt {
     /// A whole record whose CRC checks out.
@@ -333,35 +372,8 @@ const _: () = {
 };
 
 impl SegmentCatalog {
-    /// Create a new empty catalog persisted in `manifest_dir`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the manifest directory cannot be created.
-    pub fn new(manifest_dir: impl Into<PathBuf>) -> Result<Self> {
-        let manifest_dir = manifest_dir.into();
-        std::fs::create_dir_all(&manifest_dir)?;
-
-        Ok(Self {
-            segments: BTreeMap::new(),
-            schemas: HashMap::new(),
-            tombstones: TombstoneSet::new(),
-            wal_floor: 0,
-            declared: BTreeMap::new(),
-            pending_measurement_drops: BTreeMap::new(),
-            manifest_seq: 0,
-            manifest_dir,
-            changes_since_snapshot: 0,
-            next_segment_id: 1,
-            manifest_wal_file: None,
-            manifest_good_len: 0,
-            pending_sync: 0,
-            defer_sync: 0,
-            manifest_syncs: 0,
-        })
-    }
-
-    /// Open an existing catalog, loading from snapshot + replaying manifest WAL.
+    /// Open the catalog in `manifest_dir`: snapshot, then manifest log. An
+    /// absent or empty directory is an empty catalog.
     ///
     /// # Errors
     ///
@@ -383,7 +395,7 @@ impl SegmentCatalog {
     ///
     /// [`IndexError::Io`] (`NotFound`) if `manifest_dir` does not exist,
     /// [`IndexError::UnsupportedVersion`] for a snapshot of another format
-    /// generation, and the same parse errors as [`open`](Self::open).
+    /// version, and the same parse errors as [`open`](Self::open).
     pub fn open_read_only(manifest_dir: impl Into<PathBuf>) -> Result<Self> {
         let manifest_dir = manifest_dir.into();
         if !manifest_dir.is_dir() {
@@ -401,26 +413,16 @@ impl SegmentCatalog {
         let wal_path = manifest_dir.join("manifest.wal");
         let mut catalog = if bin_snapshot_path.exists() {
             let data = std::fs::read(&bin_snapshot_path)?;
-            let snapshot: CatalogSnapshot = postcard::from_bytes(&data)
-                .map_err(|e| IndexError::BinarySerialization(e.to_string()))?;
-            // Equality, both directions (see `crate::format`).
-            if let Some(detail) = crate::format::check(
-                "this catalog snapshot",
-                u64::from(snapshot.format_version),
-                u64::from(CATALOG_FORMAT_VERSION),
-            ) {
-                return Err(IndexError::UnsupportedVersion { detail });
-            }
+            let snapshot = CatalogSnapshot::decode(&data)?;
             debug!(
                 seq = snapshot.manifest_seq,
                 segments = snapshot.segments.len(),
-                format_version = snapshot.format_version,
                 "loaded catalog snapshot (postcard)"
             );
             Self {
                 segments: snapshot.segments,
                 schemas: snapshot.schemas,
-                tombstones: snapshot.tombstones,
+                tombstones: std::sync::Arc::new(snapshot.tombstones),
                 wal_floor: snapshot.wal_floor,
                 declared: snapshot.declared,
                 pending_measurement_drops: snapshot.pending_measurement_drops,
@@ -438,7 +440,7 @@ impl SegmentCatalog {
             Self {
                 segments: BTreeMap::new(),
                 schemas: HashMap::new(),
-                tombstones: TombstoneSet::new(),
+                tombstones: std::sync::Arc::default(),
                 wal_floor: 0,
                 declared: BTreeMap::new(),
                 pending_measurement_drops: BTreeMap::new(),
@@ -462,19 +464,39 @@ impl SegmentCatalog {
         Ok(catalog)
     }
 
+    /// Make one transition: persist its record, then apply it.
+    ///
+    /// Replay applies the same records through the same function, so what a
+    /// running catalog holds and what a reopened one holds cannot differ. A
+    /// failed append changes nothing.
+    fn commit(&mut self, entry: ManifestEntry) -> Result<()> {
+        self.append_manifest(&entry)?;
+        self.apply_manifest_entry(entry);
+        if self.defer_sync == 0 {
+            self.maybe_snapshot();
+        }
+        Ok(())
+    }
+
     /// Add a segment to the catalog.
     ///
     /// # Errors
     ///
     /// Returns an error if the manifest cannot be written.
     pub fn add_segment(&mut self, entry: SegmentCatalogEntry) -> Result<()> {
-        let manifest_entry = ManifestEntry::AddSegment(entry.clone());
-        self.append_manifest(&manifest_entry)?;
+        self.add_segments(vec![entry])
+    }
 
-        self.segments.entry(entry.shard_id).or_default().push(entry);
-
-        self.maybe_snapshot();
-        Ok(())
+    /// Add every segment of one flush: all of them or, on an error, none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest cannot be written.
+    pub fn add_segments(&mut self, entries: Vec<SegmentCatalogEntry>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.commit(ManifestEntry::AddSegments(entries))
     }
 
     /// Publish the new file of a single rewritten segment. Keep its original
@@ -494,12 +516,7 @@ impl SegmentCatalog {
                 "segment to rewrite is absent",
             )));
         }
-        let record = ManifestEntry::AddSegment(entry);
-        self.append_manifest(&record)?;
-        self.apply_manifest_entry(record);
-        self.sync_manifest()?;
-        self.maybe_snapshot();
-        Ok(())
+        self.commit(ManifestEntry::AddSegments(vec![entry]))
     }
 
     /// Remove a segment from the catalog by its ID.
@@ -510,19 +527,14 @@ impl SegmentCatalog {
     ///
     /// Returns an error if the manifest cannot be written.
     pub fn remove_segment(&mut self, segment_id: SegmentId) -> Result<Option<SegmentCatalogEntry>> {
-        let manifest_entry = ManifestEntry::RemoveSegment(segment_id.0);
-        self.append_manifest(&manifest_entry)?;
-
-        for entries in self.segments.values_mut() {
-            if let Some(pos) = entries.iter().position(|e| e.segment_id == segment_id) {
-                let removed = entries.remove(pos);
-                self.maybe_snapshot();
-                return Ok(Some(removed));
-            }
-        }
-
-        self.maybe_snapshot();
-        Ok(None)
+        let removed = self
+            .segments
+            .values()
+            .flatten()
+            .find(|e| e.segment_id == segment_id)
+            .cloned();
+        self.commit(ManifestEntry::RemoveSegment(segment_id.0))?;
+        Ok(removed)
     }
 
     /// Get all segments for a specific shard.
@@ -538,37 +550,19 @@ impl SegmentCatalog {
     /// query path (via `active_segments_for_measurement`) hides it.
     /// A subsequent call to `remove_segment` will hard-delete it.
     pub fn soft_delete_segment(&mut self, segment_id: SegmentId, now_ms: u64) -> Result<bool> {
-        // Find which measurement key and entry index contains this segment.
-        let location = self.segments.iter().find_map(|(measurement, entries)| {
-            entries
-                .iter()
-                .position(|e| e.segment_id == segment_id)
-                .map(|idx| (*measurement, idx))
-        });
-
-        let Some((measurement, idx)) = location else {
+        let Some(entry) = self
+            .segments
+            .values()
+            .flatten()
+            .find(|e| e.segment_id == segment_id)
+        else {
             return Ok(false);
         };
-
-        // Persist FIRST, then mutate in-memory state.
-        // If append_manifest fails, the in-memory state remains
-        // unchanged and the segment stays Active.
-        let entry = &self.segments[&measurement][idx];
-        if matches!(entry.state, SegmentState::SoftDeleted { .. }) {
-            return Ok(true);
-        }
-        let mut updated_entry = entry.clone();
-        updated_entry.state = SegmentState::SoftDeleted {
-            deleted_at_ms: now_ms,
-        };
-        let manifest_entry = ManifestEntry::AddSegment(updated_entry);
-        self.append_manifest(&manifest_entry)?;
-
-        // Now safe to mutate in-memory state.
-        if let Some(entries) = self.segments.get_mut(&measurement) {
-            entries[idx].state = SegmentState::SoftDeleted {
-                deleted_at_ms: now_ms,
-            };
+        if !matches!(entry.state, SegmentState::SoftDeleted { .. }) {
+            self.commit(ManifestEntry::RetireSegment {
+                id: segment_id.0,
+                at_ms: now_ms,
+            })?;
         }
         Ok(true)
     }
@@ -743,18 +737,11 @@ impl SegmentCatalog {
         name: &str,
         definition: Vec<u8>,
     ) -> Result<()> {
-        self.append_manifest(&ManifestEntry::SetDeclared {
+        self.commit(ManifestEntry::SetDeclared {
             kind,
             name: name.to_string(),
-            definition: definition.clone(),
-        })?;
-        self.declared
-            .entry((kind, name.to_string()))
-            .or_default()
-            .definition = definition;
-        self.sync_manifest()?;
-        self.maybe_snapshot();
-        Ok(())
+            definition,
+        })
     }
 
     /// Persist a declaration's state, durably.
@@ -784,18 +771,11 @@ impl SegmentCatalog {
                 max: MAX_DECLARED_STATE_BYTES,
             });
         }
-        self.append_manifest(&ManifestEntry::SetDeclaredState {
+        self.commit(ManifestEntry::SetDeclaredState {
             kind,
             name: name.to_string(),
-            state: state.clone(),
-        })?;
-        self.declared
-            .entry((kind, name.to_string()))
-            .or_default()
-            .state = state;
-        self.sync_manifest()?;
-        self.maybe_snapshot();
-        Ok(())
+            state,
+        })
     }
 
     /// Delete a declaration and its state.
@@ -808,13 +788,10 @@ impl SegmentCatalog {
         if !self.declared.contains_key(&key) {
             return Ok(false);
         }
-        self.append_manifest(&ManifestEntry::RemoveDeclared {
+        self.commit(ManifestEntry::RemoveDeclared {
             kind,
             name: name.to_string(),
         })?;
-        self.declared.remove(&key);
-        self.sync_manifest()?;
-        self.maybe_snapshot();
         Ok(true)
     }
 
@@ -841,15 +818,10 @@ impl SegmentCatalog {
         measurement: &str,
         deadline_ms: u64,
     ) -> Result<()> {
-        self.append_manifest(&ManifestEntry::SetPendingMeasurementDrop {
+        self.commit(ManifestEntry::SetPendingMeasurementDrop {
             measurement: measurement.to_string(),
             deadline_ms,
-        })?;
-        self.pending_measurement_drops
-            .insert(measurement.to_string(), deadline_ms);
-        self.sync_manifest()?;
-        self.maybe_snapshot();
-        Ok(())
+        })
     }
 
     /// Cancel a pending drop \u2014 a restore, or the hard delete that finally
@@ -864,18 +836,15 @@ impl SegmentCatalog {
         if !self.pending_measurement_drops.contains_key(measurement) {
             return Ok(false);
         }
-        self.append_manifest(&ManifestEntry::CancelPendingMeasurementDrop(
+        self.commit(ManifestEntry::CancelPendingMeasurementDrop(
             measurement.to_string(),
         ))?;
-        self.pending_measurement_drops.remove(measurement);
-        self.sync_manifest()?;
-        self.maybe_snapshot();
         Ok(true)
     }
 
     /// The tombstones recorded by deletes.
     #[must_use]
-    pub fn tombstones(&self) -> &TombstoneSet {
+    pub fn tombstones(&self) -> &std::sync::Arc<TombstoneSet> {
         &self.tombstones
     }
 
@@ -890,17 +859,10 @@ impl SegmentCatalog {
     ///
     /// Returns an error if the manifest cannot be written or synced.
     pub fn record_tombstones(&mut self, tombstones: &[Tombstone]) -> Result<()> {
-        // One fsync for the delete, not one per tombstone: a delete over a
-        // measurement with a hundred series produces a hundred of them.
-        self.in_one_sync(|catalog| {
-            for tombstone in tombstones {
-                catalog.append_manifest(&ManifestEntry::AddTombstone(tombstone.clone()))?;
-                catalog.tombstones.insert(tombstone.clone());
-            }
-            Ok(())
-        })?;
-        self.maybe_snapshot();
-        Ok(())
+        if tombstones.is_empty() {
+            return Ok(());
+        }
+        self.commit(ManifestEntry::AddTombstones(tombstones.to_vec()))
     }
 
     /// Register a compaction's output and retire its inputs, as one
@@ -922,23 +884,11 @@ impl SegmentCatalog {
         inputs: &[SegmentId],
         now_ms: u64,
     ) -> Result<()> {
-        let output_id = output.segment_id.0;
-        let input_ids: Vec<u64> = inputs.iter().map(|id| id.0).collect();
-        // One fsync for the whole transition, not one per input segment.
-        self.in_one_sync(|catalog| {
-            catalog.add_segment(output)?;
-            for input in inputs {
-                catalog.soft_delete_segment(*input, now_ms)?;
-            }
-            catalog.append_manifest(&ManifestEntry::Compacted {
-                inputs: input_ids.clone(),
-                output: output_id,
-            })
-        })?;
-        self.tombstones
-            .extend_to_compaction_output(&input_ids, output_id);
-        self.maybe_snapshot();
-        Ok(())
+        self.commit(ManifestEntry::Compacted {
+            inputs: inputs.iter().map(|id| id.0).collect(),
+            output: Box::new(output),
+            at_ms: now_ms,
+        })
     }
 
     /// Reclaim tombstones whose segments have all left the catalog.
@@ -962,18 +912,17 @@ impl SegmentCatalog {
         // A tombstone with no recorded segments predates nothing we can prove
         // about, so it is kept. Every tombstone this engine writes records the
         // segments it was issued against.
-        let removed = self.tombstones.retain_tombstones(|t| {
-            t.segments.is_empty() || t.segments.iter().any(|id| live.contains(id))
-        });
-
-        for tombstone in &removed {
-            self.append_manifest(&ManifestEntry::RemoveTombstone(tombstone.clone()))?;
+        let dead: Vec<Tombstone> = self
+            .tombstones
+            .iter()
+            .filter(|t| !t.segments.is_empty() && !t.segments.iter().any(|id| live.contains(id)))
+            .cloned()
+            .collect();
+        let count = dead.len();
+        if count > 0 {
+            self.commit(ManifestEntry::RemoveTombstones(dead))?;
         }
-        if !removed.is_empty() {
-            self.sync_manifest()?;
-            self.maybe_snapshot();
-        }
-        Ok(removed.len())
+        Ok(count)
     }
 
     /// Register or update a measurement schema.
@@ -982,12 +931,7 @@ impl SegmentCatalog {
     ///
     /// Returns an error if the manifest cannot be written.
     pub fn set_schema(&mut self, schema: MeasurementSchema) -> Result<()> {
-        let entry = ManifestEntry::SetSchema(schema.clone());
-        self.append_manifest(&entry)?;
-        self.schemas
-            .insert(schema.measurement().to_string(), schema);
-        self.maybe_snapshot();
-        Ok(())
+        self.commit(ManifestEntry::SetSchema(schema))
     }
 
     /// Remove a measurement schema.
@@ -996,10 +940,8 @@ impl SegmentCatalog {
     ///
     /// Returns an error if the manifest cannot be written.
     pub fn remove_schema(&mut self, measurement: &str) -> Result<Option<MeasurementSchema>> {
-        let entry = ManifestEntry::RemoveSchema(measurement.to_string());
-        self.append_manifest(&entry)?;
-        let removed = self.schemas.remove(measurement);
-        self.maybe_snapshot();
+        let removed = self.schemas.get(measurement).cloned();
+        self.commit(ManifestEntry::RemoveSchema(measurement.to_string()))?;
         Ok(removed)
     }
 
@@ -1024,10 +966,7 @@ impl SegmentCatalog {
         if sequence_no <= self.wal_floor {
             return Ok(());
         }
-        self.append_manifest(&ManifestEntry::SetWalFloor(sequence_no))?;
-        self.wal_floor = sequence_no;
-        self.maybe_snapshot();
-        Ok(())
+        self.commit(ManifestEntry::SetWalFloor(sequence_no))
     }
 
     /// Look up a measurement schema.
@@ -1079,7 +1018,8 @@ impl SegmentCatalog {
 
     /// Append a manifest entry to the log.
     ///
-    /// Format: `[u32-le length][postcard payload][u32-le CRC32c]`
+    /// Format: `[u32-le length][postcard payload][u32-le CRC32c]`, after the
+    /// log's header.
     ///
     /// # A failed append leaves nothing behind
     ///
@@ -1096,7 +1036,11 @@ impl SegmentCatalog {
                 .create(true)
                 .append(true)
                 .open(&wal_path)?;
-            self.manifest_good_len = f.metadata()?.len();
+            // Replay stopped at the last whole record. A fragment left in
+            // place would turn the next record into mid-stream corruption.
+            if f.metadata()?.len() != self.manifest_good_len {
+                f.set_len(self.manifest_good_len)?;
+            }
             self.manifest_wal_file = Some(Self::sink(f));
         }
         let file = self
@@ -1109,11 +1053,16 @@ impl SegmentCatalog {
         let len = payload.len() as u32;
         let crc = crc32c::crc32c(&payload);
 
-        let record_len = 4 + payload.len() as u64 + 4;
+        let head: &[u8] = match self.manifest_good_len {
+            0 => &header(LOG_MAGIC),
+            _ => &[],
+        };
+        let record_len = (head.len() + 4 + payload.len() + 4) as u64;
         // A standalone transition syncs every append. Only in_one_sync
         // can batch the appends of a single logical operation.
         let sync_now = self.defer_sync == 0;
         let written = (|| -> std::io::Result<()> {
+            file.write_all(head)?;
             file.write_all(&len.to_le_bytes())?;
             file.write_all(&payload)?;
             file.write_all(&crc.to_le_bytes())?;
@@ -1213,6 +1162,9 @@ impl SegmentCatalog {
         // Before `out?`: a half-finished transition must be as durable as it
         // was when each of its appends synced on its own.
         self.sync_manifest()?;
+        if self.defer_sync == 0 {
+            self.maybe_snapshot();
+        }
         out
     }
 
@@ -1247,8 +1199,37 @@ impl SegmentCatalog {
     fn replay_manifest(&mut self, wal_path: &Path) -> Result<()> {
         let buf = std::fs::read(wal_path)?;
 
+        // Power lost while the very first record was written.
+        if header(LOG_MAGIC).starts_with(&buf) || buf.iter().all(|b| *b == 0) {
+            return Ok(());
+        }
+        match declared_version(&buf, LOG_MAGIC) {
+            Some(found) => {
+                if let Some(detail) = crate::format::check(
+                    "this catalog log",
+                    u64::from(found),
+                    u64::from(CATALOG_FORMAT_VERSION),
+                ) {
+                    return Err(IndexError::UnsupportedVersion { detail });
+                }
+            }
+            // Before the header existed the log began with its first record.
+            None if matches!(Self::decode_record(&buf, 0), RecordAt::Valid { .. }) => {
+                return Err(IndexError::UnsupportedVersion {
+                    detail: crate::format::older_layout("this catalog log"),
+                });
+            }
+            None => {
+                return Err(IndexError::Manifest {
+                    detail: "the catalog log does not start with a catalog header, so it is \
+                             damaged. Restore from a backup, or verify the volume."
+                        .into(),
+                });
+            }
+        }
+
         let mut replayed = 0u64;
-        let mut pos = 0usize;
+        let mut pos = HEADER_LEN;
 
         while pos < buf.len() {
             match Self::decode_record(&buf, pos) {
@@ -1278,6 +1259,10 @@ impl SegmentCatalog {
                 },
             }
         }
+
+        // What a crash left behind the last whole record is not part of the
+        // log: the next append cuts it off.
+        self.manifest_good_len = pos as u64;
 
         if replayed > 0 {
             debug!(replayed, "replayed manifest entries");
@@ -1349,24 +1334,12 @@ impl SegmentCatalog {
     /// Apply a manifest entry to the in-memory state (no persistence).
     fn apply_manifest_entry(&mut self, entry: ManifestEntry) {
         match entry {
-            ManifestEntry::AddSegment(seg) => {
-                // Track next_segment_id
-                if seg.segment_id.0 >= self.next_segment_id {
-                    self.next_segment_id = seg.segment_id.0 + 1;
-                }
-                // Dedup: remove any existing entry with the same segment_id
-                // before pushing. This handles WAL replay of soft_delete_segment
-                // which re-adds segments with updated state.
-                let shard_entries = self.segments.entry(seg.shard_id).or_default();
-                if let Some(old) = shard_entries
-                    .iter_mut()
-                    .find(|e| e.segment_id == seg.segment_id)
-                {
-                    *old = seg;
-                } else {
-                    shard_entries.push(seg);
+            ManifestEntry::AddSegments(segments) => {
+                for segment in segments {
+                    self.place_segment(segment);
                 }
             }
+            ManifestEntry::RetireSegment { id, at_ms } => self.retire_segment(id, at_ms),
             ManifestEntry::RemoveSegment(id) => {
                 for entries in self.segments.values_mut() {
                     entries.retain(|e| e.segment_id.0 != id);
@@ -1379,11 +1352,15 @@ impl SegmentCatalog {
             ManifestEntry::RemoveSchema(name) => {
                 self.schemas.remove(&name);
             }
-            ManifestEntry::AddTombstone(t) => {
-                self.tombstones.insert(t);
+            ManifestEntry::AddTombstones(added) => {
+                let set = std::sync::Arc::make_mut(&mut self.tombstones);
+                for tombstone in added {
+                    set.insert(tombstone);
+                }
             }
-            ManifestEntry::RemoveTombstone(t) => {
-                self.tombstones.retain_tombstones(|existing| existing != &t);
+            ManifestEntry::RemoveTombstones(dead) => {
+                std::sync::Arc::make_mut(&mut self.tombstones)
+                    .retain_tombstones(|existing| !dead.contains(existing));
             }
             ManifestEntry::SetWalFloor(seq) => {
                 self.wal_floor = self.wal_floor.max(seq);
@@ -1401,8 +1378,17 @@ impl SegmentCatalog {
             ManifestEntry::SetDeclaredState { kind, name, state } => {
                 self.declared.entry((kind, name)).or_default().state = state;
             }
-            ManifestEntry::Compacted { inputs, output } => {
-                self.tombstones.extend_to_compaction_output(&inputs, output);
+            ManifestEntry::Compacted {
+                inputs,
+                output,
+                at_ms,
+            } => {
+                std::sync::Arc::make_mut(&mut self.tombstones)
+                    .extend_to_compaction_output(&inputs, output.segment_id.0);
+                self.place_segment(*output);
+                for id in inputs {
+                    self.retire_segment(id, at_ms);
+                }
             }
             ManifestEntry::SetPendingMeasurementDrop {
                 measurement,
@@ -1417,24 +1403,53 @@ impl SegmentCatalog {
         }
     }
 
+    /// Put `segment` where its id says it belongs in its shard.
+    ///
+    /// Position decides last-write-wins between overlapping segments, and a
+    /// compaction publishes under an id reserved before newer flushes took
+    /// theirs, so arrival order is not age.
+    fn place_segment(&mut self, segment: SegmentCatalogEntry) {
+        self.next_segment_id = self.next_segment_id.max(segment.segment_id.0 + 1);
+        let shard = self.segments.entry(segment.shard_id).or_default();
+        match shard.binary_search_by_key(&segment.segment_id, |e| e.segment_id) {
+            Ok(at) => shard[at] = segment,
+            Err(at) => shard.insert(at, segment),
+        }
+    }
+
+    fn retire_segment(&mut self, id: u64, at_ms: u64) {
+        if let Some(entry) = self
+            .segments
+            .values_mut()
+            .flatten()
+            .find(|e| e.segment_id.0 == id)
+        {
+            entry.state = SegmentState::SoftDeleted {
+                deleted_at_ms: at_ms,
+            };
+        }
+    }
+
     /// The whole catalog, encoded — everything a reopen needs.
     fn snapshot_bytes(&self) -> Result<Vec<u8>> {
         let snapshot = CatalogSnapshot {
-            format_version: CATALOG_FORMAT_VERSION,
             segments: self.segments.clone(),
             schemas: self.schemas.clone(),
-            tombstones: self.tombstones.clone(),
+            tombstones: (*self.tombstones).clone(),
             wal_floor: self.wal_floor,
             declared: self.declared.clone(),
             pending_measurement_drops: self.pending_measurement_drops.clone(),
             manifest_seq: self.manifest_seq,
             next_segment_id: self.next_segment_id,
         };
-        postcard::to_stdvec(&snapshot).map_err(|e| IndexError::BinarySerialization(e.to_string()))
+        let mut out = postcard::to_extend(&snapshot, header(SNAPSHOT_MAGIC).to_vec())
+            .map_err(|e| IndexError::BinarySerialization(e.to_string()))?;
+        out.extend_from_slice(&crc32c::crc32c(&out).to_le_bytes());
+        Ok(out)
     }
 
     /// Write this catalog, as it stands, as the whole catalog of a database
-    /// rooted at `manifest_dir` — a directory that is *not* this one.
+    /// rooted at `manifest_dir`.
     ///
     /// This is what a backup captures instead of copying `catalog/` file by
     /// file. Copying was the defect: a snapshot landing mid-copy replaces
@@ -1468,74 +1483,24 @@ impl SegmentCatalog {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        // An empty log, written rather than left absent: a `manifest.wal`
-        // carried over from an older backup in the same directory would be
-        // replayed on top of this snapshot.
-        let wal = std::fs::File::create(manifest_dir.join("manifest.wal"))?;
-        wal.sync_all()?;
+        // The rename is durable before the log is emptied: the other order
+        // can leave the old snapshot beside an empty log.
         let dir = std::fs::File::open(manifest_dir)?;
+        dir.sync_all()?;
+        // Emptied rather than left absent: a `manifest.wal` carried over from
+        // an older backup in the same directory would be replayed on top.
+        std::fs::File::create(manifest_dir.join("manifest.wal"))?.sync_all()?;
         dir.sync_all()?;
         Ok(())
     }
 
-    /// Write a full snapshot and truncate the WAL.
+    /// Write a full snapshot and empty the log.
     fn write_snapshot(&mut self) -> Result<()> {
-        let data = self.snapshot_bytes()?;
-
-        // Atomic snapshot write: write temp → fsync → rename → fsync parent.
-        let snapshot_path = self.manifest_dir.join("manifest.snapshot.bin");
-        let tmp_path = self.manifest_dir.join("manifest.snapshot.bin.tmp");
-        // The temp file is removed on failure. The segment writer and the
-        // local storage backend both do this; the catalog did not, so a
-        // snapshot interrupted by `ENOSPC` left a partial `.tmp` behind —
-        // consuming the space whose absence caused the failure, on the one
-        // file the database cannot afford to lose.
-        let write_tmp = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(&data)?;
-            file.sync_all()
-        })();
-        if let Err(e) = write_tmp {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, &snapshot_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-
-        // Fsync parent directory to make the rename durable.
-        // This MUST succeed before truncating the WAL; otherwise a crash
-        // could leave us with the old snapshot and an empty WAL → data loss.
-        let dir = std::fs::File::open(&self.manifest_dir).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("failed to open manifest dir for fsync: {e}"),
-            )
-        })?;
-        dir.sync_all()?;
-
-        // Truncate WAL and invalidate the persistent file handle so it
-        // gets re-opened on the next append.
-        let wal_path = self.manifest_dir.join("manifest.wal");
-        if wal_path.exists() {
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&wal_path)?;
-            // The truncation must be durable too. Replay is idempotent for
-            // every entry kind, so a resurrected entry is harmless — but an
-            // unsynced truncation is exactly the kind of "probably fine"
-            // this catalog does not deal in.
-            file.sync_all()?;
-        }
+        self.write_snapshot_to(&self.manifest_dir)?;
+        // Reopened on the next append, which starts the emptied log.
         self.manifest_wal_file = None;
-        // The log is empty, so the rewind point is the start of it. Leaving
-        // the old value would make the next failed append truncate *up*,
-        // which `set_len` will happily do — extending the file with zeros
-        // that replay reads as a zero-length record.
         self.manifest_good_len = 0;
-
+        self.pending_sync = 0;
         debug!(seq = self.manifest_seq, "catalog snapshot written");
         Ok(())
     }
@@ -1573,37 +1538,66 @@ impl SegmentCatalog {
     }
 }
 
-/// Current catalog snapshot format version — 1, the first that ships.
-///
-/// Unlike the segment header this is compared with `>`: a snapshot from a
-/// *newer* Chronix is refused, an older one is read.
+/// Current catalog snapshot format version, checked for equality.
 const CATALOG_FORMAT_VERSION: u32 = crate::format::CATALOG_FORMAT_VERSION;
 
 /// Serializable snapshot of the catalog state.
 #[derive(Debug, Serialize, Deserialize)]
 struct CatalogSnapshot {
-    /// Format version for forward compatibility.
-    #[serde(default)]
-    format_version: u32,
     segments: BTreeMap<ShardId, Vec<SegmentCatalogEntry>>,
     schemas: HashMap<String, MeasurementSchema>,
     /// Tombstones, as of this snapshot. A snapshot that omitted them would
     /// undo every delete the moment the manifest WAL was folded into it.
-    #[serde(default)]
     tombstones: TombstoneSet,
     /// See [`SegmentCatalog::wal_floor`].
-    #[serde(default)]
     wal_floor: u64,
     /// Declarations (rollups, detectors) and their state, by kind and name. Opaque
     /// bytes: the catalog is where they are durable, the facade is where
     /// they mean something.
-    #[serde(default)]
     declared: BTreeMap<(DeclaredKind, String), DeclaredRecord>,
     /// See [`SegmentCatalog::pending_measurement_drops`].
-    #[serde(default)]
     pending_measurement_drops: BTreeMap<String, u64>,
     manifest_seq: u64,
     next_segment_id: u64,
+}
+
+impl CatalogSnapshot {
+    fn decode(data: &[u8]) -> Result<Self> {
+        // Before the header existed the snapshot began with a small number.
+        let Some(version) = declared_version(data, SNAPSHOT_MAGIC) else {
+            return Err(match postcard::take_from_bytes::<u32>(data) {
+                Ok((0..=2, _)) => IndexError::UnsupportedVersion {
+                    detail: crate::format::older_layout("this catalog snapshot"),
+                },
+                _ => damaged_snapshot("it does not start with a catalog header"),
+            });
+        };
+        if let Some(detail) = crate::format::check(
+            "this catalog snapshot",
+            u64::from(version),
+            u64::from(CATALOG_FORMAT_VERSION),
+        ) {
+            return Err(IndexError::UnsupportedVersion { detail });
+        }
+        let (body, crc) = data
+            .split_last_chunk::<4>()
+            .filter(|(body, _)| body.len() > HEADER_LEN)
+            .ok_or_else(|| damaged_snapshot("it is truncated"))?;
+        if crc32c::crc32c(body) != u32::from_le_bytes(*crc) {
+            return Err(damaged_snapshot("checksum mismatch"));
+        }
+        postcard::from_bytes(&body[HEADER_LEN..])
+            .map_err(|e| IndexError::BinarySerialization(e.to_string()))
+    }
+}
+
+fn damaged_snapshot(reason: &str) -> IndexError {
+    IndexError::Manifest {
+        detail: format!(
+            "the catalog snapshot is damaged: {reason}. Restore from a backup, or verify the \
+             volume."
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1628,12 +1622,104 @@ mod tests {
         }
     }
 
+    /// Power lost while a record is written leaves a fragment. The records
+    /// written after the next open go where the fragment was, not behind it.
+    #[test]
+    fn a_torn_tail_does_not_poison_what_is_written_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
+        cat.add_segment(test_entry(1, 0, 0, 10)).unwrap();
+        cat.add_segment(test_entry(2, 0, 0, 10)).unwrap();
+        drop(cat);
+        let log = dir.path().join("manifest.wal");
+        let len = std::fs::metadata(&log).unwrap().len();
+        let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        f.set_len(len - 1).unwrap();
+        drop(f);
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
+        assert_eq!(cat.segment_count(), 1);
+        cat.add_segment(test_entry(3, 0, 0, 10)).unwrap();
+        drop(cat);
+        let cat = SegmentCatalog::open(dir.path()).expect("the second power cut");
+        assert_eq!(cat.segment_count(), 2);
+    }
+
+    /// Any flipped bit in a snapshot is damage and is reported as such.
+    #[test]
+    fn a_damaged_snapshot_is_refused_wherever_the_damage_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
+        cat.add_segment(test_entry(1, 0, 0, 10)).unwrap();
+        cat.force_snapshot().unwrap();
+        drop(cat);
+        let path = dir.path().join("manifest.snapshot.bin");
+        let whole = std::fs::read(&path).unwrap();
+        for at in 0..whole.len() {
+            let mut bad = whole.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            assert!(
+                SegmentCatalog::open(dir.path()).is_err(),
+                "byte {at} flipped and the catalog opened"
+            );
+        }
+    }
+
+    /// A merge takes minutes on a large shard, and flushes go on. What it
+    /// carries is older than what they wrote, whichever is published first.
+    #[test]
+    fn a_merge_sorts_before_the_segments_flushed_while_it_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let order = |cat: &SegmentCatalog| -> Vec<u64> {
+            cat.active_segments_for_measurement("cpu")
+                .iter()
+                .map(|e| e.segment_id.0)
+                .collect()
+        };
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
+        for id in 1..=4 {
+            cat.add_segment(test_entry(id, 0, 0, 10)).unwrap();
+        }
+        let output = cat.next_segment_id();
+        let flushed = cat.next_segment_id();
+        cat.add_segment(test_entry(flushed.0, 0, 0, 10)).unwrap();
+        let inputs: Vec<SegmentId> = (1..=4).map(SegmentId).collect();
+        cat.complete_compaction(test_entry(output.0, 0, 0, 10), &inputs, 1)
+            .unwrap();
+        assert_eq!(order(&cat), [output.0, flushed.0]);
+        cat.sync_manifest().unwrap();
+        drop(cat);
+        let cat = SegmentCatalog::open(dir.path()).unwrap();
+        assert_eq!(order(&cat), [output.0, flushed.0], "after a reopen");
+    }
+
+    /// The segments of one flush are recorded together. Power lost while the
+    /// record is written leaves none of them, not the first few.
+    #[test]
+    fn a_torn_flush_record_registers_no_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
+        cat.add_segments((1..=3).map(|id| test_entry(id, 0, 0, 10)).collect())
+            .unwrap();
+        drop(cat);
+        let log = dir.path().join("manifest.wal");
+        let len = std::fs::metadata(&log).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(len - 1)
+            .unwrap();
+        let cat = SegmentCatalog::open(dir.path()).unwrap();
+        assert_eq!(cat.segment_count(), 0);
+    }
+
     #[test]
     fn open_read_only_reads_the_log_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let cat_dir = dir.path().join("catalog");
         {
-            let mut cat = SegmentCatalog::new(&cat_dir).unwrap();
+            let mut cat = SegmentCatalog::open(&cat_dir).unwrap();
             cat.add_segment(test_entry(1, 0, 0, 10)).unwrap();
             cat.add_segment(test_entry(2, 0, 10, 20)).unwrap();
             cat.set_wal_floor(42).unwrap();
@@ -1706,7 +1792,7 @@ mod tests {
         let budget = set_disk_budget(i64::MAX);
 
         {
-            let mut cat = SegmentCatalog::new(&path).unwrap();
+            let mut cat = SegmentCatalog::open(&path).unwrap();
             cat.add_segment(test_entry(1, 0, 0, 100)).unwrap();
 
             // Room for a few bytes of the next record and no more: a short
@@ -1752,7 +1838,7 @@ mod tests {
         let path = dir.path().join("catalog");
         set_disk_budget(i64::MAX);
 
-        let mut cat = SegmentCatalog::new(&path).unwrap();
+        let mut cat = SegmentCatalog::open(&path).unwrap();
         for i in 0..SNAPSHOT_INTERVAL - 1 {
             cat.add_segment(test_entry(i + 1, 0, 0, 100)).unwrap();
         }
@@ -1790,7 +1876,7 @@ mod tests {
         let path = dir.path().join("catalog");
         let budget = set_disk_budget(i64::MAX);
 
-        let mut cat = SegmentCatalog::new(&path).unwrap();
+        let mut cat = SegmentCatalog::open(&path).unwrap();
         cat.add_segment(test_entry(1, 0, 0, 100)).unwrap();
         let before = cat.manifest_seq();
 
@@ -1842,7 +1928,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let mut cat = SegmentCatalog::new(dir.path()).unwrap();
+        let mut cat = SegmentCatalog::open(dir.path()).unwrap();
         cat.set_declared(DeclaredKind::Rollup, "first", vec![1])
             .unwrap();
         let file = std::fs::OpenOptions::new()
@@ -1870,7 +1956,7 @@ mod tests {
     #[test]
     fn a_compaction_costs_one_manifest_fsync() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
 
         let inputs: Vec<SegmentId> = (1..=4i64)
             .map(|i| {
@@ -1908,7 +1994,7 @@ mod tests {
     #[test]
     fn a_delete_costs_one_manifest_fsync() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
         let tombstones: Vec<Tombstone> = (0..25)
             .map(|i| Tombstone::ranged(format!("cpu,host=h{i}"), 0, 1_000))
             .collect();
@@ -1935,7 +2021,7 @@ mod tests {
     #[test]
     fn declarations_of_every_kind_survive_replay_and_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
         catalog
             .set_declared(DeclaredKind::Rollup, "power_1h", vec![1])
             .unwrap();
@@ -1987,7 +2073,7 @@ mod tests {
     #[test]
     fn an_oversized_declared_state_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
         let err = catalog
             .set_declared_state(
                 DeclaredKind::Detector,
@@ -2008,7 +2094,7 @@ mod tests {
     #[test]
     fn a_lone_append_still_syncs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
         let before = catalog.manifest_syncs();
         catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
         assert_eq!(catalog.manifest_syncs() - before, 1);
@@ -2019,7 +2105,7 @@ mod tests {
     #[test]
     fn add_and_get_segments() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
 
         catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
         catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
@@ -2034,7 +2120,7 @@ mod tests {
     #[test]
     fn remove_segment() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
 
         catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
         catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
@@ -2055,7 +2141,7 @@ mod tests {
 
         // Create catalog and add segments
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
             catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
             catalog.add_segment(test_entry(3, 1, 500, 600)).unwrap();
@@ -2074,7 +2160,7 @@ mod tests {
 
         // Create, populate, snapshot
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
             catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
             catalog.force_snapshot().unwrap();
@@ -2092,7 +2178,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             let schema = MeasurementSchema::new("cpu");
             catalog.set_schema(schema).unwrap();
         }
@@ -2105,7 +2191,7 @@ mod tests {
     #[test]
     fn remove_schema() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
         catalog.set_schema(MeasurementSchema::new("cpu")).unwrap();
         assert!(catalog.get_schema("cpu").is_some());
 
@@ -2116,7 +2202,7 @@ mod tests {
     #[test]
     fn next_segment_id_monotonic() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
 
         assert_eq!(catalog.next_segment_id(), SegmentId(1));
         assert_eq!(catalog.next_segment_id(), SegmentId(2));
@@ -2128,7 +2214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(5, 0, 100, 200)).unwrap();
             catalog.add_segment(test_entry(10, 0, 300, 400)).unwrap();
         }
@@ -2148,7 +2234,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
             catalog.remove_segment(SegmentId(1)).unwrap();
             catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
@@ -2165,7 +2251,7 @@ mod tests {
     #[test]
     fn all_segments() {
         let dir = tempfile::tempdir().unwrap();
-        let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+        let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
 
         catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
         catalog.add_segment(test_entry(2, 1, 300, 400)).unwrap();
@@ -2182,7 +2268,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
             catalog.add_segment(test_entry(2, 0, 300, 400)).unwrap();
         }
@@ -2211,7 +2297,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         {
-            let mut catalog = SegmentCatalog::new(dir.path()).unwrap();
+            let mut catalog = SegmentCatalog::open(dir.path()).unwrap();
             catalog.add_segment(test_entry(1, 0, 100, 200)).unwrap();
         }
 
@@ -2231,7 +2317,7 @@ mod tests {
         f.write_all(&wrong_crc.to_le_bytes()).unwrap();
 
         // Valid frame after the corrupt one
-        let valid_entry = ManifestEntry::AddSegment(test_entry(3, 0, 500, 600));
+        let valid_entry = ManifestEntry::AddSegments(vec![test_entry(3, 0, 500, 600)]);
         let valid_payload = postcard::to_stdvec(&valid_entry).unwrap();
         let valid_len = valid_payload.len() as u32;
         let valid_crc = crc32c::crc32c(&valid_payload);

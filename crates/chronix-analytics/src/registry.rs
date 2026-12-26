@@ -670,6 +670,37 @@ pub fn global_registry() -> &'static Arc<PluginRegistry> {
     GLOBAL_REGISTRY.get_or_init(|| Arc::new(PluginRegistry::new()))
 }
 
+// ── Error type (moved from chronix-plugin) ──────────────────────────
+
+/// Errors from the custom model/detector registry.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum PluginError {
+    /// A plugin with the given name is already registered.
+    #[error("plugin already registered: {0}")]
+    AlreadyRegistered(String),
+
+    /// No plugin with the given name.
+    #[error("plugin not found: {0}")]
+    NotFound(String),
+
+    /// The factory function returned an error.
+    #[error("plugin factory failed: {0}")]
+    FactoryFailed(String),
+
+    /// Invalid plugin configuration.
+    #[error("invalid plugin config: {0}")]
+    InvalidConfig(String),
+
+    /// Invalid plugin name (empty, whitespace-only, or conflicts with built-in).
+    #[error("invalid plugin name: {0}")]
+    InvalidName(String),
+
+    /// Plugin source hash is missing or not in the allowlist.
+    #[error("untrusted plugin: {0}")]
+    UntrustedPlugin(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,35 +1400,4 @@ mod tests {
             .unwrap();
         assert!(reg.has_model("casetest"));
     }
-}
-
-// ── Error type (moved from chronix-plugin) ──────────────────────────
-
-/// Errors from the custom model/detector registry.
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum PluginError {
-    /// A plugin with the given name is already registered.
-    #[error("plugin already registered: {0}")]
-    AlreadyRegistered(String),
-
-    /// No plugin with the given name.
-    #[error("plugin not found: {0}")]
-    NotFound(String),
-
-    /// The factory function returned an error.
-    #[error("plugin factory failed: {0}")]
-    FactoryFailed(String),
-
-    /// Invalid plugin configuration.
-    #[error("invalid plugin config: {0}")]
-    InvalidConfig(String),
-
-    /// Invalid plugin name (empty, whitespace-only, or conflicts with built-in).
-    #[error("invalid plugin name: {0}")]
-    InvalidName(String),
-
-    /// Plugin source hash is missing or not in the allowlist.
-    #[error("untrusted plugin: {0}")]
-    UntrustedPlugin(String),
 }

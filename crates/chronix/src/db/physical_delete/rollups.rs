@@ -119,7 +119,7 @@ impl Chronix {
                 }
                 let batch =
                     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(invalid)?;
-                let batch = chronix_query::filter::filter_batch(&batch, from, to, &[])?;
+                let batch = chronix_query::filter::filter_time(&batch, from, to)?;
                 visit(&batch, tags, true)
             })?;
         }

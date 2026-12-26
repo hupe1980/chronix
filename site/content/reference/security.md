@@ -18,19 +18,14 @@ exactly those two:
 | May this principal administer the server? | `Chronix::System` | the capabilities in the `Admin` group |
 
 **There is no `Measurement` resource.** The unit of authorization is the
-namespace, because that is the unit everything else uses: points carry a
-`__namespace__` tag, SQL sessions are built per namespace, quotas are counted
-per namespace, and a credential is bound to a set of them. A finer unit that
-only the policy layer understood would have to be remembered by each of forty
-routes, and the ones that forgot would read as protected.
+namespace, as it is for credentials, quotas and SQL sessions.
 
 ### The schema is compiled in, and every policy is validated against it
 
 `chronixd` loads [`chronix.cedarschema`][schema] at startup and validates
 every policy against it. A rule naming an action or an entity type this
 server never asks about is a **startup error**, not a rule that quietly never
-fires — which is the failure this whole mechanism exists to prevent, and the
-one this guide itself shipped for several releases.
+fires.
 
 [schema]: https://github.com/hupe1980/chronix/blob/main/crates/chronix-security/src/authz/chronix.cedarschema
 
@@ -46,7 +41,7 @@ things to know before writing a policy:
 ### Principals
 
 ```text
-Chronix::User::"alice"                  a JWT subject, an API key name, a cert CN
+Chronix::User::"alice"                  a JWT subject or an API key name
   └── in Chronix::Role::"platform-team" from the credential's role list
 ```
 
@@ -95,7 +90,7 @@ permit(
 );
 ```
 
-**One capability, which is the point of having twelve:**
+**One capability:**
 
 ```cedar
 permit(
@@ -105,9 +100,16 @@ permit(
 );
 ```
 
-That credential can take, verify and restore backups. It cannot mint an API
-key, change the log level or delete a namespace — each of those is a separate
-capability asked for by the route group that performs it.
+That credential can take, verify and restore backups, and nothing else.
+
+| Capability | Covers |
+|---|---|
+| `ManageKeys` | API keys |
+| `ManageBackups` | backup, verify, restore |
+| `ManageNamespaces` | namespaces and their quotas |
+| `ManageConfig` | the log level; rollups on a multi-tenant server |
+
+The schema's remaining administrative actions belong to the separate cluster binary.
 
 ### Two gates, and both have to pass
 
@@ -132,16 +134,13 @@ its action directly:
 | `POST`, `PUT`, `PATCH` | `Write` |
 | `DELETE` | `Delete` |
 
-Health, readiness, the metrics scrape, the OpenAPI document and the
-administrative routes are outside the data gate. The first four carry no
-tenant rows, and a liveness probe that fails because a policy file changed is
-an outage a policy file should not be able to cause. The administrative
-routes are outside it because an administrative request is not a request *in*
-a namespace — it is governed by its capability on `Chronix::System`, and
-applying both would mean a key bound to `tenant-a` also needed `Write` on
-`default` before it could take a backup. Everything else refuses when no
-policy permits it — `every_route_refuses_under_a_deny_all_policy` walks the
-router and checks it.
+Queries sent with `POST` — SQL, native queries, Grafana's PromQL — are still `Read`, and
+the bulk-delete routes are `Delete`.
+
+Outside the data gate are health, readiness, the metrics scrape and the OpenAPI
+document, so a policy file cannot fail a liveness probe, and the administrative routes,
+which are governed by their capability on `Chronix::System`. Everything else is refused
+when no policy permits it.
 
 ### Turning it on
 
@@ -157,9 +156,7 @@ Every `.cedar` file in the directory is loaded as one policy set, in filename
 order. An `[auth]` section is required: a policy names a principal, and
 without authentication every request is anonymous.
 
-Policies are loaded at startup. There is no API to add, remove or roll them
-back at run time — the files are the source of truth, and a deployment that
-needs a change restarts or reloads with a new directory.
+Policies are loaded at startup; to change them, change the files and restart.
 
 ### Cross-tenant isolation is not a policy
 
@@ -178,111 +175,67 @@ or an evaluation trace.
 
 ## Audit Logging
 
-All authorization decisions are recorded to an immutable audit log:
+Changes, exports, failed logins and every refusal are recorded in an append-only file:
 
 ```toml
 [audit]
-path = "/var/log/chronix/audit.jsonl"   # JSON lines, append-only, fsynced
-hmac_key_env = "CHRONIX_AUDIT_KEY"      # names the env var holding the key
-sync_each = true
+path = "/var/log/chronix/audit.jsonl"
+hmac_key_env = "CHRONIX_AUDIT_KEY"      # names the variable holding the key
+sync_each = true                        # fsync every event; the default
 ```
 
-### Audit Log Format
+### Format
+
+One JSON object per line:
 
 ```json
-{
-  "timestamp": "2024-01-15T10:30:00Z",
-  "principal": "User::alice",
-  "action": "Query",
-  "resource": "Namespace::team-platform/Measurement::cpu",
-  "decision": "permit",
-  "policy_id": "platform-team-access",
-  "source_ip": "10.0.1.42",
-  "duration_us": 150,
-  "prev_hash": "a3f2...9b1e"
-}
+{"id":42,"timestamp":1705314600000000000,"principal":"alice","action":"delete","resource":"cpu","decision":"allow","metadata":{"series":"3"},"prev_hash":"a3f2…","event_hash":"9b1e…"}
 ```
 
-### Audit Events
+`timestamp` is Unix nanoseconds, `decision` is `allow` or `deny`, and `source_ip`,
+`request_id` and `metadata` appear when there is something to say.
 
-Every category below is one `chronixd` **emits**. That is a recent property
-and worth stating plainly: the enum had twenty-five variants and the server
-constructed four, so this table listed `namespace_delete`, `data_export`,
-`policy_load`, `api_key_create` and fifteen others as coverage while nothing
-produced them. An absent event is what an auditor reads as *it did not
-happen*, so a category nothing emits is worse than a missing one.
-`every_audit_action_has_a_producer` walks the enum and fails on the next.
+### Events
 
-| Event | Logged when | Emitted by |
-|-------|------------|-----------|
-| `write` | A data write | the embedded API — `chronixd` does not log one event per request |
-| `read` | A data read | the embedded API, as above |
-| `delete` | A delete, the one operation nothing can undo | `POST /api/v1/delete`, `delete_batch`, a measurement drop |
-| `schema_change` | A column declared — permanent, and shared between tenants | `POST /api/v1/measurements/{name}/schema/fields` |
-| `data_export` | Data leaving the database | `POST /api/v1/export/parquet` |
-| `login_failure` | A rejected credential | HTTP, gRPC and Flight SQL |
-| `admin` | An administrative operation, **and every administrative refusal** | backup, restore, the log level, and the capability gate |
-| `api_key_create` | A key minted at runtime | `POST /api/v1/admin/auth/keys` |
-| `api_key_revoke` | A key revoked | `DELETE /api/v1/admin/auth/keys/{name}` |
-| `policy_load` | The Cedar policy set the server is enforcing | startup, with every policy id |
-| `namespace_create` | A tenant created | `POST /api/v1/namespaces` |
-| `namespace_delete` | A tenant deleted — every credential's route to its data | `DELETE /api/v1/namespaces/{name}` |
-| `quota_change` | A namespace quota changed | the namespace API |
-| `create_rollup` / `drop_rollup` | A rollup rule created or dropped | `/api/v1/rollups` |
-| `trigger_create` / `trigger_drop` | A trigger created or dropped — a trigger sends data somewhere | `/api/v1/triggers` |
-| `signal_fired` | A signal fired | the pipeline |
-| `custom(…)` | Anything an embedded consumer wants to record | the embedded API |
+| `action` | Recorded for |
+|---|---|
+| `delete` | deletes, each item of a batch, physical series deletion |
+| `schema_change` | a declared column; a measurement dropped or restored |
+| `data_export` | Parquet exports |
+| `write` | a rollup refresh |
+| `read`, `write`, `delete` with `deny` | a data request refused by namespace or policy |
+| `login_failure` | a rejected credential, on any protocol |
+| `admin` | backup, verify and restore, the log level, and every administrative refusal |
+| `api_key_create`, `api_key_revoke` | runtime key changes |
+| `policy_load` | the policy set in force, at startup |
+| `namespace_create`, `namespace_delete`, `quota_change` | tenants |
+| `create_rollup`, `drop_rollup` | rollups |
+| `create_detector`, `drop_detector` | detectors |
+| `trigger_create`, `trigger_drop` | triggers created or altered, and dropped |
+| `signal_fired` | a trigger that fired |
 
-**There is deliberately no `login_success`.** A database authenticates every
-request; recording the successes would make the trail a second request log
-and bury the events it exists for.
+Successful reads, writes and logins are not recorded: the trail would become a second
+request log.
 
-### Hash Chain Integrity
+### Hash chain
 
-Each audit entry is sealed with a cryptographic hash of the previous entry via
-the `prev_hash` field, forming a tamper-evident chain:
+Each event carries the previous event's hash in `prev_hash` and its own in `event_hash`,
+so changing, inserting or removing one breaks the chain at that point. The first event has
+no `prev_hash`. The chain continues across restarts. An event that could not be written
+does not advance it; `chronix_audit_chain_gaps_total` counts those, and any is worth an
+alert.
 
-- **First entry** — `prev_hash` is a zero hash (all zeros)
-- **Subsequent entries** — `prev_hash = Hash(previous_entry)`
-- **Verification** — `verify_hash_chain()` walks the log and checks that each
-  entry's `prev_hash` matches the computed hash of its predecessor
-- **Tamper detection** — any modification, insertion, or deletion of entries
-  breaks the chain, making unauthorized changes immediately detectable
+**Set `hmac_key_env`.** Without a key the hash is plain SHA-256, which detects damage but
+not somebody who rewrites the file and recomputes it.
 
-**A broken chain means tampering, and nothing else.** That is the whole value
-of the mechanism, so it has no benign way to fail:
-
-- Sealing an event and writing it are **one step**, so concurrent requests
-  cannot seal in one order and write in the other.
-- An event that reaches **no durable sink** does not advance the chain. The
-  gap is counted by `chronix_audit_chain_gaps_total` and logged at `error`,
-  because a lost audit event is worth an alert of its own.
-- A line is written **whole or not at all**, so a failed write cannot swallow
-  the event after it.
-
-A check that can fail for a benign reason is a check whose failures mean
-nothing; alert on `verify_hash_chain` only once its benign failures are
-gone.
-
-#### HMAC-keyed hash chain
-
-By default, the chain uses plain SHA-256. For production deployments,
-`AuditLogger` supports HMAC-SHA256 keyed hashing via `with_hmac_key()`:
+Verify a log from Rust:
 
 ```rust
-let logger = AuditLogger::new(sink)
-    .with_hmac_key(hmac_key_bytes.to_vec());
+use chronix_security::audit::{read_events, verify_hash_chain_with_key};
+
+let events = read_events("/var/log/chronix/audit.jsonl")?;
+verify_hash_chain_with_key(&events, Some(&key))?;   // names the first broken link
 ```
-
-When an HMAC key is set, each chain hash is computed as
-`HMAC-SHA256(key, prev_hash || event_data)` instead of plain
-`SHA-256(prev_hash || event_data)`. This prevents an attacker with
-write-access from recomputing the chain — they would need the secret key.
-
-**Recommendations:**
-- Store the HMAC key in a KMS (AWS KMS, HashiCorp Vault, etc.)
-- Rotate keys periodically; old entries remain verifiable with the old key
-- The key material is protected with `Zeroize` to prevent memory leaks
 
 ## Hardening
 
@@ -290,10 +243,9 @@ write-access from recomputing the chain — they would need the secret key.
 |---|---|
 | Key material | Keys live in `SecretKey`, zeroised on drop and printed as `[REDACTED; N bytes]` |
 | Path confinement | Parquet exports go to `<data_dir>/exports/` (only the file name of a request is used); backup and restore paths resolve inside a canonicalised `backup_root`, so neither `..` nor a planted symlink escapes it |
-| Path normalisation | Before auth exemptions are matched, `//`, `.` and `..` are resolved and the query string dropped; `/health` exempts `/health/live` but not `/healthcheck` |
-| mTLS identity | A presented certificate must yield a valid identity — no fall-through to a weaker credential; identities with control characters, path separators or over 256 characters are refused; `allowed_cns` narrows trust beyond the CA |
+| Path normalisation | Before auth exemptions are matched, percent-encoding, `//`, `.` and `..` are resolved and the query string dropped; `/health` exempts `/health/live` but not `/healthcheck` |
 | Read-only SQL | HTTP SQL, gRPC `ExecuteSql` and Flight SQL `DoGet` admit only reads, checked in one place, including the plan inside `EXPLAIN` |
-| Query limits | Per-query memory (`per_query_memory_limit`), result size (`sql_max_rows`), timeouts, and the shared `max_concurrent_queries` slots |
+| Query limits | Per-query memory (`per_query_memory_limit`), result size (`sql_max_rows`), one deadline from queueing to the last row, and the shared `max_concurrent_queries` slots |
 | Write deadline | `write_timeout_secs` bounds how long a request waits (504, outcome unknown — the write is not abandoned) |
 | Error redaction | Internal 5xx errors return a generic message and are logged in full server-side; deployment conditions (disk full, overload) are shown, since each has a remedy |
 | Identifiers | In the trigger language, names are identifiers (`[A-Za-z_][A-Za-z0-9_]*`) unless quoted, so a name cannot smuggle syntax; measurement, tag and field names may not contain the reserved `\0` and `\x01` separators |
@@ -356,8 +308,8 @@ cold-tier archive and a rollup over the measurement are each refused, naming
 the column. Project the column away, or drop the declaration.
 
 **Statistics are suppressed** for an encrypted column — min, max, sum,
-distinct count and bloom filters are zeroed. Predicate pushdown cannot prune
-on it, so filter on plaintext columns (time range, `host`, `region`).
+distinct count are left out. A query cannot skip data by
+its values, so filter on plaintext columns (time range, `host`, `region`).
 
 **Rotation** is a second key id: declare both, and segments written under the
 old one stay readable. Every declared key must resolve at startup, including
@@ -367,21 +319,6 @@ never printed.
 
 Each block carries a random 96-bit nonce, with the column name and the
 segment's creation timestamp bound in as associated data.
-
-### Automated Secret Rotation
-
-`RotatingKeyProvider` rotates the data-encryption key on age (`max_age`, 24 h
-by default) or on use (`max_encryptions`, which keeps AES-GCM inside its
-random-nonce limit). Previous keys are kept (five by default) so older blocks
-stay readable; the oldest is zeroised when it leaves. Each rotation is
-recorded, and `chronix_auth_key_rotations_total` and
-`chronix_auth_keys_purged_total` count them. Moving from a static key is
-`RotatingKeyProvider::with_initial_key()`.
-
-`EnvKeyProvider` reads the key from an environment variable and keeps the
-previous one for a short grace period (5 s by default) while it is swapped, so
-in-flight operations finish; `chronix_auth_env_key_grace_hit` counts reads
-served from the grace copy.
 
 ### Custom model allowlist
 
@@ -458,37 +395,6 @@ webhook_signing_secrets = ["$CHRONIX_WEBHOOK_KEY_NEW", "$CHRONIX_WEBHOOK_KEY_OLD
 
 `CHRONIX_WEBHOOK_SIGNING_SECRET` sets the whole list, comma-separated.
 
-### Webhook Auth Header — Environment Variable Expansion
-
-The `auth_header` field on `WebhookSink` supports `${VAR_NAME}` syntax so
-that bearer tokens and API keys never appear as plaintext in configuration
-files or source control:
-
-```rust
-use chronix_security::audit::WebhookSink;
-
-// At sink creation the placeholder is resolved from the process environment.
-// If the variable is unset, construction returns an error.
-let sink = WebhookSink::new(
-    "https://siem.example.com/ingest",
-    "Bearer ${SIEM_TOKEN}",   // resolved at startup
-    "my-signing-secret",
-);
-```
-
-Rules:
-
-- **Patterns** — `${VAR}` is expanded; literal strings without `${…}` are
-  passed through unchanged.
-- **Multiple variables** — `Token ${PART_A}:${PART_B}` works.
-- **Missing variable** — returns an error at construction time rather than
-  silently sending an empty header.
-- **Unclosed brace** — `${VAR` (no closing `}`) is treated as an error.
-
-> **Best practice:** Store webhook credentials in a secrets manager and
-> inject them as environment variables at deploy time. Never commit literal
-> tokens.
-
 ### Webhook URL SSRF Protection
 
 A URL the database fetches is a request-forgery primitive pointed at your own
@@ -528,42 +434,15 @@ scoping, quotas, column encryption and the audit chain — is explained in
 
 ## Transport security details
 
-### Identity Validation
-
-All extracted identities (from CN, SAN DNS, or SAN email) are validated
-against the following security rules before acceptance:
-
-- **Non-empty** — empty identity strings are rejected
-- **Length limit** — identities exceeding `max_identity_len` (default 256
-  characters) are rejected
-- **No control characters** — ASCII control characters (0x00–0x1F, 0x7F) are
-  rejected to prevent log injection and display attacks
-- **No path separators** — identities containing `..`, `/`, or `\` are rejected
-  to prevent path traversal via identity values
-
-When `allowed_cns` is configured, only certificates whose Common Name appears
-in the allowlist are accepted. This provides defense-in-depth beyond CA trust —
-even if a valid CA-signed certificate is presented, it will be rejected unless
-its CN is explicitly listed.
-
-**Type-level enforcement:** The `CertificateIdentity` struct has private
-fields — instances can only be created through `MtlsValidator` methods that
-require TLS-layer inputs. This prevents callers from fabricating identities
-via spoofed HTTP headers. Access the verified identity via `principal()` and
-`source()` accessor methods.
+With `[tls] client_ca` set, a client must present a certificate signed by that CA. The
+certificate protects the connection and is not an identity: requests still authenticate
+with a key or a token.
 
 ### Certificate Revocation (CRL/OCSP)
 
-Chronix does not embed a CRL or OCSP responder client. Certificate
-revocation is treated as an infrastructure-layer concern best handled by
-the deployment environment. Recommended approaches:
-
-| Strategy | How to Deploy |
-|---|---|
-| **Short-lived certificates** | Issue certificates with TTL ≤ 24 h via a CA like Vault PKI or cert-manager. Revocation is implicit at expiry. This is the preferred approach for Kubernetes deployments. |
-| **Service mesh sidecar** | Envoy, Linkerd, or Istio sidecars terminate mTLS and can enforce CRL/OCSP on behalf of Chronix. Configure `crl` or `ocsp_staple` in the sidecar's TLS context. |
-| **Reverse proxy** | Place NGINX or HAProxy in front of Chronix with `ssl_crl /path/to/crl.pem;` to reject revoked client certificates before they reach Chronix. |
-| **Allowed CN list** | Restrict `allowed_cns` in `[mtls]` config (see above). When a certificate is compromised, remove its CN from the allow-list and reload. |
+Chronix does not check CRLs or OCSP. Prefer client certificates that live a day or less,
+from a CA such as Vault PKI or cert-manager, so revocation is expiry. If you need
+revocation lists, terminate mutual TLS in a proxy that enforces them.
 
 ### TLS errors
 
@@ -581,6 +460,5 @@ Set `credential_file` in `[kafka]` or `[mqtt]` to the path of a JSON file:
 The connector reads the file at startup. Replace the file and restart the
 connector to rotate credentials. An unreadable or invalid file fails startup.
 
-For Kafka, set `security_protocol = "SASL_SSL"` and choose a SASL mechanism.
-TLS uses the bundled WebPKI roots by default. An explicit `ca_cert` PEM bundle
-replaces those roots. See the [connector settings](@/reference/configuration.md#connectors).
+For Kafka, set `security_protocol = "SASL_SSL"` and choose a SASL mechanism; for MQTT, set
+`tls = true`. An explicit `ca_cert` PEM bundle replaces the trusted roots. See the [connector settings](@/reference/configuration.md#connectors).

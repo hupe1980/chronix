@@ -617,6 +617,18 @@ fn classify(err: &ServerError) -> Outcome {
 }
 
 impl ServerError {
+    /// Whether the same request would be refused again, however often it is
+    /// sent. A condition that clears on its own is not permanent.
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        let status = classify(self).status;
+        status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+            )
+    }
+
     /// What a client is told — the message, redacted unless the condition is
     /// one the engine can name, and the hint — without building a response.
     /// For a protocol that is not HTTP (the MCP tools) to say exactly what

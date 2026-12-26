@@ -318,6 +318,38 @@ fn an_unranged_delete_still_removes_the_whole_series() {
     );
 }
 
+/// A repeated delete finds nothing, and leaves nothing behind for every later
+/// query to look at.
+#[test]
+fn repeating_a_delete_changes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let db = open_db(&tmp);
+    for ts in [1_000, 2_000, 3_000] {
+        db.insert(&point("a", ts)).unwrap();
+        db.insert(&point("b", ts)).unwrap();
+    }
+    db.flush().unwrap();
+    let delete = |tags: &BTreeMap<String, String>| {
+        let request = db
+            .delete_builder()
+            .measurement("cpu")
+            .tag("host", &tags["host"])
+            .range(1_000, 2_000)
+            .build()
+            .unwrap();
+        db.execute_delete(&request).unwrap()
+    };
+
+    assert_eq!(delete(&host_tags("a")).series_tombstoned, 1);
+    let tombstones = db.statistics().tombstone_count;
+    let again = delete(&host_tags("a"));
+    assert!(again.is_complete());
+    assert_eq!(again.series_tombstoned, 0);
+    assert_eq!(delete(&host_tags("nobody")).series_tombstoned, 0);
+    assert_eq!(db.statistics().tombstone_count, tombstones);
+    assert_eq!(visible_timestamps(&db), [1_000, 2_000, 3_000, 3_000]);
+}
+
 /// A delete must survive the WAL being truncated.
 ///
 /// This is the defect the other tests could not see. Tombstones lived only in

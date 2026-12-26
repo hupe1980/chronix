@@ -1,26 +1,15 @@
-//! Memtable freeze-and-flush mechanism.
+//! Freezing a memtable and writing it out.
 //!
-//! This module implements the lifecycle of a memtable: freeze the active
-//! memtable (making it immutable), swap in a fresh one, flush the frozen
-//! memtable to a segment file via [`SegmentWriter`], and optionally truncate
-//! the WAL up to the flushed sequence number.
-//!
-//! # Flush triggers
-//!
-//! Flush is triggered when:
-//! - `estimated_size > memtable_flush_threshold`
-//! - A time-shard boundary is crossed
-//!
-//! # Memory bounds
-//!
-//! If the combined size of active + frozen memtables exceeds
-//! `max_memtable_memory`, new inserts are rejected with
-//! [`MemtableError::CapacityExceeded`].
+//! A [`FlushController`] owns one shard's memtables: the active one, which
+//! takes writes, and the frozen ones waiting to become segments. When to
+//! freeze is the database's decision; the controller only refuses an insert
+//! once they hold more than [`FlushConfig::max_memory`] together.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow::record_batch::RecordBatch;
 use parking_lot::RwLock;
 
 use crate::segment::writer::{SegmentMeta, SegmentWriter, SegmentWriterConfig};
@@ -32,18 +21,8 @@ use crate::memtable::memtable::Memtable;
 /// Configuration for the flush controller.
 #[derive(Debug, Clone)]
 pub struct FlushConfig {
-    /// Memory threshold (bytes) that triggers a flush.
-    pub flush_threshold: usize,
     /// Maximum total memory across active + frozen memtables.
     pub max_memory: usize,
-    /// Soft limit as a fraction of `max_memory` (0.0–1.0) at which
-    /// graduated write stall begins. Below this, writes proceed without delay.
-    /// Between soft limit and hard limit, writes are delayed proportionally.
-    /// Default: 0.75 (delays begin at 75% of max_memory).
-    pub stall_soft_fraction: f64,
-    /// Maximum write stall delay applied at the hard limit boundary.
-    /// Default: 100ms.
-    pub max_stall_delay: std::time::Duration,
     /// Maximum number of frozen memtables queued for flush.
     /// When the queue is full, `freeze_and_swap` rejects with `CapacityExceeded`.
     /// Default: 2.
@@ -57,10 +36,7 @@ pub struct FlushConfig {
 impl Default for FlushConfig {
     fn default() -> Self {
         Self {
-            flush_threshold: 64 * 1024 * 1024, // 64 MB
-            max_memory: 256 * 1024 * 1024,     // 256 MB
-            stall_soft_fraction: 0.75,
-            max_stall_delay: std::time::Duration::from_millis(100),
+            max_memory: 256 * 1024 * 1024, // 256 MB
             max_frozen_memtables: 2,
             segment_dir: PathBuf::from("/tmp/chronix/segments"),
             segment_writer_config: SegmentWriterConfig::default(),
@@ -179,12 +155,6 @@ impl FlushController {
         self.active.read().is_empty() && self.frozen.read().is_empty()
     }
 
-    /// Check whether the flush threshold has been reached.
-    #[must_use]
-    pub fn should_flush(&self) -> bool {
-        self.active.read().estimated_size() >= self.config.flush_threshold
-    }
-
     /// Freeze the active memtable and swap in a fresh one.
     ///
     /// The frozen memtable is stored for later flushing.
@@ -271,7 +241,7 @@ impl FlushController {
             .cloned()
             .ok_or(MemtableError::NoFrozenMemtable)?;
 
-        let batches = frozen_mt.to_record_batches();
+        let batches = frozen_mt.to_record_batches()?;
         if batches.is_empty() {
             // An empty memtable has nothing to flush and nothing to lose.
             self.frozen.write().pop_front();
@@ -285,14 +255,9 @@ impl FlushController {
         let mut written_paths: Vec<std::path::PathBuf> = Vec::new();
         let outcome = (|| -> Result<()> {
             for mb in batches {
-                // Estimate compressed bytes per row from the column count and
-                // derive the number of rows that fit `target_segment_size_bytes`;
-                // a measurement wider than that is written as several segments.
-                let max_rows_per_segment = estimate_max_rows(
-                    mb.batch.num_columns(),
-                    self.config.segment_writer_config.target_segment_size_bytes,
-                    self.config.segment_writer_config.max_row_group_size,
-                );
+                // A measurement too large for one segment is written as several.
+                let max_rows_per_segment = max_rows_per_segment(mb.batch.num_columns())
+                    .max(self.config.segment_writer_config.row_group_size);
 
                 let total = mb.batch.num_rows();
                 let mut offset = 0;
@@ -302,16 +267,17 @@ impl FlushController {
                     offset += len;
 
                     let segment_path = self.next_segment_path();
-                    let mut writer = SegmentWriter::new(
+                    let mut writer = SegmentWriter::create(
                         &segment_path,
                         self.config.segment_writer_config.clone(),
+                        &mb.measurement,
+                        &slice.schema(),
                     )?;
-                    let segment_meta =
-                        writer.finalize_batch(&slice, &mb.measurement, &mb.tag_columns)?;
+                    writer.write(&slice)?;
+                    let segment_meta = writer.finish()?;
                     written_paths.push(segment_path);
                     results.push(FlushResult {
                         measurement: mb.measurement.clone(),
-                        series_keys: segment_meta.series_keys.clone(),
                         segment_meta,
                         max_wal_seq,
                         points_flushed: len,
@@ -353,21 +319,8 @@ impl FlushController {
         }
     }
 
-    /// Scan both active and frozen memtables for a specific series.
-    ///
-    /// Deduplicated by timestamp, **newest write wins** — the active memtable
-    /// first, then the frozen queue newest to oldest.
-    ///
-    /// The result is a *set*, in no particular order.
-    /// [`ShardRouter`](crate::memtable::ShardRouter) sorts by timestamp across
-    /// shards, and every caller reaches this through it.
-    ///
-    /// # Consistency
-    ///
-    /// Both memtable references are obtained under a single scope
-    /// following frozen→active lock order (matching `freeze_and_swap`).
-    /// This prevents a race where `freeze_and_swap()` moves data
-    /// between the two reads.
+    /// The rows of one series within `[min_ts, max_ts]`, in time order. Of
+    /// two versions of a row the newest is returned.
     #[must_use]
     pub fn scan(
         &self,
@@ -375,53 +328,37 @@ impl FlushController {
         min_ts: i64,
         max_ts: i64,
     ) -> Vec<Point> {
-        let (active, frozen_list) = self.snapshot_memtables();
-
-        // Newest first: the active memtable, then the frozen queue from its
-        // back — `freeze_and_swap` pushes to the back, so the front is oldest.
-        let mut sources = Vec::with_capacity(frozen_list.len() + 1);
-        sources.push(active.scan(series_key, min_ts, max_ts));
-        for frozen_mt in frozen_list.iter().rev() {
-            sources.push(frozen_mt.scan(series_key, min_ts, max_ts));
+        let mut newest = std::collections::BTreeMap::new();
+        for memtable in self.oldest_first() {
+            for point in memtable.scan(series_key, min_ts, max_ts) {
+                newest.insert(point.timestamp(), point);
+            }
         }
-        merge_newest_first(sources)
+        newest.into_values().collect()
     }
 
-    /// Scan all points across both active and frozen memtables.
+    /// What every memtable holds of a measurement, oldest memtable first. See
+    /// [`Memtable::scan_measurement`].
     ///
-    /// Deduplicated by `(series, timestamp)`, newest write wins. Unordered —
-    /// see [`scan_measurement`](Self::scan_measurement).
-    #[must_use]
-    pub fn scan_all(&self) -> Vec<Point> {
-        let (active, frozen_list) = self.snapshot_memtables();
-
-        let mut sources = Vec::with_capacity(frozen_list.len() + 1);
-        sources.push(active.scan_all());
-        for frozen_mt in frozen_list.iter().rev() {
-            sources.push(frozen_mt.scan_all());
-        }
-        merge_newest_first(sources)
-    }
-
-    /// Scan points for a specific measurement across active and frozen
-    /// memtables.
+    /// Two of the batches can hold the same row; the later one's is newer.
     ///
-    /// Deduplicated by `(series, timestamp)`, **newest write wins** — the
-    /// active memtable first, then the frozen queue newest to oldest.
+    /// # Errors
     ///
-    /// The result is a *set*, in no particular order.
-    /// [`ShardRouter`](crate::memtable::ShardRouter) sorts by timestamp across
-    /// shards, and every caller reaches this through it.
-    #[must_use]
-    pub fn scan_measurement(&self, measurement: &str, min_ts: i64, max_ts: i64) -> Vec<Point> {
-        let (active, frozen_list) = self.snapshot_memtables();
-
-        let mut sources = Vec::with_capacity(frozen_list.len() + 1);
-        sources.push(active.scan_measurement(measurement, min_ts, max_ts));
-        for frozen_mt in frozen_list.iter().rev() {
-            sources.push(frozen_mt.scan_measurement(measurement, min_ts, max_ts));
-        }
-        merge_newest_first(sources)
+    /// Returns an error if a batch cannot be built.
+    pub fn scan_measurement(
+        &self,
+        measurement: &str,
+        wanted: &dyn Fn(&chronix_core::SeriesKey) -> bool,
+        min_ts: i64,
+        max_ts: i64,
+    ) -> Result<Vec<RecordBatch>> {
+        self.oldest_first()
+            .iter()
+            .filter_map(|m| {
+                m.scan_measurement(measurement, wanted, min_ts, max_ts)
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Every series held by this shard's active and frozen memtables.
@@ -461,14 +398,6 @@ impl FlushController {
         active_size + frozen_size
     }
 
-    /// Heap bytes held by the interners of the active and frozen memtables.
-    #[must_use]
-    pub fn total_interner_memory(&self) -> usize {
-        let active = self.active.read().interner_bytes();
-        let frozen: usize = self.frozen.read().iter().map(|m| m.interner_bytes()).sum();
-        active + frozen
-    }
-
     /// The smallest WAL sequence number held by a memtable that is not yet
     /// in a segment — active **or** frozen.
     ///
@@ -498,46 +427,13 @@ impl FlushController {
         Ok(())
     }
 
-    /// Obtain a consistent snapshot of both active and frozen
-    /// memtables. Acquires locks in frozen→active order (matching
-    /// `freeze_and_swap`) to avoid ABBA deadlock.
-    fn snapshot_memtables(&self) -> (Arc<Memtable>, Vec<Arc<Memtable>>) {
-        let frozen_guard = self.frozen.read();
-        let active_guard = self.active.read();
-        (
-            Arc::clone(&active_guard),
-            frozen_guard.iter().cloned().collect(),
-        )
-    }
-
-    /// Compute graduated write stall delay based on memory pressure.
-    ///
-    /// Returns `Duration::ZERO` when memory usage is below the soft limit.
-    /// Between the soft limit and the hard limit, returns a linearly
-    /// increasing delay up to `max_stall_delay`. At or above the hard
-    /// limit, callers should use `check_capacity` which returns an error.
-    ///
-    /// This implements RocksDB-style graduated backpressure: as the memtable
-    /// fills up, writes slow down proportionally, giving the flush thread
-    /// time to drain without triggering hard rejections.
-    #[must_use]
-    pub fn write_stall_delay(&self) -> std::time::Duration {
-        let total = self.total_memory();
-        let soft_limit = (self.config.max_memory as f64 * self.config.stall_soft_fraction) as usize;
-
-        if total <= soft_limit {
-            return std::time::Duration::ZERO;
-        }
-
-        let hard = self.config.max_memory;
-        let range = hard.saturating_sub(soft_limit);
-        if range == 0 {
-            return self.config.max_stall_delay;
-        }
-
-        let pressure = total.saturating_sub(soft_limit) as f64 / range as f64;
-        let pressure = pressure.min(1.0);
-        self.config.max_stall_delay.mul_f64(pressure)
+    /// Every memtable, the active one last. Both locks are held at once, in
+    /// the order `freeze_and_swap` takes them, so no memtable is missed while
+    /// it moves from one to the other.
+    fn oldest_first(&self) -> Vec<Arc<Memtable>> {
+        let frozen = self.frozen.read();
+        let active = self.active.read();
+        frozen.iter().chain([&*active]).map(Arc::clone).collect()
     }
 
     /// Generate the next unique segment file path.
@@ -567,67 +463,12 @@ pub struct FlushResult {
     pub max_wal_seq: Option<u64>,
     /// Number of points flushed.
     pub points_flushed: usize,
-    /// The distinct series in this segment, as the writer saw them.
-    pub series_keys: Vec<chronix_core::SeriesKey>,
 }
 
-/// Merge memtable scans into one deduplicated result, **newest source first**.
-///
-/// `sources` must be ordered newest to oldest — the active memtable, then the
-/// frozen queue from its back (newest frozen) to its front (oldest). The first
-/// copy of a `(series, timestamp)` encountered wins, so the newest write does.
-///
-/// # One pass, not a fold
-///
-/// Folding a two-argument merge over the frozen queue needs the precedence
-/// spelled out at each step, and a fold that took the accumulated result as
-/// the winner let the *oldest* frozen memtable beat the newest — invisible,
-/// because the active memtable was still right. One pass has a single
-/// ordering rule in a single place. It is also linear rather than quadratic,
-/// and keys on the borrowed canonical form, so no `String` is allocated.
-///
-/// The output is in source order, not key order: callers reach this through
-/// `ShardRouter`, which sorts by timestamp across shards.
-fn merge_newest_first(sources: Vec<Vec<Point>>) -> Vec<Point> {
-    let total: usize = sources.iter().map(Vec::len).sum();
-    let mut all = Vec::with_capacity(total);
-    for src in sources {
-        all.extend(src);
-    }
-
-    // The key is the canonical form itself, borrowed, not a hash of it: exact,
-    // and with no per-point allocation.
-    let mut seen = std::collections::HashSet::with_capacity(total);
-    let mut keep = Vec::with_capacity(total);
-    for p in &all {
-        keep.push(seen.insert((p.series_key().canonical_form(), p.timestamp())));
-    }
-    drop(seen);
-
-    let mut keep = keep.into_iter();
-    all.retain(|_| keep.next().unwrap_or(false));
-    all
-}
-
-/// Estimate the maximum number of rows that fit within a target segment size.
-///
-/// Uses a conservative heuristic: count the number of columns (timestamp +
-/// tags + fields) and multiply by an estimated compressed bytes-per-column
-/// value (4 bytes — typical for delta/Gorilla-encoded + LZ4 time-series
-/// data). The result is clamped to at least `min_rows` to avoid producing
-/// trivially small segments.
-fn estimate_max_rows(
-    num_columns: usize,
-    target_segment_size_bytes: usize,
-    min_rows: usize,
-) -> usize {
-    // Conservative estimate: ~4 compressed bytes per column per row.
-    // Real-world compression typically achieves 2–6 bytes/column/row for
-    // numeric columns, 4–10 for string tags.
-    let est_bytes_per_row = (num_columns * 4).max(8);
-    let max_rows = target_segment_size_bytes / est_bytes_per_row;
-    // At minimum one row-group worth.
-    max_rows.max(min_rows)
+/// Rows of `columns` columns that make a segment of about 256 MiB, at four
+/// compressed bytes a value.
+fn max_rows_per_segment(columns: usize) -> usize {
+    256 * 1024 * 1024 / (columns * 4).max(8)
 }
 
 /// Widen one optional `(min, max)` range by another.
@@ -642,6 +483,7 @@ pub fn merge_bounds(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memtable::testing::rows;
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -664,11 +506,10 @@ mod tests {
 
     fn test_config(dir: &Path) -> FlushConfig {
         FlushConfig {
-            flush_threshold: 1024, // low threshold for testing
             max_memory: 1024 * 1024,
             segment_dir: dir.to_path_buf(),
             segment_writer_config: SegmentWriterConfig {
-                compress: false,
+                compression_codec: chronix_core::CompressionCodec::None,
                 ..Default::default()
             },
             ..Default::default()
@@ -683,8 +524,8 @@ mod tests {
         fc.insert(&make_point("a", 100, 1.0)).unwrap();
         fc.insert(&make_point("a", 200, 2.0)).unwrap();
 
-        let all = fc.scan_all();
-        assert_eq!(all.len(), 2);
+        let all = fc.active_memtable().to_record_batches().unwrap();
+        assert_eq!(rows(all.iter().map(|b| &b.batch)).len(), 2);
     }
 
     #[test]
@@ -707,32 +548,32 @@ mod tests {
         assert_eq!(fc.active_memtable().len(), 1);
     }
 
+    /// Three generations of one row: two frozen memtables and the active one.
     #[test]
-    fn scan_merges_active_and_frozen() {
+    fn the_newest_version_of_a_row_wins() {
         let dir = tempfile::tempdir().unwrap();
         let fc = FlushController::new(test_config(dir.path()));
-
         fc.insert(&make_point("a", 100, 1.0)).unwrap();
-        fc.insert(&make_point("a", 200, 2.0)).unwrap();
+        fc.insert(&make_point("a", 200, 1.0)).unwrap();
         fc.freeze_and_swap().unwrap();
-        fc.insert(&make_point("a", 300, 3.0)).unwrap();
-
-        let all = fc.scan_all();
-        assert_eq!(all.len(), 3);
-    }
-
-    #[test]
-    fn active_wins_on_duplicate() {
-        let dir = tempfile::tempdir().unwrap();
-        let fc = FlushController::new(test_config(dir.path()));
-
-        fc.insert(&make_point("a", 100, 1.0)).unwrap();
+        fc.insert(&make_point("a", 100, 2.0)).unwrap();
         fc.freeze_and_swap().unwrap();
-        fc.insert(&make_point("a", 100, 99.0)).unwrap();
 
-        let all = fc.scan_all();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].field("value"), Some(&FieldValue::F64(99.0)));
+        let key = make_point("a", 0, 0.0).series_key().clone();
+        let values = |fc: &FlushController| -> Vec<_> {
+            let points = fc.scan(&key, 0, i64::MAX);
+            points.iter().map(|p| p.field("value").cloned()).collect()
+        };
+        let f64s = |a, b| vec![Some(FieldValue::F64(a)), Some(FieldValue::F64(b))];
+        assert_eq!(values(&fc), f64s(2.0, 1.0));
+        fc.insert(&make_point("a", 100, 3.0)).unwrap();
+        assert_eq!(values(&fc), f64s(3.0, 1.0));
+
+        // A measurement scan leaves the choice to its caller, and says which
+        // is newer by the order of the batches.
+        let batches = fc.scan_measurement("cpu", &|_| true, 0, 100).unwrap();
+        let versions: Vec<f64> = rows(&batches).into_iter().map(|r| r.2).collect();
+        assert_eq!(versions, [1.0, 2.0, 3.0]);
     }
 
     #[test]
@@ -756,22 +597,6 @@ mod tests {
 
         // Frozen slot should be cleared
         assert!(fc.frozen_memtable().is_none());
-    }
-
-    #[test]
-    fn should_flush_threshold() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = test_config(dir.path());
-        config.flush_threshold = 100; // very low
-        let fc = FlushController::new(config);
-
-        assert!(!fc.should_flush());
-
-        // Insert enough data to exceed threshold
-        for i in 0..20 {
-            let _ = fc.insert(&make_point("a", i, i as f64));
-        }
-        assert!(fc.should_flush());
     }
 
     #[test]
@@ -822,136 +647,6 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].max_wal_seq, Some(10));
-    }
-
-    #[test]
-    fn merging_keeps_the_first_source_that_has_a_key() {
-        // Sources are newest first, so the earlier source wins a duplicate —
-        // and a *third* source cannot beat the second, which is where the
-        // fold this replaced went wrong.
-        let merged = merge_newest_first(vec![
-            vec![make_point("a", 100, 10.0), make_point("a", 300, 30.0)],
-            vec![make_point("a", 100, 1.0), make_point("a", 200, 2.0)],
-            vec![make_point("a", 200, 99.0)],
-        ]);
-        assert_eq!(merged.len(), 3);
-
-        let ts100 = merged.iter().find(|p| p.timestamp() == 100).unwrap();
-        assert_eq!(ts100.field("value"), Some(&FieldValue::F64(10.0)));
-        let ts200 = merged.iter().find(|p| p.timestamp() == 200).unwrap();
-        assert_eq!(
-            ts200.field("value"),
-            Some(&FieldValue::F64(2.0)),
-            "the second source wins over the third"
-        );
-    }
-
-    /// The **newest** value of a `(series, timestamp)` wins, including when
-    /// both copies are in frozen memtables.
-    ///
-    /// The three read paths merge the frozen queue oldest-first with the
-    /// accumulated result as the *winner*, so the first frozen memtable beat
-    /// every one after it — older data beating newer, which is the one thing
-    /// last-write-wins may not do. `active` was always right, which is what
-    /// the doc comment said and what every test checked.
-    #[test]
-    fn the_newest_frozen_memtable_wins_a_duplicate() {
-        let dir = tempfile::tempdir().unwrap();
-        let fc = FlushController::new(test_config(dir.path()));
-
-        // Write, freeze, rewrite the same (series, timestamp), freeze again:
-        // now two *frozen* memtables hold the same point.
-        fc.insert(&make_point("a", 100, 1.0)).unwrap();
-        fc.freeze_and_swap().unwrap();
-        fc.insert(&make_point("a", 100, 2.0)).unwrap();
-        fc.freeze_and_swap().unwrap();
-
-        let key = make_point("a", 100, 0.0).series_key().clone();
-        for (path, points) in [
-            ("scan", fc.scan(&key, 0, i64::MAX)),
-            ("scan_all", fc.scan_all()),
-            (
-                "scan_measurement",
-                fc.scan_measurement(key.measurement(), 0, i64::MAX),
-            ),
-        ] {
-            assert_eq!(points.len(), 1, "{path}: one point survives dedup");
-            assert_eq!(
-                points[0].field("value"),
-                Some(&FieldValue::F64(2.0)),
-                "{path}: the newer write wins"
-            );
-        }
-    }
-
-    /// …and the active memtable still beats every frozen one.
-    #[test]
-    fn the_active_memtable_wins_a_duplicate() {
-        let dir = tempfile::tempdir().unwrap();
-        let fc = FlushController::new(test_config(dir.path()));
-        fc.insert(&make_point("a", 100, 1.0)).unwrap();
-        fc.freeze_and_swap().unwrap();
-        fc.insert(&make_point("a", 100, 9.0)).unwrap();
-
-        let points = fc.scan_all();
-        assert_eq!(points.len(), 1);
-        assert_eq!(points[0].field("value"), Some(&FieldValue::F64(9.0)));
-    }
-
-    #[test]
-    fn scan_measurement_filters_active() {
-        let dir = tempfile::tempdir().unwrap();
-        let fc = FlushController::new(test_config(dir.path()));
-
-        fc.insert(&make_point_with_measurement("cpu", "a", 100, 1.0))
-            .unwrap();
-        fc.insert(&make_point_with_measurement("mem", "a", 200, 2.0))
-            .unwrap();
-        fc.insert(&make_point_with_measurement("cpu", "b", 300, 3.0))
-            .unwrap();
-
-        let cpu = fc.scan_measurement("cpu", 0, i64::MAX);
-        assert_eq!(cpu.len(), 2);
-        assert!(cpu.iter().all(|p| p.series_key().measurement() == "cpu"));
-
-        let mem = fc.scan_measurement("mem", 0, i64::MAX);
-        assert_eq!(mem.len(), 1);
-        assert_eq!(mem[0].series_key().measurement(), "mem");
-
-        let none = fc.scan_measurement("disk", 0, i64::MAX);
-        assert!(none.is_empty());
-    }
-
-    #[test]
-    fn scan_measurement_merges_active_and_frozen() {
-        let dir = tempfile::tempdir().unwrap();
-        let fc = FlushController::new(test_config(dir.path()));
-
-        // Insert into active, then freeze
-        fc.insert(&make_point_with_measurement("cpu", "a", 100, 1.0))
-            .unwrap();
-        fc.insert(&make_point_with_measurement("mem", "a", 150, 9.0))
-            .unwrap();
-        fc.freeze_and_swap().unwrap();
-
-        // Insert more into new active
-        fc.insert(&make_point_with_measurement("cpu", "a", 200, 2.0))
-            .unwrap();
-        fc.insert(&make_point_with_measurement("mem", "b", 250, 8.0))
-            .unwrap();
-
-        // A `FlushController` scan is a *set*: it is `ShardRouter` that orders
-        // by timestamp, across shards, and every caller reaches it that way.
-        let mut cpu: Vec<i64> = fc
-            .scan_measurement("cpu", 0, i64::MAX)
-            .iter()
-            .map(Point::timestamp)
-            .collect();
-        cpu.sort_unstable();
-        assert_eq!(cpu, vec![100, 200]);
-
-        let mem = fc.scan_measurement("mem", 0, i64::MAX);
-        assert_eq!(mem.len(), 2);
     }
 
     #[test]
@@ -1031,54 +726,5 @@ mod tests {
         assert_eq!(results[0].points_flushed, 1);
         assert!(fc.frozen_memtable().is_none());
         assert!(fc.min_unflushed_wal_seq().is_none());
-    }
-
-    #[test]
-    fn write_stall_zero_below_soft_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = FlushConfig {
-            max_memory: 1024 * 1024,
-            stall_soft_fraction: 0.75,
-            max_stall_delay: std::time::Duration::from_millis(100),
-            segment_dir: dir.path().to_path_buf(),
-            ..Default::default()
-        };
-        let fc = FlushController::new(config);
-
-        // Empty memtable — no stall
-        assert_eq!(fc.write_stall_delay(), std::time::Duration::ZERO);
-    }
-
-    #[test]
-    fn write_stall_increases_with_pressure() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = FlushConfig {
-            max_memory: 10_000,       // 10 KB
-            stall_soft_fraction: 0.5, // stall starts at 5 KB
-            max_stall_delay: std::time::Duration::from_millis(100),
-            flush_threshold: 10_000, // won't auto-flush
-            segment_dir: dir.path().to_path_buf(),
-            ..Default::default()
-        };
-        let fc = FlushController::new(config);
-
-        // Insert data to push past soft limit
-        for i in 0..100 {
-            let _ = fc.insert(&make_point("a", i, i as f64));
-        }
-
-        let delay = fc.write_stall_delay();
-        // Should have non-zero delay since we're over the soft limit
-        let mem = fc.total_memory();
-        if mem > 5000 {
-            assert!(
-                delay > std::time::Duration::ZERO,
-                "should stall when over soft limit (mem={mem})"
-            );
-            assert!(
-                delay <= std::time::Duration::from_millis(100),
-                "should not exceed max stall delay"
-            );
-        }
     }
 }

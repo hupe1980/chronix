@@ -177,31 +177,6 @@ impl fmt::Display for CompressionCodec {
     }
 }
 
-/// A hint for which XOR codec to trial on `f64` columns.
-///
-/// The encoder trial-encodes pco, ALP and the hinted codec per block and keeps
-/// the smallest, so the stored codec is usually pco, whatever the hint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FloatEncoding {
-    /// Chimp (default).
-    #[default]
-    Chimp,
-    /// Gorilla.
-    Gorilla,
-    /// Plain IEEE 754 — no compression.
-    Plain,
-}
-
-impl fmt::Display for FloatEncoding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Chimp => write!(f, "chimp"),
-            Self::Gorilla => write!(f, "gorilla"),
-            Self::Plain => write!(f, "plain"),
-        }
-    }
-}
-
 /// WAL configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -522,22 +497,6 @@ pub struct ChronixConfig {
     /// slower; cold-tier re-compression uses 9.
     #[serde(default = "default_zstd_level")]
     pub zstd_level: i32,
-    /// Train a Zstd dictionary from the first row group of each segment
-    /// (default: false).
-    ///
-    /// The writer collects the first row group's encoded blocks as training
-    /// samples and, if there is enough of them (≥ 8 blocks, ≥ 16 KiB),
-    /// compresses every later row group against the trained dictionary,
-    /// storing it in the segment metadata for the reader. It helps most where
-    /// blocks are small and repetitive, and costs a training pass per segment.
-    ///
-    /// Only meaningful when `compression` is `Zstd`.
-    #[serde(default)]
-    pub zstd_dict_training: bool,
-    /// Float codec hint (default: Chimp); see [`FloatEncoding`].
-    pub float_encoding: FloatEncoding,
-    /// Segment cache size in bytes (default: 512 MB).
-    pub segment_cache_size: usize,
     /// CDC event-bus capacity — events buffered before the oldest are dropped
     /// for a slow subscriber (default: 65 536).
     ///
@@ -673,7 +632,6 @@ impl ChronixConfig {
             .data_dir(data_dir)
             .memtable_flush_threshold(8 * 1024 * 1024) // 8 MB
             .max_memtable_memory(24 * 1024 * 1024) // 24 MB
-            .segment_cache_size(16 * 1024 * 1024) // 16 MB
             // 4 096 events ≈ 450 KiB, and at a gateway's 50 points/s
             // still eighty seconds of tolerance for a slow subscriber. The
             // 65 536 default is a server's number.
@@ -800,9 +758,6 @@ pub struct ChronixConfigBuilder {
     measurement_retention: HashMap<String, Duration>,
     compression: CompressionCodec,
     zstd_level: i32,
-    zstd_dict_training: bool,
-    float_encoding: FloatEncoding,
-    segment_cache_size: usize,
     cdc_capacity: usize,
     enable_last_value_cache: bool,
     lvc_measurements: Option<HashSet<String>>,
@@ -834,9 +789,6 @@ impl Default for ChronixConfigBuilder {
             measurement_retention: HashMap::new(),
             compression: CompressionCodec::default(),
             zstd_level: default_zstd_level(),
-            zstd_dict_training: false,
-            float_encoding: FloatEncoding::default(),
-            segment_cache_size: 512 * 1024 * 1024, // 512 MB
             cdc_capacity: default_cdc_capacity(),
             enable_last_value_cache: false,
             lvc_measurements: None,
@@ -928,20 +880,6 @@ impl ChronixConfigBuilder {
         self
     }
 
-    /// Enable Zstd dictionary training for new segments.
-    #[must_use]
-    pub fn zstd_dict_training(mut self, enabled: bool) -> Self {
-        self.zstd_dict_training = enabled;
-        self
-    }
-
-    /// Set the float encoding algorithm.
-    #[must_use]
-    pub fn float_encoding(mut self, encoding: FloatEncoding) -> Self {
-        self.float_encoding = encoding;
-        self
-    }
-
     /// Set the out-of-order shard tolerance (in shard units).
     #[must_use]
     pub fn ooo_shard_tolerance(mut self, tolerance: u32) -> Self {
@@ -1030,13 +968,6 @@ impl ChronixConfigBuilder {
         self
     }
 
-    /// Set the segment cache size in bytes.
-    #[must_use]
-    pub fn segment_cache_size(mut self, size: usize) -> Self {
-        self.segment_cache_size = size;
-        self
-    }
-
     /// Set the maximum series cardinality per shard.
     #[must_use]
     pub fn max_series_cardinality(mut self, max: usize) -> Self {
@@ -1120,9 +1051,6 @@ impl ChronixConfigBuilder {
             measurement_retention: self.measurement_retention,
             compression: self.compression,
             zstd_level: self.zstd_level,
-            zstd_dict_training: self.zstd_dict_training,
-            float_encoding: self.float_encoding,
-            segment_cache_size: self.segment_cache_size,
             cdc_capacity: self.cdc_capacity,
             enable_last_value_cache: self.enable_last_value_cache,
             lvc_measurements: self.lvc_measurements,
@@ -1145,11 +1073,6 @@ impl ChronixConfigBuilder {
         config.validate()?;
 
         // Builder-only checks below.
-
-        // Warn when segment_cache_size is zero.
-        if config.segment_cache_size == 0 {
-            tracing::warn!("segment_cache_size is 0 — segment caching is effectively disabled");
-        }
 
         Ok(config)
     }
@@ -1291,7 +1214,6 @@ mod tests {
         assert_eq!(config.max_memtable_memory, 256 * 1024 * 1024);
         assert_eq!(config.shard_duration, Duration::from_secs(3600));
         assert_eq!(config.compression, CompressionCodec::Lz4);
-        assert_eq!(config.float_encoding, FloatEncoding::Chimp);
         assert!(!config.enable_last_value_cache);
         assert_eq!(config.compaction_concurrency, 2);
         assert_eq!(config.max_series_cardinality, 1_000_000);
@@ -1412,11 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn float_encoding_default() {
-        assert_eq!(FloatEncoding::default(), FloatEncoding::Chimp);
-    }
-
-    #[test]
     fn builder_zero_max_memtable_memory() {
         let err = ChronixConfig::builder()
             .data_dir("./data")
@@ -1489,13 +1406,6 @@ mod tests {
     }
 
     #[test]
-    fn float_encoding_display() {
-        assert_eq!(FloatEncoding::Chimp.to_string(), "chimp");
-        assert_eq!(FloatEncoding::Gorilla.to_string(), "gorilla");
-        assert_eq!(FloatEncoding::Plain.to_string(), "plain");
-    }
-
-    #[test]
     fn wal_config_serde_roundtrip() {
         let config = WalConfig {
             fsync_policy: FsyncPolicy::Periodic(Duration::from_secs(5)),
@@ -1545,7 +1455,6 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.memtable_flush_threshold, 8 * 1024 * 1024);
         assert_eq!(cfg.max_memtable_memory, 24 * 1024 * 1024);
-        assert_eq!(cfg.segment_cache_size, 16 * 1024 * 1024);
         assert_eq!(cfg.compaction_concurrency, 1);
         assert!(matches!(cfg.wal.fsync_policy, FsyncPolicy::Periodic(_)));
         assert_eq!(cfg.wal.max_file_size, 8 * 1024 * 1024);

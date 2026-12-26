@@ -1,64 +1,38 @@
-//! Segment file header and footer structures.
+//! Segment file header and footer.
 //!
-//! Every `.csx` segment file begins with a [`SegmentHeader`] and ends with a
-//! [`SegmentFooter`]. The footer contains the `CRC32c` checksum of the entire
-//! file (minus the footer itself) for integrity verification.
+//! A `.csx` file starts with a [`SegmentHeader`] and ends with a
+//! [`SegmentFooter`]. The footer locates the metadata section, and its
+//! checksum covers everything that is read when a segment is opened: header,
+//! metadata and the footer itself. Each block has a checksum of its own, in
+//! the metadata, which is checked when the block is read.
 //!
-//! ## Format Versioning
-//!
-//! The header contains a `version: u16` field (bytes 4–5, after the 4-byte
-//! magic `CXSG`). The current format version is [`VERSION`].
-//!
-//! On read, [`SegmentHeader::from_bytes`] requires `version == VERSION`
-//! exactly — a file from a newer writer *or* an older one is refused with
-//! [`SegmentError::UnsupportedVersion`].
-//!
-//! Accepting an older version would be silent corruption rather than
-//! compatibility: v2 named its time column `timestamp` and v3 names it
-//! `_time`, so a v2 file opened by a v3 reader yields a batch with a column
-//! nothing looks for — no error, no rows. Chronix is pre-release and there is
-//! no data in the wild, so the reader refuses instead of translating.
+//! The format version is checked for equality. Two layouts can differ in a
+//! way no tolerant reader bridges, so a file this build did not write is
+//! refused rather than guessed at.
 
 use crate::segment::error::{Result, SegmentError};
 use crate::segment::to_array;
 
-/// Segment file magic bytes: `CXSG`.
-pub const MAGIC: [u8; 4] = *b"CXSG";
+/// Segment file magic bytes: `CHXS`.
+pub const MAGIC: [u8; 4] = *b"CHXS";
 
 /// Current segment format version.
-///
-/// **v1 is the first format that exists.** The layout changed several times
-/// before release; those generations were superseded before anyone could
-/// hold one, and their readers were deleted with them, so the count starts
-/// at the version that ships rather than at the number of edits it took to
-/// get there.
-///
-/// The version is checked for **equality**, not `<=`. Two layouts can differ
-/// in a way no tolerant reader bridges — one that named the time column
-/// `timestamp` against one that names it `_time` yields a batch whose time
-/// column nothing looks for, which is zero rows and no error — so a file
-/// this reader did not write is refused rather than guessed at.
-///
-/// [`ColumnBlockMeta::validity_length`]: crate::segment::metadata::ColumnBlockMeta::validity_length
 pub const VERSION: u16 = crate::format::SEGMENT_FORMAT_VERSION;
 
 /// Size of the serialized header in bytes.
-pub const HEADER_SIZE: usize = 4 + 2 + 2 + 8 + 8 + 8 + 8 + 2 + 4 + 1 + 1;
-// magic(4) + version(2) + flags(2) + created_at(8) + min_ts(8) + max_ts(8)
-// + row_count(8) + column_count(2) + series_count(4) + compression(1)
-// + sort_order(1)
+pub const HEADER_SIZE: usize = 4 + 2 + 2 + 4 + 8 + 8 + 8 + 8;
+// magic + version + column_count + series_count + created_at + min_ts
+// + max_ts + row_count
 
 /// Size of the serialized footer in bytes.
-pub const FOOTER_SIZE: usize = 8 + 4 + 4 + 4 + 4;
-// metadata_offset(8) + row_group_count(4) + checksum(4) + magic(4)
+pub const FOOTER_SIZE: usize = 8 + 4 + 4 + 4;
+// metadata_offset + row_group_count + checksum + magic
 
 /// Segment file header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentHeader {
     /// Format version.
     pub version: u16,
-    /// Flags (reserved for future use).
-    pub flags: u16,
     /// Creation timestamp (nanoseconds since epoch).
     pub created_at: i64,
     /// Minimum timestamp across all rows in the segment.
@@ -71,10 +45,6 @@ pub struct SegmentHeader {
     pub column_count: u16,
     /// Number of unique series in the segment.
     pub series_count: u32,
-    /// Compression codec: 0 = LZ4, 1 = Zstd, 2 = None.
-    pub compression: u8,
-    /// Sort order: 0 = unsorted, 1 = by series+timestamp.
-    pub sort_order: u8,
 }
 
 impl SegmentHeader {
@@ -84,15 +54,12 @@ impl SegmentHeader {
         let mut buf = Vec::with_capacity(HEADER_SIZE);
         buf.extend_from_slice(&MAGIC);
         buf.extend_from_slice(&self.version.to_le_bytes());
-        buf.extend_from_slice(&self.flags.to_le_bytes());
+        buf.extend_from_slice(&self.column_count.to_le_bytes());
+        buf.extend_from_slice(&self.series_count.to_le_bytes());
         buf.extend_from_slice(&self.created_at.to_le_bytes());
         buf.extend_from_slice(&self.min_timestamp.to_le_bytes());
         buf.extend_from_slice(&self.max_timestamp.to_le_bytes());
         buf.extend_from_slice(&self.row_count.to_le_bytes());
-        buf.extend_from_slice(&self.column_count.to_le_bytes());
-        buf.extend_from_slice(&self.series_count.to_le_bytes());
-        buf.push(self.compression);
-        buf.push(self.sort_order);
         buf
     }
 
@@ -112,17 +79,20 @@ impl SegmentHeader {
             });
         }
 
+        if crate::format::is_older(&data[..4]) {
+            return Err(SegmentError::UnsupportedVersion {
+                version: None,
+                detail: crate::format::older_layout("this `.csx` segment"),
+            });
+        }
         if data[..4] != MAGIC {
             return Err(SegmentError::InvalidMagic);
         }
 
         let version = u16::from_le_bytes([data[4], data[5]]);
-        // Equality, not `<=`: an older segment is a *different* format, and
-        // reading one would produce a batch whose time column has the name
-        // this version stopped using.
         if version != VERSION {
             return Err(SegmentError::UnsupportedVersion {
-                version,
+                version: Some(version),
                 detail: crate::format::version_mismatch(
                     "this `.csx` segment",
                     u64::from(version),
@@ -131,27 +101,21 @@ impl SegmentHeader {
             });
         }
 
-        let flags = u16::from_le_bytes([data[6], data[7]]);
-        let created_at = i64::from_le_bytes(to_array!(data[8..16], "header created_at")?);
-        let min_timestamp = i64::from_le_bytes(to_array!(data[16..24], "header min_timestamp")?);
-        let max_timestamp = i64::from_le_bytes(to_array!(data[24..32], "header max_timestamp")?);
-        let row_count = u64::from_le_bytes(to_array!(data[32..40], "header row_count")?);
-        let column_count = u16::from_le_bytes([data[40], data[41]]);
-        let series_count = u32::from_le_bytes(to_array!(data[42..46], "header series_count")?);
-        let compression = data[46];
-        let sort_order = data[47];
+        let column_count = u16::from_le_bytes([data[6], data[7]]);
+        let series_count = u32::from_le_bytes(to_array!(data[8..12], "header series_count")?);
+        let created_at = i64::from_le_bytes(to_array!(data[12..20], "header created_at")?);
+        let min_timestamp = i64::from_le_bytes(to_array!(data[20..28], "header min_timestamp")?);
+        let max_timestamp = i64::from_le_bytes(to_array!(data[28..36], "header max_timestamp")?);
+        let row_count = u64::from_le_bytes(to_array!(data[36..44], "header row_count")?);
 
         Ok(Self {
             version,
-            flags,
             created_at,
             min_timestamp,
             max_timestamp,
             row_count,
             column_count,
             series_count,
-            compression,
-            sort_order,
         })
     }
 }
@@ -163,14 +127,30 @@ pub struct SegmentFooter {
     pub metadata_offset: u64,
     /// Number of row groups in the segment.
     pub row_group_count: u32,
-    /// `CRC32c` checksum of the entire file excluding this footer.
+    /// CRC-32C of the header, the metadata section and the two fields above.
     pub checksum: u32,
-    /// Independent `CRC32c` checksum of the metadata section.
-    /// Allows metadata validation without re-checksumming the entire file.
-    pub metadata_checksum: u32,
 }
 
 impl SegmentFooter {
+    /// The checksum of a footer with these fields, for `header` and `metadata`
+    /// as they are in the file.
+    #[must_use]
+    pub fn checksum(
+        metadata_offset: u64,
+        row_group_count: u32,
+        header: &[u8],
+        metadata: &[u8],
+    ) -> u32 {
+        [
+            header,
+            metadata,
+            &metadata_offset.to_le_bytes(),
+            &row_group_count.to_le_bytes(),
+        ]
+        .into_iter()
+        .fold(0, crc32c::crc32c_append)
+    }
+
     /// Serialize the footer to bytes (always [`FOOTER_SIZE`] bytes).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -178,7 +158,6 @@ impl SegmentFooter {
         buf.extend_from_slice(&self.metadata_offset.to_le_bytes());
         buf.extend_from_slice(&self.row_group_count.to_le_bytes());
         buf.extend_from_slice(&self.checksum.to_le_bytes());
-        buf.extend_from_slice(&self.metadata_checksum.to_le_bytes());
         buf.extend_from_slice(&MAGIC);
         buf
     }
@@ -202,10 +181,7 @@ impl SegmentFooter {
         let metadata_offset = u64::from_le_bytes(to_array!(data[..8], "footer metadata_offset")?);
         let row_group_count = u32::from_le_bytes(to_array!(data[8..12], "footer row_group_count")?);
         let checksum = u32::from_le_bytes(to_array!(data[12..16], "footer checksum")?);
-        let metadata_checksum =
-            u32::from_le_bytes(to_array!(data[16..20], "footer metadata_checksum")?);
-
-        if data[20..24] != MAGIC {
+        if data[16..20] != MAGIC {
             return Err(SegmentError::InvalidMagic);
         }
 
@@ -213,7 +189,6 @@ impl SegmentFooter {
             metadata_offset,
             row_group_count,
             checksum,
-            metadata_checksum,
         })
     }
 }
@@ -238,7 +213,7 @@ pub struct SegmentFileMeta {
 /// # Errors
 ///
 /// [`SegmentError::UnsupportedVersion`] (carrying the version found) for a
-/// file of another format generation, [`SegmentError::InvalidMagic`] or
+/// file of another format version, [`SegmentError::InvalidMagic`] or
 /// [`SegmentError::CorruptFile`] for a file that is not a whole segment, and
 /// [`SegmentError::Io`] if it cannot be read.
 pub fn read_meta(path: &std::path::Path) -> Result<SegmentFileMeta> {
@@ -275,21 +250,17 @@ mod tests {
     fn read_meta_reads_header_and_footer_only() {
         let header = SegmentHeader {
             version: VERSION,
-            flags: 0,
             created_at: 7,
             min_timestamp: 100,
             max_timestamp: 200,
             row_count: 3,
             column_count: 2,
             series_count: 1,
-            compression: 0,
-            sort_order: 1,
         };
         let footer = SegmentFooter {
             metadata_offset: HEADER_SIZE as u64 + 16,
             row_group_count: 4,
             checksum: 0,
-            metadata_checksum: 0,
         };
         let mut bytes = header.to_bytes();
         bytes.extend_from_slice(&[0xAB; 16]); // a body nothing decodes
@@ -303,17 +274,17 @@ mod tests {
         assert_eq!(meta.footer, footer);
         assert_eq!(meta.byte_size, bytes.len() as u64);
 
-        // Another generation is reported with the version it carries.
+        // Another version is reported with the version it carries.
         bytes[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         match read_meta(&path) {
             Err(SegmentError::UnsupportedVersion { version, .. }) => {
-                assert_eq!(version, VERSION + 1);
+                assert_eq!(version, Some(VERSION + 1));
             }
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
 
-        std::fs::write(&path, b"CXSG").unwrap();
+        std::fs::write(&path, b"CHXS").unwrap();
         assert!(matches!(
             read_meta(&path),
             Err(SegmentError::CorruptFile { .. })
@@ -324,15 +295,12 @@ mod tests {
     fn header_roundtrip() {
         let header = SegmentHeader {
             version: VERSION,
-            flags: 0,
             created_at: 1_700_000_000_000_000_000,
             min_timestamp: 1_000_000,
             max_timestamp: 2_000_000,
             row_count: 10_000,
             column_count: 5,
             series_count: 42,
-            compression: 0,
-            sort_order: 1,
         };
         let bytes = header.to_bytes();
         assert_eq!(bytes.len(), HEADER_SIZE);
@@ -344,15 +312,12 @@ mod tests {
     fn header_invalid_magic() {
         let mut bytes = SegmentHeader {
             version: VERSION,
-            flags: 0,
             created_at: 0,
             min_timestamp: 0,
             max_timestamp: 0,
             row_count: 0,
             column_count: 0,
             series_count: 0,
-            compression: 0,
-            sort_order: 0,
         }
         .to_bytes();
         bytes[0] = b'X';
@@ -368,7 +333,6 @@ mod tests {
             metadata_offset: 1024,
             row_group_count: 3,
             checksum: 0xDEAD_BEEF,
-            metadata_checksum: 0xCAFE_BABE,
         };
         let bytes = footer.to_bytes();
         assert_eq!(bytes.len(), FOOTER_SIZE);
@@ -382,7 +346,6 @@ mod tests {
             metadata_offset: 0,
             row_group_count: 0,
             checksum: 0,
-            metadata_checksum: 0,
         }
         .to_bytes();
         let len = bytes.len();
@@ -405,28 +368,17 @@ mod tests {
 
     /// The version check is equality, so it refuses in **both** directions.
     ///
-    /// Two layouts can differ in a way no tolerant reader bridges — one that
-    /// names the time column `timestamp` against one that names it `_time`
-    /// returns a batch whose time column nothing looks for, which is no rows
-    /// and no error. Below `VERSION` that is 0, which is also what a zeroed
-    /// or truncated header reads as; far above it stands for a file from a
-    /// future Chronix.
-    ///
-    /// This replaced four tests that asked the same question with four
-    /// different wrong values.
+    /// 0 is also what a zeroed header reads as.
     #[test]
     fn header_version_is_refused_in_both_directions() {
         let header = SegmentHeader {
             version: VERSION,
-            flags: 0,
             created_at: 0,
             min_timestamp: 0,
             max_timestamp: 0,
             row_count: 0,
             column_count: 0,
             series_count: 0,
-            compression: 0,
-            sort_order: 0,
         };
         for wrong in [VERSION - 1, VERSION + 1, 999] {
             let mut bytes = header.to_bytes();

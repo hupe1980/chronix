@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use rmcp::schemars::JsonSchema;
 use serde::Deserialize;
@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 
 use crate::error::ServerError;
 use crate::http::{AppState, PromParams};
-use crate::namespace::NamespaceContext;
 
 /// What a tool returns: a structure for programs, a sentence for agents.
 pub(crate) struct Output {
@@ -69,21 +68,17 @@ async fn answer(resp: axum::response::Response) -> Result<Value, ToolError> {
     })
 }
 
-/// Who is asking: the server state and the request's resolved namespace.
+/// Who is asking, and of what.
 #[derive(Clone)]
 pub(crate) struct Ctx {
     pub state: AppState,
-    pub ns: Option<NamespaceContext>,
+    pub caller: crate::namespace::Caller,
     pub max_bytes: usize,
 }
 
 impl Ctx {
-    fn ext(&self) -> Option<Extension<NamespaceContext>> {
-        self.ns.clone().map(Extension)
-    }
-
     fn scope(&self) -> Option<String> {
-        crate::namespace::scope(&self.state, self.ns.as_ref()).map(str::to_owned)
+        self.caller.scope.clone()
     }
 
     fn now(&self) -> i64 {
@@ -267,7 +262,7 @@ pub(crate) async fn label_values(ctx: &Ctx, args: LabelValuesArgs) -> Result<Out
     }
     let resp = crate::http::prom_label_values_handler(
         State(ctx.state.clone()),
-        ctx.ext(),
+        ctx.caller.clone(),
         Path(args.label.clone()),
         PromParams::from_pairs(pairs),
     )
@@ -352,7 +347,7 @@ pub(crate) async fn query_promql(ctx: &Ctx, args: QueryPromqlArgs) -> Result<Out
         pairs.push(("step".into(), step));
         crate::http::prom_range_query_handler(
             State(ctx.state.clone()),
-            ctx.ext(),
+            ctx.caller.clone(),
             PromParams::from_pairs(pairs),
         )
         .await
@@ -361,7 +356,7 @@ pub(crate) async fn query_promql(ctx: &Ctx, args: QueryPromqlArgs) -> Result<Out
         pairs.push(("time".into(), (at as f64 / 1e9).to_string()));
         crate::http::prom_instant_query_handler(
             State(ctx.state.clone()),
-            ctx.ext(),
+            ctx.caller.clone(),
             PromParams::from_pairs(pairs),
         )
         .await
@@ -441,7 +436,7 @@ pub(crate) struct QuerySqlArgs {
 pub(crate) async fn query_sql(ctx: &Ctx, args: QuerySqlArgs) -> Result<Output, ToolError> {
     let resp = crate::http::sql_handler(
         State(ctx.state.clone()),
-        ctx.ext(),
+        ctx.caller.clone(),
         axum::Json(crate::http::SqlRequest { query: args.query }),
     )
     .await
@@ -577,7 +572,7 @@ pub(crate) async fn cardinality(ctx: &Ctx, args: CardinalityArgs) -> Result<Outp
     let top = args.top.unwrap_or(20).clamp(1, 100);
     let resp = crate::http::prom_status_tsdb_handler(
         State(ctx.state.clone()),
-        ctx.ext(),
+        ctx.caller.clone(),
         PromParams::from_pairs([("limit", top.to_string())]),
     )
     .await
@@ -709,7 +704,7 @@ async fn one_series(
         })?;
     let resp = crate::http::prom_series_handler(
         State(ctx.state.clone()),
-        ctx.ext(),
+        ctx.caller.clone(),
         PromParams::from_pairs([
             ("match[]".to_owned(), selector(&name, labels)),
             ("start".to_owned(), (start as f64 / 1e9).to_string()),

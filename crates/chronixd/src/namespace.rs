@@ -18,23 +18,12 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use chronix_core::NamespaceQuota;
+use chronix_security::auth::AuthContext;
+use chronix_security::authz::ChronixAction;
 use chronix_security::tenant::NamespaceRegistry;
 
 use crate::error::ServerError;
 use crate::http::AppState;
-
-/// Namespace-qualify a rollup name, so a tenant can only name its own.
-///
-/// Rollup definitions are global while measurements are shared, so the name
-/// carries the namespace: `"{ns}/{name}"`. Without a scope the name is used
-/// as given.
-#[must_use]
-pub fn qualify_rollup(state: &AppState, ctx: Option<&NamespaceContext>, name: &str) -> String {
-    match scope(state, ctx) {
-        None => name.to_string(),
-        Some(ns) => format!("{ns}/{name}"),
-    }
-}
 
 /// Build a delete request confined to `scope`.
 ///
@@ -166,8 +155,6 @@ pub fn action_for_route(
         | "/api/v1/measurements"
         | "/api/v1/measurements/{name}/schema"
         | "/api/v1/signals"
-        | "/api/v1/annotations"
-        | "/api/v1/annotations/stream"
         | "/api/v1/cdc/stream"
         | "/api/v1/dashboards/export"
         | "/api/v1/connectors" => Read,
@@ -232,19 +219,248 @@ pub struct NamespaceContext {
     pub namespace: String,
 }
 
-/// Resolve the request's namespace, then decide whether it may act in it.
+/// Who may do what in which namespace, and how often.
 ///
-/// **The data-plane gate.** In this order:
+/// Every protocol asks here, so a rule holds on all of them or on none. In
+/// this order:
 ///
-/// 1. the namespace is resolved from `X-Namespace`, defaulting to `default`,
-///    and must exist in the registry;
-/// 2. the **credential** must be bound to it (a header is not authority);
-/// 3. when a policy engine is configured, it must permit the action the HTTP
-///    method asks for.
-///
-/// The registry is not optional, so there is no path that skips the gate. A
-/// namespace always exists: `default` is the one every point is written under,
-/// and both `NamespaceRegistry::new` and `open` create it.
+/// 1. the namespace must exist in the registry;
+/// 2. the **credential** must be bound to it — the name a client sends says
+///    where it wants to act, not that it may;
+/// 3. when a policy engine is configured, it must permit the action;
+/// 4. the namespace must be within its request rate, which a refused request
+///    does not count against.
+#[derive(Clone)]
+pub struct Gate {
+    /// Whether requests are confined to their namespace's rows.
+    pub multi_tenancy: bool,
+    /// The namespaces there are.
+    pub registry: Arc<NamespaceRegistry>,
+    /// The policy engine, when one is configured. An engine without policies
+    /// denies everything.
+    pub authz: Option<Arc<chronix_security::authz::AuthzEngine>>,
+    /// Where refusals are recorded.
+    pub audit: Option<Arc<chronix_security::audit::AuditLogger>>,
+    /// Per-namespace request rates.
+    pub requests: crate::rate_limit::NamespaceRateLimiter,
+}
+
+impl Gate {
+    /// A gate that knows the `default` namespace and refuses nothing in it.
+    #[must_use]
+    pub fn open() -> Self {
+        Self {
+            multi_tenancy: false,
+            registry: Arc::new(NamespaceRegistry::new()),
+            authz: None,
+            audit: None,
+            requests: crate::rate_limit::NamespaceRateLimiter::new(),
+        }
+    }
+
+    /// Whether a request may proceed. `action` is `None` for one nothing
+    /// classifies, which no policy can have permitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it may not.
+    pub fn admit(
+        &self,
+        credential: Option<&AuthContext>,
+        namespace: &str,
+        action: Option<ChronixAction>,
+    ) -> Result<(), Refusal> {
+        if !self.registry.exists(namespace) {
+            return Err(Refusal::NoSuchNamespace(namespace.to_owned()));
+        }
+        // Without a credential there is nobody to decide about:
+        // authentication is off, which is the operator's decision.
+        if let Some(ctx) = credential {
+            if !ctx.allows_namespace(namespace) {
+                metrics::counter!("chronix_namespace_denied_total").increment(1);
+                self.record(ctx, namespace, action, "credential not bound to namespace");
+                return Err(Refusal::NotBound(namespace.to_owned()));
+            }
+            if let Some(engine) = &self.authz {
+                let resource = chronix_security::authz::ChronixNamespace::new(namespace);
+                let permitted = action.is_some_and(|action| {
+                    !engine
+                        .authorize_namespace(&ctx.principal(), action, &resource)
+                        .is_denied()
+                });
+                if !permitted {
+                    metrics::counter!("chronix_authz_denied_total").increment(1);
+                    self.record(ctx, namespace, action, "denied by policy");
+                    return Err(Refusal::Denied {
+                        namespace: namespace.to_owned(),
+                        action,
+                    });
+                }
+            }
+        }
+        self.requests.check_wait(namespace).map_err(|wait| {
+            metrics::counter!("chronix_rate_limited_total", "namespace" => namespace.to_owned())
+                .increment(1);
+            Refusal::RateLimited {
+                namespace: namespace.to_owned(),
+                wait,
+            }
+        })
+    }
+
+    /// [`admit`](Self::admit) for a gRPC or Flight request, returning the
+    /// namespace it is confined to, or `None` when tenancy is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal as a status.
+    #[allow(clippy::result_large_err)] // tonic::Status is large by design
+    pub fn rpc<T>(
+        &self,
+        action: ChronixAction,
+        request: &tonic::Request<T>,
+    ) -> Result<Option<String>, tonic::Status> {
+        Ok(self.rpc_caller(action, request)?.scope)
+    }
+
+    /// [`rpc`](Self::rpc), with who is calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal as a status.
+    #[allow(clippy::result_large_err)] // tonic::Status is large by design
+    pub fn rpc_caller<T>(
+        &self,
+        action: ChronixAction,
+        request: &tonic::Request<T>,
+    ) -> Result<Caller, tonic::Status> {
+        let credential = request.extensions().get::<AuthContext>();
+        let namespace = request
+            .metadata()
+            .get(METADATA_KEY)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_NAMESPACE);
+        self.admit(credential, namespace, Some(action))?;
+        Ok(Caller {
+            scope: self.multi_tenancy.then(|| namespace.to_owned()),
+            credential: credential.cloned(),
+        })
+    }
+
+    /// Record a delete that came in over gRPC, as the HTTP handlers record
+    /// theirs.
+    pub(crate) fn record_delete(
+        &self,
+        caller: &Caller,
+        measurement: &str,
+        metadata: &[(&str, String)],
+    ) {
+        let Some(logger) = &self.audit else { return };
+        let mut event = chronix_security::audit::AuditEvent::new(
+            caller.principal(),
+            chronix_security::audit::AuditAction::Delete,
+            measurement,
+            chronix_security::audit::AuditDecision::Allow,
+        )
+        .with_metadata("namespace", caller.scope.as_deref().unwrap_or_default());
+        for (key, value) in metadata {
+            event = event.with_metadata(*key, value.clone());
+        }
+        logger.log(event);
+    }
+
+    /// **A refusal is the event the trail exists for**, whichever port the
+    /// attempt came in on.
+    fn record(
+        &self,
+        ctx: &AuthContext,
+        namespace: &str,
+        action: Option<ChronixAction>,
+        reason: &str,
+    ) {
+        tracing::warn!(principal = %ctx.principal, %namespace, ?action, reason, "request refused");
+        if let Some(logger) = &self.audit {
+            logger.log(
+                chronix_security::audit::AuditEvent::new(
+                    &ctx.principal,
+                    action.map_or(
+                        chronix_security::audit::AuditAction::Admin,
+                        audit_action_for,
+                    ),
+                    format!("namespace:{namespace}"),
+                    chronix_security::audit::AuditDecision::Deny,
+                )
+                .with_metadata("reason", reason),
+            );
+        }
+    }
+}
+
+/// Why [`Gate`] refused a request.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    /// The namespace is not registered.
+    #[error("namespace not found: {0}")]
+    NoSuchNamespace(String),
+    /// The credential is confined to others.
+    #[error("credential is not authorised for namespace: {0}")]
+    NotBound(String),
+    /// No policy permits it.
+    #[error("access denied: {} on namespace {namespace}", action.map_or("an unclassified action", ChronixAction::name))]
+    Denied {
+        /// The namespace.
+        namespace: String,
+        /// What was attempted.
+        action: Option<ChronixAction>,
+    },
+    /// The namespace is over its request rate.
+    #[error("namespace {namespace:?} is over its request rate; retry after {} ms", wait.as_millis().max(1))]
+    RateLimited {
+        /// The namespace.
+        namespace: String,
+        /// When the next request is admitted.
+        wait: std::time::Duration,
+    },
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let message = self.to_string();
+        match self {
+            Self::NoSuchNamespace(_) => (StatusCode::BAD_REQUEST, message).into_response(),
+            // 403, not 404: the caller authenticated, and an unknown
+            // namespace is answered differently above anyway.
+            Self::NotBound(_) | Self::Denied { .. } => {
+                (StatusCode::FORBIDDEN, message).into_response()
+            }
+            Self::RateLimited { wait, .. } => {
+                let secs = wait.as_secs_f64().ceil().max(1.0);
+                let retry_after = [("Retry-After", format!("{secs:.0}"))];
+                (StatusCode::TOO_MANY_REQUESTS, retry_after, message).into_response()
+            }
+        }
+    }
+}
+
+impl From<Refusal> for tonic::Status {
+    fn from(refusal: Refusal) -> Self {
+        let message = refusal.to_string();
+        match refusal {
+            Refusal::NoSuchNamespace(_) => Self::invalid_argument(message),
+            Refusal::NotBound(_) | Refusal::Denied { .. } => Self::permission_denied(message),
+            Refusal::RateLimited { wait, .. } => {
+                let mut status = Self::resource_exhausted(message);
+                let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
+                crate::error::pushback(&mut status, ms);
+                status
+            }
+        }
+    }
+}
+
+/// Resolve a request's namespace from `X-Namespace` and pass it through the
+/// [`Gate`].
 pub async fn namespace_layer(
     State(state): State<AppState>,
     mut req: Request<Body>,
@@ -258,160 +474,28 @@ pub async fn namespace_layer(
         .unwrap_or(DEFAULT_NAMESPACE)
         .to_string();
 
-    // The control plane is not *in* a namespace, so none of the three checks
-    // below apply to it: it is authorized by the capability its route group
-    // asks for, on `Chronix::System`.
+    // The control plane is not *in* a namespace: it is authorized by the
+    // capability its route group asks for, on `Chronix::System`. Asking the
+    // gate too would refuse an administrative key bound to `tenant-a`, unless
+    // it also listed a namespace the request does not have.
     //
-    // The credential binding is the one that bites if this is forgotten.
-    // `validate_tenancy` requires every key to name its namespaces under
-    // multi-tenancy — administrative keys included — so an admin key bound to
-    // `tenant-a` was refused on every administrative endpoint unless it also
-    // listed `default`, which is the namespace an admin request does not
-    // have and nothing tells you to add.
-    //
-    // The metrics path is configurable, so the pure predicate cannot know it;
-    // an operator who moves the scrape must not thereby put it behind a data
-    // policy.
-    let path = req.uri().path().to_string();
-    if is_control_plane(&path) || path == state.config.server.metrics_path {
-        req.extensions_mut().insert(NamespaceContext { namespace });
-        return next.run(req).await;
-    }
-
-    if !state.namespace_registry.exists(&namespace) {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("namespace not found: {namespace}"),
-        )
-            .into_response();
-    }
-
-    // **The header alone is not authority.** Authentication says who is
-    // calling; the credential says whose data they may touch. Without this
-    // check any valid key read any tenant by changing one header — the
-    // registry lookup above only proves the namespace *exists*.
-    //
-    // A credential with no namespace list is unrestricted, which is right
-    // for single-tenant. `ServerConfig::validate` refuses to start
-    // multi-tenant with one, so reaching this line unrestricted means the
-    // operator asked for it.
-    if let Some(ctx) = req
-        .extensions()
-        .get::<chronix_security::auth::AuthContext>()
-        && !ctx.allows_namespace(&namespace)
-    {
-        tracing::warn!(
-            principal = %ctx.principal,
-            %namespace,
-            "principal is not authorised for this namespace"
-        );
-        metrics::counter!("chronix_namespace_denied_total").increment(1);
-        crate::audit::record(
-            &state,
-            &ctx.principal,
-            chronix_security::audit::AuditAction::Admin,
-            format!("namespace:{namespace}"),
-            chronix_security::audit::AuditDecision::Deny,
-            &[("reason", "credential not bound to namespace".to_string())],
-        );
-        // 403, not 404: the caller authenticated, and hiding existence
-        // here would contradict the 400 above, which already tells an
-        // unauthenticated caller whether a namespace exists.
-        return (
-            StatusCode::FORBIDDEN,
-            format!("credential is not authorised for namespace: {namespace}"),
-        )
-            .into_response();
-    }
-
-    // Namespace-level Cedar authorization.
-    if let Some(engine) = state.authz_engine.as_ref()
-        && let Some(ctx) = req
-            .extensions()
-            .get::<chronix_security::auth::AuthContext>()
-    {
-        // The **matched route**, so `/api/v1/measurements/{name}` is one
-        // arm whatever the measurement is called. A request that matched
-        // no route cannot reach a handler, so an unclassified one is a
-        // refusal rather than a guess.
-        let matched = req
+    // The metrics path is configurable, so the pure predicate cannot know it.
+    let path = req.uri().path();
+    if !is_control_plane(path) && path != state.config.server.metrics_path {
+        // The **matched route**, so `/api/v1/measurements/{name}` is one arm
+        // whatever the measurement is called.
+        let action = req
             .extensions()
             .get::<axum::extract::MatchedPath>()
-            .map(|m| m.as_str().to_string());
-        let Some(action) = matched
-            .as_deref()
-            .and_then(|p| action_for_route(p, req.method()))
-        else {
-            tracing::warn!(
-                path = %path,
-                method = %req.method(),
-                "no data action is classified for this route; refusing"
-            );
-            return (
-                StatusCode::FORBIDDEN,
-                "this route has no authorization classification".to_string(),
-            )
-                .into_response();
-        };
-        // `ctx.principal()` rather than a principal built here: roles
-        // come with the credential. This built a bare
-        // `ChronixPrincipal::new(&ctx.principal)` with no roles at all,
-        // so every `principal in Chronix::Role::"…"` policy — which is
-        // every policy in the guide — matched nothing on a data request
-        // while the same role worked on an administrative one.
-        let ns_resource = chronix_security::authz::ChronixNamespace::new(&namespace);
-        let decision = engine.authorize_namespace(&ctx.principal(), action, &ns_resource);
-        if decision.is_denied() {
-            tracing::warn!(
-                principal = %ctx.principal,
-                %namespace,
-                %action,
-                "namespace access denied by policy"
-            );
-            // **A refusal is the event the trail exists for.** The
-            // credential-binding denial above was recorded and this one
-            // was not, so a policy denial left a `warn!` in the process
-            // log — which does not survive a restart and cannot be shown
-            // to be unedited. One gate had the rule and the other did not.
-            crate::audit::record(
-                &state,
-                &ctx.principal,
-                audit_action_for(action),
-                namespace.clone(),
-                chronix_security::audit::AuditDecision::Deny,
-                &[("reason", "denied by policy".to_string())],
-            );
-            metrics::counter!("chronix_authz_denied_total").increment(1);
-            return (
-                StatusCode::FORBIDDEN,
-                format!("access denied: {action} on namespace {namespace}"),
-            )
-                .into_response();
+            .and_then(|matched| action_for_route(matched.as_str(), req.method()));
+        let credential = req.extensions().get::<AuthContext>();
+        if let Err(refusal) = state.gate().admit(credential, &namespace, action) {
+            return refusal.into_response();
         }
-    }
-
-    // Per-namespace rate limiting: check if the tenant has exceeded
-    // its request-rate quota before proceeding. This runs after authz
-    // so that rejected requests don't consume rate-limit tokens.
-    if let Err(retry_after) = state.namespace_rate_limiter.check(&namespace) {
-        tracing::warn!(
-            namespace = %namespace,
-            retry_after_secs = retry_after,
-            "Per-namespace rate limit exceeded, returning 429"
-        );
-        metrics::counter!("chronix_rate_limited_total", "namespace" => namespace.clone())
-            .increment(1);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [("Retry-After", retry_after.to_string())],
-            format!("Too Many Requests (namespace: {namespace})"),
-        )
-            .into_response();
     }
 
     debug!(namespace = %namespace, "namespace resolved");
     req.extensions_mut().insert(NamespaceContext { namespace });
-
     next.run(req).await
 }
 
@@ -634,7 +718,7 @@ fn namespace_response(
 /// `POST /api/v1/namespaces` — create a new namespace.
 pub async fn create_namespace_handler(
     State(state): State<AppState>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Json(body): Json<CreateNamespaceRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
     refuse_storage_quota(body.max_storage_bytes.as_ref())?;
@@ -661,7 +745,7 @@ pub async fn create_namespace_handler(
     // was constructed by nothing.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::NamespaceCreate,
         info.id.as_str().to_string(),
         chronix_security::audit::AuditDecision::Allow,
@@ -698,34 +782,102 @@ pub async fn get_namespace_handler(
     Ok(Json(namespace_response(&state, ns.info)))
 }
 
-/// `DELETE /api/v1/namespaces/{name}` — delete a namespace.
+/// `DELETE /api/v1/namespaces/{name}` — delete a namespace, with its data,
+/// detectors and triggers.
+///
+/// The data goes first. If that fails the namespace is still there, and the
+/// request can be repeated; the other way round, its rows would wait for
+/// whoever next creates a namespace of that name.
 pub async fn delete_namespace_handler(
     State(state): State<AppState>,
-    req_extensions: axum::http::Extensions,
+    caller: Caller,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let registry = registry(&state);
-    registry.delete_namespace(&name).map_err(tenant_error)?;
+    if name == DEFAULT_NAMESPACE {
+        return Err(ServerError::BadRequest(
+            "the default namespace cannot be deleted".into(),
+        ));
+    }
+    if !state.namespace_registry.exists(&name) {
+        return Err(ServerError::NotFound(format!(
+            "namespace not found: {name}"
+        )));
+    }
+    let deleting = state.clone();
+    let namespace = name.clone();
+    let series = tokio::task::spawn_blocking(move || -> Result<u64, ServerError> {
+        // Without tenancy no row carries a namespace, so none is this one's.
+        let tenancy = deleting.config.server.multi_tenancy;
+        let mut series = 0;
+        if tenancy {
+            series += erase(&deleting, &namespace)?;
+        }
+        registry(&deleting)
+            .delete_namespace(&namespace)
+            .map_err(tenant_error)?;
+        if tenancy {
+            // What was written before the registry began refusing it.
+            series += erase(&deleting, &namespace)?;
+        }
+        Ok(series)
+    })
+    .await
+    .map_err(|e| ServerError::Internal(e.to_string()))??;
     state.db.clear_namespace_limits(&name);
     state.namespace_rate_limiter.remove(&name);
     state.namespace_ingest_limiter.remove(&name);
 
-    // Deleting a tenant removes every credential's route to its data. If one
-    // operation in this server belongs in a tamper-evident trail it is this
-    // one, and it was in none.
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::NamespaceDelete,
         name.clone(),
         chronix_security::audit::AuditDecision::Allow,
-        &[],
+        &[("series", series.to_string())],
     );
 
     Ok(Json(serde_json::json!({
         "ok": true,
+        "series_deleted": series,
         "message": format!("namespace '{name}' deleted"),
     })))
+}
+
+/// Delete everything `namespace` holds; the number of series that was.
+fn erase(state: &AppState, namespace: &str) -> Result<u64, ServerError> {
+    let prefix = format!("{namespace}/");
+    for detector in state.db.detectors()? {
+        if detector.declaration.name.starts_with(&prefix) {
+            state.db.drop_detector(&detector.declaration.name)?;
+        }
+    }
+    if let Some(pipeline) = &state.pipeline {
+        use chronix::chronix_streaming::signal::SqlResult;
+        let run = |statement: &str| {
+            pipeline
+                .execute_signal_sql_scoped(statement, Some(namespace))
+                .map_err(|e| ServerError::Internal(e.to_string()))
+        };
+        if let SqlResult::Triggers(triggers) = run("SHOW TRIGGERS")? {
+            for trigger in triggers {
+                run(&format!("DROP TRIGGER {}", trigger.name))?;
+            }
+        }
+    }
+    let mut series = 0;
+    for measurement in state.db.measurement_names_in(Some(namespace)) {
+        let request = scoped_delete_request(&state.db, Some(namespace), &measurement, [], None)?;
+        let outcome = state.db.execute_delete(&request)?;
+        if !outcome.is_complete() {
+            return Err(ServerError::Internal(format!(
+                "{} segments of {measurement:?} could not be read, so namespace {namespace:?} was \
+                 not deleted; repeat the request once they can",
+                outcome.segments_skipped
+            )));
+        }
+        series += outcome.series_tombstoned;
+    }
+    Ok(series)
 }
 
 /// Request body for `PUT /api/v1/namespaces/{name}/quota`.
@@ -764,7 +916,7 @@ pub struct UpdateQuotaRequest {
 /// bounds or sets a field that was removed.
 pub async fn update_namespace_quota_handler(
     State(state): State<AppState>,
-    req_extensions: axum::http::Extensions,
+    caller: crate::namespace::Caller,
     Path(name): Path<String>,
     Json(body): Json<UpdateQuotaRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
@@ -784,7 +936,7 @@ pub async fn update_namespace_quota_handler(
 
     crate::audit::record(
         &state,
-        &crate::audit::principal_of(&req_extensions),
+        caller.principal(),
         chronix_security::audit::AuditAction::QuotaChange,
         name.clone(),
         chronix_security::audit::AuditDecision::Allow,
@@ -829,190 +981,55 @@ pub async fn get_namespace_usage_handler(
 /// same constant.
 pub use chronix_core::NAMESPACE_TAG;
 
-/// The namespace a request is confined to, or `None` when tenancy is off.
+/// Who sent an HTTP request, and whose rows it may touch.
 ///
-/// Tenancy is a deployment switch rather than always-on because a point
-/// written before it was enabled carries no tag, and a scoped read cannot see
-/// it — so the trade is stated once in the config instead of made silently
-///.
-#[must_use]
-pub fn scope<'a>(
-    state: &crate::http::AppState,
-    ns_ctx: Option<&'a NamespaceContext>,
-) -> Option<&'a str> {
-    if state.config.server.multi_tenancy {
-        Some(ns_ctx.map_or(DEFAULT_NAMESPACE, |ctx| ctx.namespace.as_str()))
-    } else {
-        None
-    }
+/// Handlers take this as an argument, so none of them works the namespace out
+/// for itself.
+#[derive(Debug, Clone, Default)]
+pub struct Caller {
+    /// The namespace the request is confined to, or `None` when tenancy is
+    /// off. Tenancy is a deployment switch because a point written before it
+    /// was enabled carries no tag, and a confined read cannot see it.
+    pub scope: Option<String>,
+    /// The credential, when authentication is on.
+    pub credential: Option<AuthContext>,
 }
 
-/// Namespace for a gRPC or Flight request, from its `x-namespace` metadata.
-///
-/// gRPC has no equivalent of the HTTP middleware chain, so the header is read
-/// where the request is served. An absent or unparsable value is `"default"`,
-/// which matches the HTTP path.
-#[must_use]
-pub fn from_metadata(metadata: &tonic::metadata::MetadataMap) -> String {
-    metadata
-        .get(METADATA_KEY)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_NAMESPACE)
-        .to_string()
-}
-
-/// Namespace scope for a gRPC or Flight request, or `None` when tenancy is
-/// off. The gRPC counterpart of [`scope`].
-#[must_use]
-pub fn scope_from_metadata(
-    multi_tenancy: bool,
-    metadata: &tonic::metadata::MetadataMap,
-) -> Option<String> {
-    multi_tenancy.then(|| from_metadata(metadata))
-}
-
-/// Namespace scope for a gRPC or Flight request, checked against the
-/// credential the request authenticated with. Prefer this to
-/// [`scope_from_metadata`], which trusts the namespace the client names.
-///
-/// # Errors
-///
-/// Returns `PermissionDenied` when the credential is confined to a set of
-/// namespaces that does not include the requested one.
-pub fn scope_from_request<T>(
-    multi_tenancy: bool,
-    request: &tonic::Request<T>,
-) -> Result<Option<String>, tonic::Status> {
-    let Some(namespace) = scope_from_metadata(multi_tenancy, request.metadata()) else {
-        return Ok(None);
-    };
-    if let Some(ctx) = request
-        .extensions()
-        .get::<chronix_security::auth::AuthContext>()
-        && !ctx.allows_namespace(&namespace)
-    {
-        tracing::warn!(
-            principal = %ctx.principal,
-            %namespace,
-            "principal is not authorised for this namespace"
-        );
-        metrics::counter!("chronix_namespace_denied_total").increment(1);
-        return Err(tonic::Status::permission_denied(format!(
-            "credential is not authorised for namespace: {namespace}"
-        )));
-    }
-    Ok(Some(namespace))
-}
-
-/// The gRPC and Flight SQL counterpart of the HTTP namespace gate.
-///
-/// **Every RPC that touches data calls this**, naming the action it performs,
-/// for the same reason every ingestion surface calls one write function: a
-/// check each RPC has to remember is a check most of them forget. All of
-/// them did. [`scope_from_request`] checked the credential's namespace
-/// binding and stopped there, so Cedar — which lives in an axum middleware —
-/// was never consulted on these two surfaces at all: a policy that denied a
-/// principal `Read` on a namespace was enforced on HTTP and bypassed by
-/// pointing any Flight SQL client at the same server.
-///
-/// Authorization is *not* optional per surface. It is optional per
-/// deployment, and the deployment says so by configuring a policy directory.
-///
-/// # Errors
-///
-/// `PermissionDenied` when the credential is not bound to the namespace, or
-/// when a configured policy denies `action` on it.
-pub fn authorize_request<T>(
-    multi_tenancy: bool,
-    authz: Option<&chronix_security::authz::AuthzEngine>,
-    audit: Option<&chronix_security::audit::AuditLogger>,
-    limiter: &crate::rate_limit::NamespaceRateLimiter,
-    action: chronix_security::authz::ChronixAction,
-    request: &tonic::Request<T>,
-) -> Result<Option<String>, tonic::Status> {
-    debug_assert!(
-        !action.is_administrative(),
-        "{action} applies to the system; these surfaces carry data actions"
-    );
-    let scope = scope_from_request(multi_tenancy, request)?;
-    authorize_policy(authz, audit, action, request, scope.as_deref())?;
-
-    // The request-rate quota, after the policy as on HTTP so a refused
-    // request spends no token. These surfaces never consulted it: a tenant
-    // limited to one request a second on HTTP was unlimited on gRPC and
-    // Flight SQL.
-    let namespace = scope.as_deref().unwrap_or(DEFAULT_NAMESPACE);
-    if let Err(wait) = limiter.check_wait(namespace) {
-        metrics::counter!("chronix_rate_limited_total", "namespace" => namespace.to_string())
-            .increment(1);
-        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
-        let mut status = tonic::Status::resource_exhausted(format!(
-            "namespace {namespace:?} is over its request rate; retry after {} ms",
-            ms
-        ));
-        crate::error::pushback(&mut status, ms);
-        return Err(status);
-    }
-    Ok(scope)
-}
-
-/// The Cedar half of [`authorize_request`].
-fn authorize_policy<T>(
-    authz: Option<&chronix_security::authz::AuthzEngine>,
-    audit: Option<&chronix_security::audit::AuditLogger>,
-    action: chronix_security::authz::ChronixAction,
-    request: &tonic::Request<T>,
-    scope: Option<&str>,
-) -> Result<(), tonic::Status> {
-    let Some(engine) = authz else {
-        return Ok(());
-    };
-    let Some(ctx) = request
-        .extensions()
-        .get::<chronix_security::auth::AuthContext>()
-    else {
-        // No credential, and a policy engine cannot decide about nobody.
-        // Authentication being off is the operator's decision; it is checked
-        // where it is made, not re-litigated per RPC.
-        return Ok(());
-    };
-
-    // A single-tenant deployment still has a namespace to name: `default` is
-    // the one every point is written under. Scoping is off, authorization is
-    // not — a policy naming `Chronix::Namespace::"default"` governs it.
-    let namespace = scope.unwrap_or(DEFAULT_NAMESPACE).to_string();
-    let resource = chronix_security::authz::ChronixNamespace::new(&namespace);
-    if engine
-        .authorize_namespace(&ctx.principal(), action, &resource)
-        .is_denied()
-    {
-        tracing::warn!(
-            principal = %ctx.principal,
-            %namespace,
-            %action,
-            "namespace access denied by policy"
-        );
-        // Recorded here as it is on HTTP. A trail that holds a refused
-        // request on one protocol and not another is a trail that answers
-        // "was this attempted?" with "depends which port".
-        if let Some(logger) = audit {
-            logger.log(
-                chronix_security::audit::AuditEvent::new(
-                    &ctx.principal,
-                    audit_action_for(action),
-                    namespace.clone(),
-                    chronix_security::audit::AuditDecision::Deny,
-                )
-                .with_metadata("reason", "denied by policy"),
-            );
+impl Caller {
+    /// The caller, from what the layers attached to the request.
+    #[must_use]
+    pub fn of(state: &crate::http::SharedState, extensions: &axum::http::Extensions) -> Self {
+        let namespace = extensions
+            .get::<NamespaceContext>()
+            .map_or(DEFAULT_NAMESPACE, |ctx| &ctx.namespace);
+        Self {
+            scope: state
+                .config
+                .server
+                .multi_tenancy
+                .then(|| namespace.to_owned()),
+            credential: extensions.get::<AuthContext>().cloned(),
         }
-        metrics::counter!("chronix_authz_denied_total").increment(1);
-        return Err(tonic::Status::permission_denied(format!(
-            "access denied: {action} on namespace {namespace}"
-        )));
     }
-    Ok(())
+
+    /// The name the audit trail records.
+    #[must_use]
+    pub fn principal(&self) -> &str {
+        self.credential
+            .as_ref()
+            .map_or("anonymous", |ctx| &ctx.principal)
+    }
+}
+
+impl axum::extract::FromRequestParts<AppState> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self::of(state, &parts.extensions))
+    }
 }
 
 /// gRPC / Flight metadata key carrying the namespace.

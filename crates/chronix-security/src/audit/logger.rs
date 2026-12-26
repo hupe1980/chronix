@@ -152,9 +152,7 @@ impl AuditSink for MemorySink {
             q.pop_front();
             let dropped = self.dropped_count.fetch_add(1, Ordering::Relaxed) + 1;
             counter!("chronix_audit_memory_sink_dropped_total").increment(1);
-            // Warn at 1, 10, 100, 1000, then every 1000 drops to avoid
-            // large silent gaps (the old `is_power_of_two()` pattern had a
-            // 64K-event gap between the 65 536 and 131 072 warnings).
+            // Warn at 1, 10, 100, 1000, then every 1000 drops.
             if dropped == 1 || dropped == 10 || dropped == 100 || dropped.is_multiple_of(1000) {
                 warn!(
                     dropped,
@@ -411,6 +409,12 @@ pub struct AuditLogger {
     /// Optional HMAC key for tamper-resistant hash chain.
     /// When set, `seal_with_key` is used instead of plain SHA-256.
     hmac_key: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for AuditLogger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLogger").finish_non_exhaustive()
+    }
 }
 
 impl AuditLogger {
@@ -751,6 +755,12 @@ mod tests {
             events.len(),
             THREADS * PER_THREAD,
             "every event must reach the file"
+        );
+        let ids: std::collections::BTreeSet<u64> = events.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids.len(),
+            events.len(),
+            "every event has a number of its own"
         );
         crate::audit::model::verify_hash_chain(&events).expect(
             "a log written by concurrent callers must verify; a chain that does \

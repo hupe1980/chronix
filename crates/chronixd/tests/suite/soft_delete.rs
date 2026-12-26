@@ -1,13 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may unwrap
 //! Dropping a measurement is undoable — when the operator asked for that.
 //!
-//! `soft_delete_ttl` and `restore_measurement` were both in the engine, both
-//! tested, and reachable only from the embedded API: `chronixd` had no config
-//! key for the first and no route for the second, so the server's most
-//! destructive single call had no undo even though the engine implemented
-//! one. That is the shape a whole audit pass was once spent on — a control
-//! that is correct, tested, and never reached on the path a request takes.
-//!
 //! These drive the real router, because "the endpoint exists" and "the drop
 //! is actually reversible" are different claims.
 
@@ -25,7 +18,7 @@ use chronixd::http::{AppState, SharedState};
 use chronixd::server::build_router;
 
 /// A server holding one measurement, with the given soft-delete grace period.
-async fn server(soft_delete_ttl: Option<Duration>) -> (String, TempDir) {
+pub async fn server(soft_delete_ttl: Option<Duration>) -> (String, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     let cfg = ChronixConfigBuilder::default()
         .data_dir(tmp.path().to_path_buf())
@@ -57,9 +50,6 @@ async fn server(soft_delete_ttl: Option<Duration>) -> (String, TempDir) {
         sql_contexts,
         auth_state: None,
         namespace_registry: std::sync::Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: None,
         audit_logger: None,
         config: ServerConfig::default(),
@@ -87,7 +77,7 @@ async fn server(soft_delete_ttl: Option<Duration>) -> (String, TempDir) {
     (format!("http://{addr}"), tmp)
 }
 
-fn client() -> reqwest::Client {
+pub fn client() -> reqwest::Client {
     chronixd::tls::ensure_crypto_provider();
     reqwest::Client::new()
 }

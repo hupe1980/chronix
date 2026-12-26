@@ -1,21 +1,8 @@
-//! Per-block validity bitmaps (`.csx` v2, D-NULL).
+//! Validity bitmaps: which rows of a block have a value.
 //!
-//! Before v2 an absent field was encoded as a type-specific sentinel — `0`,
-//! `""` or `false` — and only an aggregate `null_count` survived in the block
-//! statistics. A stored zero and an absent field were therefore
-//! indistinguishable at read time, so `IS NULL` never matched, `= 0` matched
-//! rows that had no value at all, and `AVG`/`MIN`/`COUNT` silently folded
-//! sentinels into their results.
-//!
-//! v2 stores an Arrow-compatible validity bitmap next to each column block:
-//! LSB-first packed bits, one per row, **set = the row holds a real value**.
-//! Blocks with no nulls store no bitmap at all (`validity_length == 0`), so
-//! dense time-series data — the common case — pays nothing.
-//!
-//! The bitmap is written uncompressed and unencrypted. It leaks only *which*
-//! rows have values, never what they are, and keeping it outside the
-//! compressed/encrypted payload lets the reader build an Arrow `NullBuffer`
-//! with a single copy.
+//! The bitmap is Arrow's own: one bit for each row, least significant first,
+//! set where there is a value. A block without nulls — the common case —
+//! stores none.
 
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 
@@ -25,69 +12,22 @@ pub const fn bitmap_len(len: usize) -> usize {
     len.div_ceil(8)
 }
 
-/// Incrementally builds a validity bitmap while a column block is encoded.
-#[derive(Debug)]
-pub struct ValidityBuilder {
-    bits: Vec<u8>,
-    len: usize,
-    nulls: usize,
+/// The bitmap to store for a column block, or `None` when it has no nulls —
+/// the common case — so that a dense block stores none.
+#[must_use]
+pub fn stored_bitmap(nulls: Option<&NullBuffer>) -> Option<Vec<u8>> {
+    let nulls = nulls.filter(|n| n.null_count() > 0)?;
+    Some(packed_bits(nulls.inner()))
 }
 
-impl ValidityBuilder {
-    /// Create a builder sized for `capacity` rows.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            bits: vec![0u8; bitmap_len(capacity)],
-            len: 0,
-            nulls: 0,
-        }
+/// Bits packed as Arrow does, starting at a byte and zero after the last.
+#[must_use]
+pub fn packed_bits(bits: &BooleanBuffer) -> Vec<u8> {
+    let mut bytes = bits.sliced().as_slice()[..bitmap_len(bits.len())].to_vec();
+    if let (Some(last), rest @ 1..) = (bytes.last_mut(), bits.len() % 8) {
+        *last &= (1 << rest) - 1;
     }
-
-    /// Record one row: `valid == true` means a real value is present.
-    pub fn push(&mut self, valid: bool) {
-        let byte = self.len / 8;
-        if byte >= self.bits.len() {
-            self.bits.resize(byte + 1, 0);
-        }
-        if valid {
-            self.bits[byte] |= 1u8 << (self.len % 8);
-        } else {
-            self.nulls += 1;
-        }
-        self.len += 1;
-    }
-
-    /// Number of rows recorded so far.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether no rows have been recorded.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Number of null rows recorded so far.
-    #[must_use]
-    pub fn null_count(&self) -> usize {
-        self.nulls
-    }
-
-    /// Finish the bitmap.
-    ///
-    /// Returns `None` when every row was valid — the overwhelmingly common
-    /// case for time-series columns — so that dense blocks store no bitmap.
-    #[must_use]
-    pub fn finish(mut self) -> Option<Vec<u8>> {
-        if self.nulls == 0 {
-            return None;
-        }
-        self.bits.truncate(bitmap_len(self.len));
-        Some(self.bits)
-    }
+    bytes
 }
 
 /// Rebuild an Arrow [`NullBuffer`] from a stored bitmap.
@@ -114,63 +54,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_block_stores_no_bitmap() {
-        let mut b = ValidityBuilder::with_capacity(100);
-        for _ in 0..100 {
-            b.push(true);
-        }
-        assert_eq!(b.null_count(), 0);
-        assert!(b.finish().is_none());
+    fn a_dense_block_stores_no_bitmap() {
+        assert!(stored_bitmap(None).is_none());
+        assert!(stored_bitmap(Some(&NullBuffer::new_valid(100))).is_none());
     }
 
+    /// A row group is a slice, so its bitmap may start in the middle of a byte.
     #[test]
-    fn roundtrips_sparse_pattern() {
+    fn a_sliced_pattern_round_trips() {
         let pattern: Vec<bool> = (0..137).map(|i| i % 3 != 0).collect();
-        let mut b = ValidityBuilder::with_capacity(pattern.len());
-        for &v in &pattern {
-            b.push(v);
-        }
-        let expected_nulls = pattern.iter().filter(|v| !**v).count();
-        assert_eq!(b.null_count(), expected_nulls);
-
-        let bytes = b.finish().expect("has nulls");
-        assert_eq!(bytes.len(), bitmap_len(pattern.len()));
-
-        let nulls = null_buffer_from_bytes(&bytes, pattern.len()).expect("has nulls");
-        assert_eq!(nulls.null_count(), expected_nulls);
-        for (i, &want) in pattern.iter().enumerate() {
-            assert_eq!(nulls.is_valid(i), want, "row {i}");
+        let all = NullBuffer::from(pattern.clone());
+        for (offset, len) in [(0, 137), (8, 129), (5, 64), (131, 6), (1, 136)] {
+            let bytes = stored_bitmap(Some(&all.slice(offset, len))).unwrap();
+            assert_eq!(bytes.len(), bitmap_len(len));
+            let nulls = null_buffer_from_bytes(&bytes, len).unwrap();
+            assert!(
+                nulls
+                    .iter()
+                    .eq(pattern[offset..offset + len].iter().copied())
+            );
+            if !len.is_multiple_of(8) {
+                assert_eq!(bytes[len / 8] >> (len % 8), 0, "bits past the last row");
+            }
         }
     }
 
     #[test]
-    fn all_null_block() {
-        let mut b = ValidityBuilder::with_capacity(9);
-        for _ in 0..9 {
-            b.push(false);
-        }
-        let bytes = b.finish().expect("has nulls");
-        let nulls = null_buffer_from_bytes(&bytes, 9).expect("has nulls");
-        assert_eq!(nulls.null_count(), 9);
-    }
-
-    #[test]
-    fn truncated_bitmap_is_rejected() {
+    fn a_short_bitmap_is_refused() {
         assert!(null_buffer_from_bytes(&[0xFF], 100).is_none());
         assert!(null_buffer_from_bytes(&[], 0).is_none());
-    }
-
-    #[test]
-    fn all_valid_bitmap_yields_no_null_buffer() {
-        // A bitmap that happens to mark everything valid needs no NullBuffer.
         assert!(null_buffer_from_bytes(&[0xFF], 8).is_none());
-    }
-
-    #[test]
-    fn bitmap_len_rounds_up() {
-        assert_eq!(bitmap_len(0), 0);
-        assert_eq!(bitmap_len(1), 1);
-        assert_eq!(bitmap_len(8), 1);
-        assert_eq!(bitmap_len(9), 2);
     }
 }

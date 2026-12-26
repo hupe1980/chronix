@@ -1,7 +1,7 @@
 //! `chronixd inspect <DIR>`: what a data directory holds, without opening it.
 //!
 //! The report leads with what decides the next step — is it in use, was it
-//! closed cleanly, which format generation — then the contents, then a `next`
+//! closed cleanly, which format version — then the contents, then a `next`
 //! line when something needs doing. Human output stays within 80 columns for
 //! measurement names up to 24 characters; `--json` prints the facade's
 //! [`Inspection`] as one document.
@@ -96,7 +96,7 @@ pub fn render(r: &Inspection, budget_from_config: bool, now_ns: i64) -> String {
         );
         return out;
     }
-    let generation = r
+    let version = r
         .formats
         .iter()
         .map(|f| f.supported)
@@ -111,12 +111,12 @@ pub fn render(r: &Inspection, budget_from_config: bool, now_ns: i64) -> String {
         DirState::NotClosedCleanly { .. } => "not closed cleanly",
         _ => "state unknown",
     };
-    let gen_note = if readable {
-        format!("generation {generation}")
+    let format_note = if readable {
+        format!("format {version}")
     } else {
-        "another format generation".to_owned()
+        "another format version".to_owned()
     };
-    let _ = writeln!(out, "{}  {state} · {gen_note}", r.path);
+    let _ = writeln!(out, "{}  {state} · {format_note}", r.path);
     out.push('\n');
 
     // ── Who holds it ─────────────────────────────────────────────────────
@@ -270,9 +270,9 @@ pub fn render(r: &Inspection, budget_from_config: bool, now_ns: i64) -> String {
 fn next_steps(r: &Inspection) -> Vec<String> {
     let mut out = Vec::new();
     let has = |k: ProblemKind| r.problems.iter().any(|p| p.kind == k);
-    if has(ProblemKind::ForeignGeneration) {
+    if has(ProblemKind::ForeignFormat) {
         out.push(
-            "a file is from another format generation: open the directory with the \
+            "a file is in another format version: open the directory with the \
              chronix that wrote it, export, and re-ingest"
                 .to_owned(),
         );

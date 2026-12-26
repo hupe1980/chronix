@@ -22,168 +22,172 @@ use crate::connector::ConnectorManager;
 
 // ── Write deduplication cache ──────────────────────────────────────────
 
-/// TTL cache for write idempotency keys.
+/// The keys of writes that must not happen twice: `Idempotency-Key` over
+/// HTTP, `dedup_key` over gRPC.
 ///
-/// Maps `Idempotency-Key` header values (full strings) to the time
-/// they were first seen.  Duplicate writes within the dedup window are
-/// rejected with HTTP 409.
-///
-/// Uses the full key string instead of a hash to prevent silent write
-/// rejection on hash collision.
-///
-/// Eviction is O(1) amortized — a `VecDeque` tracks insertion order
-/// so the oldest entries can be drained from the front without sorting.
+/// A key belongs to the namespace that sent it. Tenants choose their keys
+/// independently, and `batch-1` from one says nothing about `batch-1` from
+/// another. Cloning shares the keys.
 #[derive(Debug, Clone)]
 pub struct WriteDedupCache {
-    /// Insertion-ordered map + deque for O(1) eviction.
     inner: Arc<parking_lot::Mutex<DedupInner>>,
-    /// Time window for dedup (keys older than this are evicted).
+    /// How long a key is remembered.
     window: std::time::Duration,
-    /// Maximum number of entries before oldest-quarter eviction.
+    /// How many are; the oldest go first.
     max_entries: usize,
 }
 
-/// A claimed idempotency key, released on drop unless committed.
-///
-/// The guard exists so that *every* early return from a write handler —
-/// including the `?` on a database error — releases the key. A handler that
-/// had to remember to release it is a handler that will forget on the path
-/// that matters, which is the failing one.
+type DedupKey = (Option<String>, String);
+
+#[derive(Debug, Default)]
+struct DedupInner {
+    keys: std::collections::HashMap<DedupKey, DedupEntry>,
+    /// The claims by age. An entry whose instant is not its key's is stale.
+    order: std::collections::VecDeque<(DedupKey, std::time::Instant)>,
+}
+
 #[derive(Debug)]
-pub struct WriteClaim<'a> {
-    cache: &'a WriteDedupCache,
-    key: String,
+struct DedupEntry {
+    since: std::time::Instant,
+    written: bool,
+}
+
+/// What [`WriteDedupCache::claim`] found.
+#[derive(Debug)]
+pub enum Claim {
+    /// The key is new, and this write's.
+    New(WriteClaim),
+    /// A write with this key is under way.
+    InFlight,
+    /// A write with this key has succeeded.
+    Written,
+}
+
+/// A claimed key, released on drop unless committed, so that every early
+/// return from a write path leaves the client free to retry.
+#[derive(Debug)]
+pub struct WriteClaim {
+    cache: WriteDedupCache,
+    key: DedupKey,
+    since: std::time::Instant,
     committed: bool,
 }
 
-impl WriteClaim<'_> {
-    /// The write succeeded: keep the key for the dedup window.
+impl WriteClaim {
+    /// The key as the client sent it.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key.1
+    }
+
+    /// The write succeeded: remember the key.
     pub fn commit(mut self) {
         self.committed = true;
-    }
-}
-
-impl Drop for WriteClaim<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.cache.release(&self.key);
+        if let Some(entry) = self.cache.inner.lock().keys.get_mut(&self.key)
+            && entry.since == self.since
+        {
+            entry.written = true;
         }
     }
 }
 
-/// Internal state for [`WriteDedupCache`].
-#[derive(Debug)]
-struct DedupInner {
-    /// Full idempotency key strings → insertion instant.
-    map: std::collections::HashMap<String, std::time::Instant>,
-    /// Insertion-ordered queue for O(1) oldest-first eviction.
-    order: std::collections::VecDeque<(String, std::time::Instant)>,
+impl Drop for WriteClaim {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut inner = self.cache.inner.lock();
+        // Not if the claim expired and another write has taken the key.
+        if inner
+            .keys
+            .get(&self.key)
+            .is_some_and(|entry| entry.since == self.since)
+        {
+            inner.keys.remove(&self.key);
+        }
+    }
 }
 
 impl WriteDedupCache {
-    /// Create a new dedup cache.  Returns `None` when the window is zero
-    /// (disabled).
+    /// Create a cache, or `None` when the window is zero.
     #[must_use]
     pub fn new(window_secs: u64, max_entries: usize) -> Option<Self> {
-        if window_secs == 0 {
-            return None;
-        }
-        Some(Self {
-            inner: Arc::new(parking_lot::Mutex::new(DedupInner {
-                map: std::collections::HashMap::new(),
-                order: std::collections::VecDeque::new(),
-            })),
+        (window_secs > 0).then(|| Self {
+            inner: Arc::default(),
             window: std::time::Duration::from_secs(window_secs),
-            max_entries,
+            max_entries: max_entries.max(1),
         })
     }
 
-    /// Claim `key` for a write that has not happened yet.
-    ///
-    /// Returns `None` when the key is already claimed or committed — the
-    /// caller answers `409`. Otherwise returns a guard that **releases the
-    /// key again unless `WriteClaim::commit` is called**, because an
-    /// idempotency key is a promise about a write that *succeeded*: keeping
-    /// one for a failed write turns the client's retry into a `409` and the
-    /// data is stored never.
-    ///
-    /// The claim is taken before the write so that two concurrent requests
-    /// with the same key resolve to one — check and insert are a single
-    /// critical section.
-    pub fn claim<'a>(&'a self, key: &str) -> Option<WriteClaim<'a>> {
-        if self.check_duplicate(key) {
-            return None;
-        }
-        Some(WriteClaim {
-            cache: self,
-            key: key.to_string(),
-            committed: false,
-        })
-    }
-
-    /// Forget a key, so a retry may claim it again.
-    fn release(&self, key: &str) {
-        let mut inner = self.inner.lock();
-        inner.map.remove(key);
-        inner.order.retain(|(k, _)| k != key);
-    }
-
-    fn check_duplicate(&self, key: &str) -> bool {
+    /// Claim `key` for a write that has not happened yet. Of two concurrent
+    /// claims on one key, one succeeds.
+    #[must_use]
+    pub fn claim(&self, namespace: Option<&str>, key: &str) -> Claim {
         let now = std::time::Instant::now();
+        let key = (namespace.map(str::to_owned), key.to_owned());
         let mut inner = self.inner.lock();
+        let DedupInner { keys, order } = &mut *inner;
 
-        // Drain expired entries from the front of the deque (O(1)
-        // amortized).  Entries are in insertion order, so the front is
-        // always the oldest.
-        let cutoff = now.checked_sub(self.window).unwrap_or(now);
-        while let Some((front_key, front_ts)) = inner.order.front() {
-            if *front_ts > cutoff {
-                break; // everything remaining is newer
+        // Expired, stale, or one too many.
+        while let Some((oldest, since)) = order.front() {
+            let current = keys.get(oldest).is_some_and(|entry| entry.since == *since);
+            let expired = now.duration_since(*since) >= self.window;
+            if current && !expired && keys.len() < self.max_entries {
+                break;
             }
-            let front_key = front_key.clone();
-            let front_ts = *front_ts;
-            inner.order.pop_front();
-            // Remove from map only if the timestamp matches (handles
-            // re-inserts of the same key with a newer timestamp).
-            if let Some(&map_ts) = inner.map.get(&front_key)
-                && map_ts == front_ts
-            {
-                inner.map.remove(&front_key);
+            if current {
+                keys.remove(oldest);
             }
+            order.pop_front();
         }
 
-        // If still over capacity, evict oldest quarter from the front.
-        if inner.map.len() > self.max_entries {
-            let to_evict = inner.map.len() / 4;
-            let mut evicted = 0;
-            while evicted < to_evict {
-                if let Some((front_key, front_ts)) = inner.order.pop_front() {
-                    if let Some(&map_ts) = inner.map.get(&front_key)
-                        && map_ts == front_ts
-                    {
-                        inner.map.remove(&front_key);
-                        evicted += 1;
-                        continue;
-                    }
-                    // Stale deque entry — skip without counting.
-                } else {
-                    break;
-                }
+        match keys.get(&key) {
+            Some(entry) if entry.written => Claim::Written,
+            Some(_) => Claim::InFlight,
+            None => {
+                keys.insert(
+                    key.clone(),
+                    DedupEntry {
+                        since: now,
+                        written: false,
+                    },
+                );
+                order.push_back((key.clone(), now));
+                Claim::New(WriteClaim {
+                    cache: self.clone(),
+                    key,
+                    since: now,
+                    committed: false,
+                })
             }
         }
+    }
 
-        // Check if key exists and is within the window.
-        if let Some(&ts) = inner.map.get(key)
-            && now.duration_since(ts) < self.window
-        {
-            return true; // duplicate
-        }
-        // Expired — re-insert below.  Stale deque entry cleaned
-        // up lazily on next eviction pass.
-
-        inner.map.insert(key.to_string(), now);
-        inner.order.push_back((key.to_string(), now));
-        false
+    /// The claim a request's `Idempotency-Key` makes, if it sends one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Conflict`](crate::error::ServerError::Conflict)
+    /// for a key already used.
+    pub fn claim_header(
+        this: Option<&Self>,
+        namespace: Option<&str>,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<WriteClaim>, crate::error::ServerError> {
+        use crate::error::ServerError;
+        let (Some(cache), Some(key)) = (this, headers.get("idempotency-key")) else {
+            return Ok(None);
+        };
+        let key = key
+            .to_str()
+            .map_err(|_| ServerError::BadRequest("Idempotency-Key is not valid UTF-8".into()))?;
+        let refusal = match cache.claim(namespace, key) {
+            Claim::New(claim) => return Ok(Some(claim)),
+            Claim::Written => "duplicate write: a write with this Idempotency-Key succeeded",
+            Claim::InFlight => "a write with this Idempotency-Key is still in progress",
+        };
+        metrics::counter!("chronix_write_dedup_rejected_total").increment(1);
+        Err(ServerError::Conflict(refusal.into()))
     }
 }
 
@@ -244,8 +248,6 @@ pub struct SharedState {
     /// gate. An `Option` that is never `None` where it matters is a second
     /// configuration nobody runs, and the fixtures were exercising it.
     pub namespace_registry: Arc<chronix_security::tenant::NamespaceRegistry>,
-    /// Model catalog for analytics model management.
-    pub model_catalog: Arc<parking_lot::RwLock<chronix::chronix_analytics::forecast::ModelCatalog>>,
     /// SQL plan cache, keyed by (namespace, SQL) to
     /// prevent cross-tenant plan leakage.  Each entry carries an insertion
     /// `Instant` for TTL-based expiry and a last-access `Instant` for LRU
@@ -302,9 +304,6 @@ impl SharedState {
             connector_manager: None,
             auth_state: None,
             namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-            model_catalog: Arc::new(parking_lot::RwLock::new(
-                chronix::chronix_analytics::forecast::ModelCatalog::new(),
-            )),
             sql_plan_cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
             write_timeout: std::time::Duration::from_secs(config.server.write_timeout_secs),
             authz_engine: None,
@@ -320,6 +319,28 @@ impl SharedState {
             query_slots,
             config,
         })
+    }
+
+    /// The gate every request passes.
+    #[must_use]
+    pub fn gate(&self) -> crate::namespace::Gate {
+        crate::namespace::Gate {
+            multi_tenancy: self.config.server.multi_tenancy,
+            registry: Arc::clone(&self.namespace_registry),
+            authz: self.authz_engine.clone(),
+            audit: self.audit_logger.clone(),
+            requests: self.namespace_rate_limiter.clone(),
+        }
+    }
+
+    /// The bounds a SQL or scan query runs under.
+    #[must_use]
+    pub fn query_limits(&self) -> crate::query_slots::QueryLimits {
+        crate::query_slots::QueryLimits {
+            slots: self.query_slots.clone(),
+            timeout: std::time::Duration::from_secs(self.config.server.sql_query_timeout_secs),
+            max_rows: self.config.server.sql_max_rows,
+        }
     }
 
     /// SQL session context scoped to `namespace`.
@@ -389,6 +410,7 @@ pub struct MeasurementInfo {
 /// the first meter reading decide how many fractional digits a settlement
 /// register keeps is a coin toss. Declaring it makes that a decision.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeclareFieldRequest {
     /// Field (column) name.
     pub name: String,
@@ -499,69 +521,74 @@ mod tests {
         assert_eq!(info.columns[3].role, "field");
     }
 
-    // ── WriteDedupCache tests (: O(1) amortized eviction) ───────
-
-    #[test]
-    fn dedup_cache_detects_duplicate() {
-        let cache = WriteDedupCache::new(60, 100).unwrap();
-        let claim = cache.claim("key-1").expect("first claim");
-        assert!(cache.claim("key-1").is_none(), "concurrent duplicate");
-        claim.commit();
-        assert!(cache.claim("key-1").is_none(), "committed duplicate");
+    fn claim(cache: &WriteDedupCache, key: &str) -> WriteClaim {
+        match cache.claim(None, key) {
+            Claim::New(claim) => claim,
+            other => panic!("{key}: {other:?}"),
+        }
     }
 
-    /// A write that fails must not poison its idempotency key: the key is
-    /// recorded only once the write succeeds, so the client's retry works.
+    #[test]
+    fn a_key_is_in_flight_and_then_written() {
+        let cache = WriteDedupCache::new(60, 100).unwrap();
+        let first = claim(&cache, "key-1");
+        // A clone is the same cache: HTTP and gRPC hold one each.
+        let other = cache.clone();
+        assert!(matches!(other.claim(None, "key-1"), Claim::InFlight));
+        first.commit();
+        assert!(matches!(other.claim(None, "key-1"), Claim::Written));
+        assert!(WriteDedupCache::new(0, 100).is_none(), "a zero window");
+    }
+
     #[test]
     fn a_failed_write_releases_its_key() {
         let cache = WriteDedupCache::new(60, 100).unwrap();
-        {
-            let _claim = cache.claim("key-1").expect("first claim");
-            // dropped without commit — the write failed
-        }
-        let retry = cache.claim("key-1").expect("the retry must be allowed");
-        retry.commit();
-        assert!(
-            cache.claim("key-1").is_none(),
-            "and once it succeeds, it deduplicates"
-        );
+        drop(claim(&cache, "key-1"));
+        claim(&cache, "key-1").commit();
+        assert!(matches!(cache.claim(None, "key-1"), Claim::Written));
+    }
+
+    /// Tenants choose keys independently: one tenant's `batch-1` says nothing
+    /// about another's.
+    #[test]
+    fn a_key_belongs_to_its_namespace() {
+        let cache = WriteDedupCache::new(60, 100).unwrap();
+        let Claim::New(a) = cache.claim(Some("tenant-a"), "batch-1") else {
+            panic!("tenant-a's first write");
+        };
+        a.commit();
+        assert!(matches!(
+            cache.claim(Some("tenant-b"), "batch-1"),
+            Claim::New(_)
+        ));
+        assert!(matches!(
+            cache.claim(Some("tenant-a"), "batch-1"),
+            Claim::Written
+        ));
     }
 
     #[test]
-    fn dedup_cache_disabled_when_zero_window() {
-        assert!(WriteDedupCache::new(0, 100).is_none());
-    }
-
-    #[test]
-    fn dedup_cache_evicts_over_capacity() {
+    fn the_oldest_key_goes_when_the_cache_is_full() {
         let cache = WriteDedupCache::new(3600, 4).unwrap();
-        // Fill to capacity
         for i in 0..5 {
-            assert!(!cache.check_duplicate(&format!("k{i}")));
+            claim(&cache, &format!("k{i}")).commit();
         }
-        // After capacity exceeded, oldest quarter (1 entry) should be evicted.
-        // The cache should still function correctly.
-        let inner = cache.inner.lock();
-        assert!(inner.map.len() <= 5); // at most 5 (eviction removes oldest quarter)
+        assert_eq!(cache.inner.lock().keys.len(), 4);
+        assert!(matches!(cache.claim(None, "k4"), Claim::Written));
+        assert!(matches!(cache.claim(None, "k0"), Claim::New(_)));
     }
 
+    /// A claim that outlived the window must not release the key of the write
+    /// that has taken it since.
     #[test]
-    fn dedup_cache_reinsert_after_expiry_works() {
-        // Use a very short window to test expiry.
+    fn an_expired_claim_leaves_its_successor_alone() {
         let cache = WriteDedupCache::new(1, 100).unwrap();
-        assert!(!cache.check_duplicate("key-1")); // first insert
-        assert!(cache.check_duplicate("key-1")); // duplicate within window
-        // Sleep past the window
+        let stale = claim(&cache, "key-1");
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        // Should no longer be a duplicate — expired.
-        assert!(!cache.check_duplicate("key-1"));
-    }
-
-    #[test]
-    fn dedup_cache_clone_shares_state() {
-        let a = WriteDedupCache::new(60, 100).unwrap();
-        let b = a.clone();
-        assert!(!a.check_duplicate("shared"));
-        assert!(b.check_duplicate("shared")); // sees insert from `a`
+        let fresh = claim(&cache, "key-1");
+        drop(stale);
+        assert!(matches!(cache.claim(None, "key-1"), Claim::InFlight));
+        fresh.commit();
+        assert!(matches!(cache.claim(None, "key-1"), Claim::Written));
     }
 }

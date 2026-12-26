@@ -154,37 +154,6 @@ impl CpuEngine {
     pub fn num_threads(&self) -> usize {
         self.pool.as_ref().map_or(1, |p| p.current_num_threads())
     }
-
-    /// Compute z-scores for a batch of values.
-    ///
-    /// Uses sample variance (Bessel's correction, n − 1); all arithmetic in
-    /// `f64`. A constant series (zero standard deviation) yields all-zero
-    /// z-scores.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ComputeError::InsufficientData`] if `values` has fewer than
-    /// 2 elements.
-    pub fn batch_z_score(&self, values: &[f64]) -> Result<Vec<f64>, ComputeError> {
-        if values.len() < 2 {
-            return Err(ComputeError::InsufficientData {
-                min: 2,
-                got: values.len(),
-            });
-        }
-
-        let n = values.len() as f64;
-        let mean: f64 = values.iter().sum::<f64>() / n;
-        // Sample variance (Bessel's correction) for consistency across detectors.
-        let variance: f64 = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        let std_dev = variance.sqrt();
-
-        if std_dev == 0.0 {
-            return Ok(vec![0.0; values.len()]);
-        }
-
-        Ok(values.iter().map(|&v| (v - mean) / std_dev).collect())
-    }
 }
 
 impl std::fmt::Debug for CpuEngine {
@@ -514,7 +483,7 @@ fn lu_solve(a_flat: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, ComputeErro
                 max_row = row;
             }
         }
-        if max_val < 1e-14 {
+        if max_val.is_nan() || max_val < 1e-14 {
             return Err(ComputeError::SingularMatrix);
         }
         pivot.swap(col, max_row);
@@ -548,7 +517,7 @@ fn lu_solve(a_flat: &[f64], b: &[f64], n: usize) -> Result<Vec<f64>, ComputeErro
             sum -= a[pivot[i] * n + j] * x[j];
         }
         let diag = a[pivot[i] * n + i];
-        if diag.abs() < 1e-14 {
+        if diag.is_nan() || diag.abs() < 1e-14 {
             return Err(ComputeError::SingularMatrix);
         }
         x[i] = sum / diag;
@@ -589,6 +558,17 @@ mod tests {
         let x = e.batch_matrix_solve(&a, &b, 3).unwrap();
         for i in 0..3 {
             assert!((x[i] - b[i]).abs() < 1e-10);
+        }
+    }
+
+    /// `NaN` compares false with everything, so it must not pass as a pivot.
+    #[test]
+    fn matrix_solve_refuses_nan() {
+        let e = engine();
+        for at in 0..4 {
+            let mut a = vec![2.0, 1.0, 5.0, 3.0];
+            a[at] = f64::NAN;
+            assert!(e.batch_matrix_solve(&a, &[4.0, 7.0], 2).is_err(), "{at}");
         }
     }
 

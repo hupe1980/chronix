@@ -5,15 +5,15 @@ weight = 20
 aliases = ["/docs/grafana/"]
 +++
 
-Chronix integrates natively with Grafana through multiple data source types. This guide covers setup, dashboard provisioning, and best practices.
+Add Chronix as a Prometheus data source and your existing PromQL panels work. For
+SQL panels, add it as a Flight SQL data source too.
 
-## Data Source Options
+## Which data source
 
 | Data Source | Protocol | Best For |
 |-------------|----------|----------|
-| **Prometheus** | HTTP (PromQL) | Real-time metrics, alerting |
-| **Flight SQL** | gRPC (Arrow) | High-throughput analytics, large result sets |
-| **Infinity** | HTTP REST | Custom JSON queries, admin views |
+| **Prometheus** | HTTP (PromQL) | Panels and alerts; start here |
+| **Flight SQL** | gRPC (Arrow) | SQL panels, large results |
 
 ## 1. Prometheus Data Source (Recommended)
 
@@ -68,13 +68,13 @@ the same observations three times over.
 
 ### Histogram panels
 
-A native histogram is one metric, not a family, so a percentile needs no
-`rate()` over a bucket series:
+A native histogram is one metric, so a percentile needs neither `_bucket` nor
+`by (le)`:
 
 ```promql
-histogram_quantile(0.99, http_latency)    # native
-histogram_avg(http_latency)
-histogram_fraction(0, 0.25, http_latency) # share under 250 ms
+histogram_quantile(0.99, sum(rate(http_latency[5m])))
+histogram_avg(rate(http_latency[5m]))
+histogram_fraction(0, 0.25, sum(rate(http_latency[5m]))) # share under 250 ms
 ```
 
 For a **heatmap** panel, query the classic view and set *Format* to
@@ -89,17 +89,14 @@ http_latency_bucket
 ### PromQL Examples
 
 ```promql
-# CPU usage rate per host
-rate(cpu_usage{host=~"server-.*"}[5m])
+# A gauge, averaged per host
+avg by (host) (avg_over_time(cpu_usage{host=~"server-.*"}[5m]))
 
-# 95th percentile query latency
-histogram_quantile(0.95, rate(query_duration_seconds_bucket[5m]))
+# A counter, as points per second
+rate(chronix_points_written_total[5m])
 
-# Active series count
-chronix_series_count
-
-# ingestion rate
-rate(chronix_points_written_total[1m])
+# 95th percentile from a classic histogram
+histogram_quantile(0.95, sum by (le) (rate(query_duration_seconds_bucket[5m])))
 ```
 
 ### A panel says "No data"
@@ -146,11 +143,10 @@ WHERE _time > now() - INTERVAL '1 hour';
 
 ## 3. Pre-Built Dashboards
 
-Six Grafana dashboards ship in `dashboards/` and inside the binary (`chronixd --export-dashboards DIR`):
+Five Grafana dashboards ship inside the binary (`chronixd --export-dashboards DIR`):
 
 | Dashboard | File | Description |
 |-----------|------|-------------|
-| **Cluster Overview** | `cluster-overview.json` | Node health, Raft state, replication lag — for the frozen cluster tier only |
 | **Ingestion** | `ingestion.json` | Write throughput, batch sizes, WAL depth |
 | **Query Performance** | `query-performance.json` | Query and write latency percentiles, throughput, plan- and scan-cache hit ratios, segment pruning |
 | **Storage** | `storage.json` | Segment counts, compaction stats, disk usage |
@@ -177,7 +173,7 @@ empty until that feature is configured and used.
 ### Manual Import
 
 1. Navigate to **Grafana → Dashboards → Import**
-2. Upload the JSON file from `dashboards/`
+2. Upload a file that `chronixd --export-dashboards DIR` wrote
 3. Select your Chronix Prometheus data source
 4. Click **Import**
 
@@ -216,20 +212,16 @@ providers:
 
 Copy the dashboard JSON files. Each dashboard has a **Data source** selector; it starts on the default Prometheus data source, so pick the one that scrapes Chronix's `/metrics`, or open the dashboard with `?var-datasource=<uid>`:
 ```bash
-cp dashboards/*.json /var/lib/grafana/dashboards/chronix/
+chronixd --export-dashboards /var/lib/grafana/dashboards/chronix/
 ```
 
 ### Docker Compose Example
 
+Grafana in a container, reaching a `chronixd` on the host; set the data source URL to
+`http://host.docker.internal:8086`:
+
 ```yaml
 services:
-  chronix:
-    image: chronix:latest
-    ports:
-      - "8086:8086"   # HTTP + Prometheus
-      - "8087:8087"   # gRPC
-      - "8817:8817"   # Flight SQL
-
   grafana:
     image: grafana/grafana:13.3.1
     ports:
@@ -239,48 +231,24 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
     environment:
       GF_SECURITY_ADMIN_PASSWORD: admin
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # needed on Linux
 ```
 
 ## 4. Annotations
 
-Chronix supports Grafana annotations for overlaying events on time-series panels.
-
-### REST Endpoint
-
-```
-GET /api/v1/annotations?from=<start_ns>&to=<end_ns>&measurement=<name>
-```
-
-### SSE Stream
-
-For live annotations:
-
-```
-GET /api/v1/annotations/stream
-```
-
-Configure in Grafana using the **Annotations** panel settings.
+Annotations use the same data source. In **Dashboard settings → Annotations**, add a
+query on the Chronix data source with the condition to mark, for example
+`cpu_usage > 90`.
 
 ## 5. Alerting
 
-Use Grafana Alerting with the Prometheus data source:
-
-1. Create an **Alert Rule** using PromQL
-2. Set the data source to your Chronix Prometheus source
-3. Configure notification channels (Slack, PagerDuty, etc.)
-
-Example alert: *CPU usage above 90% for 5 minutes*
+Create a Grafana alert rule on the Chronix data source. For example, CPU usage
+above 90 % on average over 5 minutes:
 
 ```promql
-avg by (host) (rate(cpu_usage[5m])) > 0.90
+avg by (host) (avg_over_time(cpu_usage[5m])) > 90
 ```
 
-## 6. CDC Live Dashboard (SSE)
-
-Chronix supports Server-Sent Events for real-time change data capture:
-
-```
-GET /api/v1/cdc/stream
-```
-
-Use the Grafana **Live** feature or a streaming panel plugin to display real-time writes as they happen.
+To alert on the write itself, without Grafana, use a
+[trigger](@/explanation/streaming-and-triggers.md#triggers).

@@ -3,11 +3,8 @@
 #
 # `D` and `R` are the identifiers of DECISIONS.md and RISKS.md. Those notes are
 # internal and are not published with the crates, so nothing outside
-# `concepts/` may cite one — a `(D41)` in a doc comment renders on docs.rs as a
-# reference to a document the reader cannot open, which is the same defect as
-# the audit-scheme numbers that used to litter the tree. That direction is
-# checked by `check-docs.sh`, which runs in CI; this script checks the other
-# one, and can only run where the notes are present.
+# `concepts/` may cite one; `check-docs.sh` checks that direction in CI. This
+# script checks the other one, and can only run where the notes are present.
 #
 # Identifiers must also be unique — a number reused by a second decision
 # resolves fine and means two different things.
@@ -74,13 +71,8 @@ echo "all $(echo "$cited" | wc -l | tr -d ' ') cited D/R identifiers resolve"
 
 # ── Every claim in QUALITY.md §2 names a test, and that test must exist ──
 #
-# The table's whole premise is "a number without a test has already started
-# rotting", and nothing checked that the test it names is *there*. Two were
-# not: `header_older_version_rejected` had been renamed, and
-# `a_tiered_segment_is_readable_as_plain_parquet` has never existed — the
-# property it claims is real and is pinned by `cold_archive.rs`, but the
-# citation was fiction. A claim citing a test that does not exist is worse
-# than an uncited one, because it reads as evidence.
+# A claim citing a test that does not exist is worse than an uncited one: it
+# reads as evidence.
 #
 # Scope: the backticked identifiers in the table rows of §2, which is where
 # the citations live. An identifier resolves if it is a file stem or appears

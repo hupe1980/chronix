@@ -18,17 +18,22 @@ use chronix::{fields, tags};
 /// allocator's caching policy.
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// The most `LIVE` has been since [`peak_of`] last reset it.
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: delegates every operation to the system allocator unchanged and
 // only adds atomic bookkeeping around it.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        let now = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract; `layout` is forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` came from `System.alloc` above with this same `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -38,6 +43,14 @@ static ALLOC: Counting = Counting;
 
 fn live() -> usize {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// How far the heap grows while `work` runs.
+fn peak_of(work: impl FnOnce()) -> usize {
+    let before = live();
+    PEAK.store(before, Ordering::Relaxed);
+    work();
+    PEAK.load(Ordering::Relaxed) - before
 }
 
 /// The allocator counter is process-global and the harness is threaded, so a
@@ -176,19 +189,12 @@ fn the_resident_heap_is_reported_term_by_term() {
     let s = db.statistics();
     assert_eq!(
         s.resident_memory_bytes(),
-        s.memtable_memory_bytes
-            + s.interner_memory_bytes
-            + s.wal_buffer_bytes
-            + s.catalog_memory_bytes,
+        s.memtable_memory_bytes + s.wal_buffer_bytes + s.catalog_memory_bytes,
         "the sum must be the sum"
     );
 
     // Each term is a real measurement, not a placeholder.
     assert!(s.memtable_memory_bytes > 0, "rows are in the memtable");
-    assert!(
-        s.interner_memory_bytes > 0,
-        "the interner holds `cpu`, `host` and `h1`"
-    );
     assert!(s.wal_buffer_bytes > 0, "the WAL writer has a buffer");
 
     db.flush().unwrap();
@@ -198,4 +204,44 @@ fn the_resident_heap_is_reported_term_by_term() {
         "a flushed segment has a catalog entry"
     );
     db.close().unwrap();
+}
+
+/// A merge holds one decoded row group of each input, however long the inputs
+/// are.
+#[test]
+fn a_merge_costs_the_same_however_many_rows_it_merges() {
+    let _guard = measuring();
+    // Four inputs of `groups` row groups each.
+    let merge_peak = |groups: i64| {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ChronixConfig::builder()
+            .data_dir(dir.path())
+            .shard_duration(std::time::Duration::from_secs(1_000_000))
+            .build()
+            .unwrap();
+        let db = Chronix::open(config).unwrap();
+        let key = SeriesKey::new("power", tags! { "meter" => "m" }).unwrap();
+        let rows = groups * 65_536;
+        for input in 0..4 {
+            let points: Vec<Point> = (0..rows)
+                .map(|i| {
+                    let ts = (4 * i + input) * 1_000_000;
+                    Point::new(key.clone(), fields! { "w" => (i % 977) as f64 }, ts).unwrap()
+                })
+                .collect();
+            for chunk in points.chunks(10_000) {
+                db.insert_batch(chunk).unwrap().into_complete().unwrap();
+            }
+            drop(points);
+            db.flush().unwrap();
+        }
+        let peak = peak_of(|| assert!(db.compact().unwrap() > 0));
+        db.close().unwrap();
+        peak
+    };
+    let (short, long) = (merge_peak(1), merge_peak(4));
+    assert!(
+        long < short * 3 / 2,
+        "merging four times the rows took {long} bytes, not {short}"
+    );
 }

@@ -32,7 +32,7 @@ let config = ChronixConfig::builder()
 | `data_dir` | `PathBuf` | *required* | Root directory for all data files |
 | `shard_duration` | `Duration` | 1 hour | Time range per memtable shard |
 | `ooo_shard_tolerance` | `u32` | 2 | Number of past shards that accept out-of-order writes. Writes outside the window use `backfill()` instead |
-| `future_write_tolerance` | `Duration` | 1 h | How far ahead of the wall clock a timestamp may be, on every path including `backfill()`. The out-of-order window is anchored on the newest *admitted* write, so without this bound one point from a device with a broken clock moved the anchor into the future and every real write after it was rejected until the next restart |
+| `future_write_tolerance` | `Duration` | 1 h | How far ahead of the wall clock a timestamp may be, on every path including `backfill()`. It keeps one device with a broken clock from moving the out-of-order window into the future and shutting out everybody else |
 | `retention` | `Option<Duration>` | `None` (keep forever) | Global data retention period. The maintenance pass enforces **every** configured rule — this one, `measurement_retention`, and each rollup's own `retention_ns` — so per-measurement rules take effect whether or not a global one is set |
 | `measurement_retention` | `HashMap<String, Duration>` | empty | Per-measurement retention overrides |
 | `max_series_cardinality` | `usize` | 1,000,000 | Maximum number of unique series |
@@ -47,9 +47,10 @@ let config = ChronixConfig::builder()
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `wal.fsync_policy` | `FsyncPolicy` | `PerBatch` | `FsyncPolicy::PerWrite`, `PerBatch`, or `Periodic(Duration)` |
-| `wal.fsync_interval` | `Option<Duration>` | `None` | Periodic background fsync interval (e.g. `100ms`). Enables `start_periodic_sync()` |
 | `wal.max_file_size` | `usize` | 32 MB | Maximum WAL file size before rotation |
-| `wal.max_unflushed_wals` | `usize` | 4 | Backpressure: max WAL files before blocking writes |
+| `wal.max_unflushed_wals` | `usize` | 4 | Unflushed WAL files allowed before writes are refused until a flush |
+| `wal.compress` | `bool` | `true` | LZ4-compress records |
+| `wal.group_sync_timeout_secs` | `u64` | 30 | How long a writer waits for another's shared sync before syncing itself |
 
 ### Memory & Storage
 
@@ -57,7 +58,6 @@ let config = ChronixConfig::builder()
 |--------|------|---------|-------------|
 | `memtable_flush_threshold` | `usize` | 64 MB | Flush memtable when it exceeds this size |
 | `max_memtable_memory` | `usize` | 256 MB | Total memory budget for all memtables |
-| `segment_cache_size` | `usize` | 512 MB | LRU cache for decoded segment data |
 | `cdc_capacity` | `usize` | 65 536 | CDC events buffered for a slow subscriber. The ring (~112 bytes/event) is allocated on the first subscription, so a deployment that never reads the CDC stream pays nothing. `open_small` sets 4 096 |
 | `enable_last_value_cache` | `bool` | `false` | Enable O(1) last-value lookups |
 | `lvc_measurements` | `Option<HashSet<String>>` | `None` | Measurements to include in LVC (None = all) |
@@ -67,8 +67,8 @@ let config = ChronixConfig::builder()
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `compression` | `CompressionCodec` | `Lz4` | Block compression: `None`, `Lz4`, `Zstd` |
-| `float_encoding` | `FloatEncoding` | `Chimp` | Float encoding: `Gorilla`, `Chimp` |
+| `compression` | `CompressionCodec` | `Lz4` | Compression of text, booleans and histograms: `None`, `Lz4`, `Zstd`. Numbers have [their own codec](@/explanation/encoding.md) |
+| `zstd_level` | `i32` | 3 | Zstd level, 1–22; used only with `Zstd` |
 
 ### Compaction
 
@@ -116,9 +116,7 @@ max_concurrent_queries = 3
 data_dir = "/var/lib/chronix"
 parallelism = 4
 compression = "lz4"
-float_encoding = "chimp"
 retention_secs = 2592000
-segment_cache_size = 536870912
 maintenance_interval_secs = 30
 ooo_shard_tolerance = 2
 future_write_tolerance_secs = 3600
@@ -138,7 +136,7 @@ second default is written here.
 | `ooo_shard_tolerance` | `u32` | engine default (2) | Past shards that still accept live out-of-order writes. Anything older needs `?backfill=true` |
 | `future_write_tolerance_secs` | `u64` | engine default (1 h) | How far ahead of the wall clock a timestamp may be, on every write path including backfill |
 | `cdc_capacity` | `usize` | engine default (65 536) | Change events buffered for a slow subscriber. The ring is allocated on the first subscription, so a deployment that never reads the change stream pays nothing |
-| `wal_max_unflushed` | `usize` | engine default | Unflushed WAL files tolerated before writes are held back |
+| `wal_max_unflushed` | `usize` | engine default (4) | Unflushed WAL files allowed before writes are refused until a flush |
 | `soft_delete_ttl_secs` | `u64` | unset — drops are immediate | Grace period before a dropped measurement is hard-deleted. With it set, `DELETE /api/v1/measurements/{name}` is recoverable until the deadline passes; without it the drop is irreversible. Measured from the wall clock capped by the newest timestamp held, as retention is, so a clock jump cannot close the window early |
 | `lvc_measurements` | `[String]` | empty — all measurements | Measurements the last-value cache covers, when `enable_last_value_cache` is on |
 | `field_encryption.columns` | `{String: String}` | empty | Column name → key id. Only a **field** may be encrypted; a tag or the time column is a write error. See [Security](@/reference/security.md#field-level-encryption) |
@@ -147,9 +145,19 @@ second default is written here.
 | `checkpoints.directory` | `PathBuf` | unset | Where scheduled checkpoints go. Must be outside the data directory's `segments/` tree |
 | `checkpoints.keep` | `usize` | `3` | How many complete checkpoints to keep; older ones are removed after a successful run |
 | `wal_fsync_policy` | string | `per_batch` | `per_write`, `per_batch`, or `periodic_<ms>` |
-| `wal_max_file_size` | size | `64MB` | WAL rotation threshold |
-| `shard_duration_secs` | `u64` | `86400` | Time-shard width |
+| `wal_max_file_size` | `usize` | `33554432` (32 MiB) | WAL rotation threshold, in bytes |
+| `memtable_flush_threshold` | `usize` | `67108864` (64 MiB) | Flush the memtable when it exceeds this many bytes |
+| `max_memtable_memory` | `usize` | `268435456` (256 MiB) | Refuse writes above this many bytes of unflushed data |
+| `shard_duration_secs` | `u64` | `3600` | Time-shard width |
 | `retention_secs` | `u64` | `0` | Global retention; `0` keeps everything |
+| `measurement_retention` | `{String: u64}` | empty | Measurement → retention in seconds, instead of `retention_secs` |
+| `compression` | string | `lz4` | `lz4`, `zstd` or `none` |
+| `enable_last_value_cache` | `bool` | `false` | Keep each series' newest point in memory |
+| `compaction_concurrency` | `usize` | `2` | Merges running at once |
+| `parallelism` | string or number | `auto` | Threads one query may use: `serial`, `auto` or a count |
+| `max_series_cardinality` | `usize` | `1000000` | Unique series allowed |
+| `per_query_memory_limit` | `usize` | `268435456` (256 MiB) | Memory for one query's intermediate state; `0` disables |
+| `max_query_result_bytes` | `usize` | `268435456` (256 MiB) | Bytes one collected native result may hold; `0` disables |
 | `zstd_level` | `i32` | `3` | Zstd level 1–22; used only with `compression = "zstd"` |
 | `query_timeout_secs` | `u64` | `60` | Deadline for one native read — `/api/v1/chronix/query`, exports, every engine scan |
 
@@ -167,20 +175,21 @@ second default is written here.
 | `max_body_size` | `usize` | 10 MB | Maximum HTTP request body |
 | `log_format` | enum | `"text"` | Log format: `text`, `json`, `compact`. A value that is none of these is a startup error, not plain text |
 | `log_level` | `String` | `"info"` | Log filter: `trace`, `debug`, `info`, `warn`, `error` |
-| `sql_query_timeout_secs` | `u64` | 30 | SQL query timeout |
-| `prom_query_timeout_secs` | `u64` | 30 | PromQL query timeout (0 = disabled) |
-| `max_concurrent_queries` | `usize` | 0 (derive) | SQL, PromQL and Flight SQL queries executing at once. `0` derives one less than `[database] parallelism`, at least one. A query waits for a slot within its timeout, then gets `503` with `Retry-After: 1`. Writes and health checks never wait |
-| `sql_max_rows` | `usize` | 100,000 | Maximum rows per SQL result |
+| `sql_query_timeout_secs` | `u64` | 30 | Deadline for one SQL or native query on HTTP, gRPC and Flight SQL, including the wait for a slot and the time a client takes to read a stream. `0` disables it |
+| `prom_query_timeout_secs` | `u64` | 30 | The same for PromQL and remote read. `0` disables it |
+| `max_concurrent_queries` | `usize` | 0 (derive) | Queries executing at once, across all protocols. `0` derives one less than `[database] parallelism`, at least one. A query waits for a slot within its deadline, then gets `503` with `Retry-After: 1`. Writes and health checks never wait |
+| `sql_max_rows` | `usize` | 100,000 | Maximum rows per SQL result; `0` = no ceiling. HTTP and gRPC cut the result and say so; Flight SQL refuses it |
 | `max_write_batch_size` | `usize` | 50,000 | Maximum points per write request |
-| `cors_allowed_origins` | `Vec<String>` | empty | CORS allowed origins |
+| `cors_allowed_origins` | `Vec<String>` | empty | CORS allowed origins. `["*"]` also needs `allow_unsafe_cors = true` |
 | `metrics_require_auth` | `bool` | `true` | `false` allows unauthenticated scraping of `metrics_path` |
 | `shutdown_timeout_secs` | `u64` | `30` | Graceful drain deadline on shutdown |
 | `public_url` | `Option<String>` | unset | Absolute base URL for the OpenAPI `servers` entry; leave unset behind a reverse proxy |
 | `max_range_query_points` | `u64` | `11000` | Point budget for one PromQL range query |
 | `prom_series_limit` | `usize` | `10000` | Maximum label sets from `/api/v1/series` |
-| `prom_max_result_bytes` | `usize` | `268435456` | Byte budget for an accumulated range-query result; `0` disables |
+| `prom_max_result_bytes` | `usize` | `268435456` | Byte budget for one range-query or remote-read result; `0` disables |
 | `write_timeout_secs` | `u64` | `30` | Deadline for any write; `0` disables |
-| `max_dedup_entries` | `usize` | `1000000` | Write-dedup cache ceiling (about 24 bytes per entry) |
+| `dedup_window_secs` | `u64` | 300 | How long an `Idempotency-Key` or gRPC `dedup_key` is remembered, per namespace; `0` turns deduplication off |
+| `max_dedup_entries` | `usize` | `1000000` | Keys remembered at most; the oldest go first |
 | `rate_limit_rps`, `rate_limit_burst` | `u64`, `u32` | `0` — unlimited | Global requests per second, and the burst (defaults to the rate) |
 | `per_user_rate_limit_rps`, `per_user_rate_limit_burst` | `u64`, `u32` | `0` — unlimited | Requests per second and burst per authenticated principal |
 
@@ -190,9 +199,9 @@ second default is written here.
 |--------|------|---------|-------------|
 | `grpc_keepalive_secs` | `u64` | 60 | gRPC keepalive interval |
 | `grpc_keepalive_timeout_secs` | `u64` | 20 | gRPC keepalive timeout |
-| `stream_batch_size` | `usize` | 10,000 | Streaming batch size |
-| `stream_batch_interval_ms` | `u64` | 100 | Streaming batch interval |
-| `dedup_window_secs` | `u64` | 300 | Deduplication window |
+| `stream_batch_size` | `usize` | 10,000 | Points `StreamWrite` collects before writing them |
+| `stream_batch_interval_ms` | `u64` | 100 | Longest it waits to fill a batch |
+| `grpc_reflection` | `bool` | `false` | Serve gRPC reflection, without authentication, for tools such as `grpcurl` |
 
 ### TLS
 
@@ -227,54 +236,47 @@ chronixd --tls-cert /path/to/cert.pem \
 ### Authentication
 
 ```toml
-[auth]
-exempt_paths = ["/health", "/ready", "/metrics"]
+[auth]                           # health and readiness probes are always exempt by default
 
 [[auth.api_keys]]
 name = "ingest"
-key = "$CHRONIX_INGEST_KEY"      # env-var reference, Argon2 PHC string, or plain text
-namespaces = ["tenant-a"]        # namespaces this key may act in; empty = all
+key = "$CHRONIX_INGEST_KEY"      # an environment variable, "sha256:<64 hex digits>", or the key
+namespaces = ["tenant-a"]        # where this key may act; "*" = everywhere
 admin = false                    # the administrative capability
 roles = ["ingest-service"]       # Chronix::Role memberships, for Cedar policies
 
 [auth.jwt]
-secret = "your-jwt-secret"       # HS256/HS384/HS512 only
-algorithm = "HS256"
-issuer = "https://auth.example.com"     # optional
-audience = "chronix"                    # optional
-role_claim = "realm_access.roles"       # optional; defaults to "roles"
-
-# For the asymmetric families, set a key file instead of a secret:
-# algorithm = "RS256"                   # or PS*, ES256, ES384, EdDSA
-# public_key_pem_file = "/etc/chronix/jwt-public.pem"
-# jwks_url = "https://auth.example.com/.well-known/jwks.json"
+issuer = "https://auth.example.com"     # its published keys verify the token
+audience = "chronix"
+role_claim = "realm_access.roles"       # defaults to "roles"
 ```
 
-An API key carries a principal name, the namespaces it may act in, whether
-it is an administrator, and its Cedar roles. A JWT carries the same four:
-`namespaces` (an array, or a single string), `admin`, and roles from the
-claim named by `role_claim`.
+**API keys** are at least 16 characters. `key` may name an environment variable, hold
+the SHA-256 of the key (`printf %s "$KEY" | shasum -a 256`), or hold the key itself.
 
-**Roles are resolved once, at authentication**, whichever credential was
-used, so the same role means the same thing at the data gate and the
-administrative gate — and `principal in Chronix::Role::"…"` matches on both.
-API keys carry roles as well as tokens.
+**JWT** verification keys come from exactly one place:
 
-**`namespaces` is not optional under multi-tenancy.** A key naming none is
-unrestricted and reads every tenant, so `chronixd` refuses to start with
-`multi_tenancy = true` while one exists, naming it in the error.
+| Set | Key comes from | Algorithms |
+|---|---|---|
+| `issuer` alone | the issuer's discovery document | as published |
+| `jwks_url` | that key set | as published |
+| `public_key_pem_file` | a PEM file; `algorithm` is required | `RS*`, `PS*`, `ES*`, `EdDSA` |
+| `secret` (or `$VAR`) | a shared secret of at least 32 bytes | `HS256` unless `algorithm` says otherwise |
 
-**`admin` gates the administrative endpoints** — restore, namespace
-management, key management, the log level — and it is required whether or
-not a policy directory is configured. With one, a policy permitting the
-route group's specific capability is required *as well*, so adding policies
-can only narrow what a credential reaches.
+Published keys are fetched at startup, renewed hourly, and fetched again when a token
+names a key the server has not seen. When `issuer` or `audience` is set, a token must
+carry it and match. Without `audience`, a token the issuer made for another service is
+accepted; startup warns about it. Every token needs a `sub`, which becomes the principal.
 
-The verification key follows the algorithm's family. `HS*` reads `secret`;
-`RS*`, `PS*`, `ES*` and `EdDSA` read `public_key_pem_file`; `jwks_url`
-replaces the file for providers that publish and rotate their own keys, and
-is fetched once at startup. Pairing an algorithm with the other family's key
-material is a startup error.
+A token grants the same four things a key does: the principal, `namespaces` (an array or
+one string), `admin`, and the roles found under `role_claim`.
+
+**`namespaces` is required under multi-tenancy**, on keys and tokens alike; `["*"]` means
+every namespace. The server does not start while a configured key names none.
+
+**`admin` gates the administrative endpoints**: restore, namespaces, keys, rollups of a
+multi-tenant server, the log level. With a policy directory configured, a policy must
+permit the action as well, so policies can only narrow what a credential reaches.
 
 ### Audit log
 
@@ -343,35 +345,40 @@ frozen `chronixd-cluster` binary; see [Cluster (frozen)](@/reference/cluster.md)
 ### Connectors
 
 ```toml
-[kafka]
+[kafka]                                    # needs a build with --features kafka
 brokers = "kafka1:9092,kafka2:9092"
 group_id = "chronix-ingest"
 topics = ["metrics"]
-format = "line_protocol"
+format = "line_protocol"                   # or "json"
+auto_offset_reset = "latest"               # or "earliest", "none"
+topic_measurement_map = { "plant-a" = "power" }   # JSON only
 
-[mqtt]
+[mqtt]                                     # needs a build with --features mqtt
 broker = "mqtt.example.com"
-port = 1883
+tls = true                                 # port 8883; without TLS 1883
 client_id = "chronix-1"
 topics = ["sensors/#"]
 qos = 1
-format = "json"
+format = "json"                            # or "line_protocol"
 username = "chronix"                       # or credential_file
 password = "$CHRONIX_MQTT_PASSWORD"
 ```
 
-With `multi_tenancy = true`, each connector writes to its configured
-`namespace` (default `default`).
+| Key | Applies to | |
+|---|---|---|
+| `namespace` | both | Where points go under `multi_tenancy`; default `default` |
+| `topic_measurement_map` | both, `json` | Topic → measurement. Unmapped, Kafka uses the topic, MQTT its last segment |
+| `credential_file` | both | JSON `{"username": "…", "password": "…"}`, read at startup; wins over inline credentials |
+| `security_protocol` | Kafka | `PLAINTEXT` (default), `SSL`, `SASL_PLAINTEXT` or `SASL_SSL` |
+| `sasl_mechanism` | Kafka | `PLAIN` (default), `SCRAM-SHA-256` or `SCRAM-SHA-512` |
+| `sasl_username`, `sasl_password` | Kafka | Or `credential_file` |
+| `tls`, `port` | MQTT | `port` defaults to 8883 with TLS and 1883 without |
+| `ca_cert` | both | PEM bundle for a private CA, instead of the trusted roots. For MQTT it implies `tls` |
+| `client_cert`, `client_key` | MQTT | PEM client certificate, for a broker that asks for one |
 
-Kafka accepts `PLAINTEXT` (default), `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`
-as `security_protocol`. For SASL, set `sasl_mechanism` to `PLAIN`,
-`SCRAM-SHA-256` or `SCRAM-SHA-512`. Supply `sasl_username` and `sasl_password`
-or a `credential_file`. Set `ca_cert` for a private broker CA.
-
-Both connectors read `credential_file` at startup. The file holds
-`{"username": "...", "password": "..."}` and takes precedence over inline
-credentials. MQTT uses plaintext. Terminate TLS in front of the broker if
-the connection needs encryption.
+`client_id` must be unique and stable, because
+the broker keeps undelivered messages under it. See [Ingest data](@/guides/ingest.md) for
+delivery guarantees and what happens to late or malformed messages.
 
 ### Cold archiving
 
@@ -473,7 +480,6 @@ service_name = "chronix"
 [tracing.otlp]
 endpoint = "https://jaeger:4317"
 sampling = { ratio = 0.01 }        # or "always_on" / "always_off"
-always_sample_errors = true
 ```
 
 OTLP export needs `--features otlp`. A `[tracing.otlp]` section in a build
@@ -539,16 +545,15 @@ default.
 
 Separately from the table above, any field that holds a credential accepts a
 `$VAR` or `${VAR}` reference resolved at startup — API keys
-(`auth.api_keys[].key`), and connector credentials (`username`, `password`,
+(`auth.api_keys[].key`), the JWT `secret`, and connector credentials (`username`, `password`,
 `sasl_username`, `sasl_password`). The variable name is yours to choose:
 
 ```toml
 [mqtt]
-broker = "mqtt://broker.example:1883"
+broker = "mqtt.example.com"
 topics = ["sensors/#"]
 username = "chronix"
 password = "$CHRONIX_MQTT_PASSWORD"
 ```
 
-A referenced variable that is not set is a startup error for a connector, and
-a skipped key with a warning for an API key.
+A referenced variable that is not set is a startup error.

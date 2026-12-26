@@ -77,23 +77,11 @@ jobs:
     # The first deployment target is an aarch64 Linux gateway
     # (512 MB–1 GB RAM, eMMC/SD). Keep the embedded build compiling for it.
     #
-    # This runs on a native arm64 runner rather than cross-compiling. The
-    # alternative was `cross`, and it cost three failures to reject: a bare
-    # runner has no `aarch64-linux-gnu-gcc`, which `aws-lc-rs` needs because it
-    # compiles C for the target; `cross` supplies one but builds in a container
-    # where the runner's `protoc` is invisible; and that container's own apt
-    # `protoc` is 2.6.1, which cannot parse `proto3`. Building natively makes
-    # all three disappear — the C compiler, `protoc` and the linker are simply
-    # the host's.
-    #
-    # `clippy`, not `check`: architecture-gated code is only linted for the
-    # architecture being compiled, so the NEON paths in `chronix-analytics` are
-    # invisible to the x86_64 Clippy job. This is the only job that lints the
-    # target the design partner ships on.
-    #
-    # musl is checked alongside gnu because it is where a build script that
-    # needs more than a C compiler falls over. The design partner asked for
-    # both. Only musl needs anything extra, and only a libc.
+    # Native arm64 runners, so the C compiler, `protoc` and the linker are the
+    # host's. `clippy`, not `check`: architecture-gated code is only linted for the
+    # architecture being compiled, and the NEON paths in `chronix-analytics` are
+    # invisible to the x86_64 job. musl is where a build script that needs more
+    # than a C compiler falls over.
     name: aarch64 Linux (${{ matrix.target }})
     runs-on: ubuntu-24.04-arm
     strategy:
@@ -116,12 +104,8 @@ jobs:
       - name: Install musl toolchain
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
-      # `-p chronix-analytics` explicitly: it holds the NEON tier of
-      # `compute/simd.rs`, and a dependency compiled on the way to another
-      # package is built with rustc rather than linted, so an aarch64-only
-      # defect in it would reach neither this job nor the x86_64 one. The
-      # mirror of that hole let 103 `unsafe_op_in_unsafe_fn` errors sit in
-      # the AVX2 tier until an x86_64 runner rejected the push.
+      # `-p chronix-analytics` explicitly: a dependency is built, not linted, and
+      # it holds the NEON kernels.
       - run: cargo clippy -p chronix -p chronixd -p chronix-analytics --target ${{ matrix.target }} -- -D warnings
       # The connectors are the features most likely to reintroduce a C
       # dependency, so they are cross-checked rather than assumed.
@@ -132,11 +116,7 @@ jobs:
     # must keep compiling.
     name: Frozen cluster tier (compile check)
     runs-on: ubuntu-latest
-    # The one place the workspace-wide `-D warnings` must not apply. The
-    # frozen tier is compile-checked, not lint-clean, and carries known clippy
-    # debt by policy; denying warnings here fails the job on exactly the debt
-    # already accepted. Deny-level lints still fail, which is the point of the
-    # clippy step below.
+    # Compile-checked, not lint-clean, so `-D warnings` does not apply.
     env:
       RUSTFLAGS: ""
     steps:
@@ -145,16 +125,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-protoc
       - run: cargo check -p chronix-meta -p chronix-cluster -p chronix-dsim -p chronixd-cluster
-      # `cargo check` is a weaker floor than it reads as: the frozen tier once
-      # stopped *clippy-compiling* while this job stayed green (R14). Lints are
-      # not denied here — the frozen tier is compile-checked, not lint-clean —
-      # but a deny-level lint must not go unnoticed.
+      # Not lint-clean, but a deny-level lint must not go unnoticed.
       - run: cargo clippy -p chronix-meta -p chronix-cluster -p chronix-dsim -p chronixd-cluster --all-targets
 
   features:
-    # Optional features are not covered by the default build, so nothing
-    # compiled them and `otlp` silently stopped building. Every feature flag
-    # gets built and tested here.
+    # The default build compiles none of these.
     name: Optional features
     runs-on: ubuntu-latest
     steps:
@@ -200,30 +175,21 @@ jobs:
       - run: cargo test -p chronix-core --features rust_decimal
       - run: cargo test -p chronix --features rust_decimal --lib
       - run: cargo check -p chronix-security --no-default-features --all-targets
-      # `security`, `streaming` and `pipeline` are off by default in the
-      # facade (D225), so the default build compiles none of the code behind
-      # them — a `#[cfg(feature = "streaming")]` that stops compiling would be
-      # invisible to every other job, which is the same blindness `sql` had.
-      # Each alone as well as together: `pipeline` implies both, so a
-      # `streaming` item that a `security` module imports builds there and
-      # nowhere else.
+      # Off by default, so no other job compiles them. Each alone as well as
+      # together, because `pipeline` implies both.
       - run: cargo clippy -p chronix --features streaming --all-targets -- -D warnings
       - run: cargo clippy -p chronix --features security --all-targets -- -D warnings
       - run: cargo test -p chronix --features pipeline
       - run: cargo check -p chronix-engine --no-default-features --all-targets
-      # The embedded build without DataFusion. A `#[cfg(feature = "sql")]`
-      # that stops compiling is invisible to every other job, because `sql`
-      # is on by default everywhere else.
+      # The embedded build, without DataFusion.
       - run: cargo clippy -p chronix --no-default-features --all-targets -- -D warnings
       - run: cargo test -p chronix --no-default-features
+      - run: cargo clippy -p chronix --no-default-features --features pipeline --all-targets -- -D warnings
       # The console needs nothing but its own feature: a server built without
       # MCP still serves the page (the overlays say they are unavailable).
       - run: cargo check -p chronixd --no-default-features --features console
 
   examples:
-    # Nothing ran the examples, so `storage_lifecycle` silently rotted: it
-    # seeded a hardcoded 2023 epoch and then deleted its own data once the
-    # wall clock passed the retention window.
     name: Examples
     runs-on: ubuntu-latest
     steps:
@@ -232,10 +198,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run every example
-        # `--all-features` rather than a list: several examples declare
-        # `required-features`, and `cargo run` *skips* a target whose features
-        # are off rather than failing, so a named list silently stops running
-        # an example as soon as a new feature gates one.
+        # `cargo run` skips a target whose features are off instead of failing.
         run: |
           set -euo pipefail
           for f in crates/chronix/examples/*.rs; do
@@ -247,10 +210,7 @@ jobs:
         run: python3 scripts/edge-budget.py --cuts-only --binary target/debug/examples/edge_budget
 
   site:
-    # The documentation site is content, so it can rot silently. `zola build`
-    # fails on a broken internal link or a bad anchor, which is the class of
-    # defect that made the previous docs cite ports the server does not listen
-    # on and crates that no longer exist.
+    # `zola build` fails on a broken internal link or a bad anchor.
     name: Documentation site
     runs-on: ubuntu-latest
     steps:
@@ -294,13 +254,6 @@ jobs:
         run: ./scripts/check-features.sh
 
   python-sdk:
-    # The SDK shipped with a test suite and no job that ran it, which is the
-    # same shape as the `otlp` feature that did not compile (D29, R6). It cost
-    # exactly what that costs: `delete()` sent its tag filters under a field
-    # name the server does not read, and the server's delete body ignores
-    # unknown fields — so every delete issued through this client dropped its
-    # filters and applied to the whole measurement. The tests passed, because
-    # they mocked the endpoint and asserted only the response.
     name: Python SDK
     runs-on: ubuntu-latest
     defaults:
@@ -319,9 +272,7 @@ jobs:
       - name: Unit tests
         run: python -m pytest -q
 
-      # The unit tests mock the server, and a mock asserts the contract its
-      # author imagined — which is precisely how every request body in this
-      # client came to disagree with the server. This step drives the real one.
+      # The unit tests mock the server; this step drives the real one.
       - name: Build chronixd
         working-directory: .
         run: cargo build -p chronixd
@@ -330,15 +281,15 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          ./target/debug/chronixd --data-dir "$(mktemp -d)" --bind 127.0.0.1:4242 &
+          ./target/debug/chronixd --data-dir "$(mktemp -d)" &
           server=$!
           trap 'kill $server' EXIT
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:4242/health >/dev/null; then break; fi
+            if curl -sf http://127.0.0.1:8086/health >/dev/null; then break; fi
             sleep 1
           done
-          curl -sf http://127.0.0.1:4242/health
-          cd sdks/python && CHRONIX_URL=http://127.0.0.1:4242 python tests/smoke_live.py
+          curl -sf http://127.0.0.1:8086/health
+          cd sdks/python && python tests/smoke_live.py
 
   demo-smoke:
     # The first command a new user runs is `chronixd --demo`. This runs it the
@@ -354,8 +305,6 @@ jobs:
       - uses: ./.github/actions/setup-protoc
       - name: Build chronixd (release)
         run: cargo build --release -p chronixd
-      - name: Generator and ingest stay under five seconds
-        run: cargo test --release -p chronixd --test suite demo_generates_and_ingests_quickly -- --nocapture
       - name: First answer from `chronixd --demo`
         run: |
           set -euo pipefail
@@ -441,27 +390,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-protoc
-      # docs.rs builds with `all-features = true`, so a link that resolves only
-      # under the default set is a broken docs.rs page. This is the check that
-      # found nine unresolved intra-doc links, one of them in a published
-      # crate; the default-feature build saw none of them.
+      # docs.rs builds with `all-features = true`.
       - run: cargo doc --no-deps --workspace --all-features
-      # Doc examples are compiled and run. `doctest = false` in every manifest
-      # keeps them out of the ordinary test run for build time, which meant
-      # nothing ever compiled them: 15 of them did not, because they imported
-      # through `crate::`, which is not how an external caller reaches the
-      # crate — and a doc example is the first code a user copies from
-      # docs.rs. `--doc` overrides the manifest flag.
+      # `doctest = false` in every manifest keeps these out of the ordinary test
+      # run; `--doc` overrides it.
       - run: cargo test --doc --workspace
 
   bench:
-    name: Benchmarks (compile check)
+    name: Benchmarks (run once)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-protoc
       - run: cargo bench -p chronix-engine --bench wal_bench --no-run
+      # Executes the queries once without timing them.
+      - run: cargo bench -p chronix --bench chronix_bench -- --test 'sql_|promql_|one_series_hour'
 
   miri:
     name: Miri

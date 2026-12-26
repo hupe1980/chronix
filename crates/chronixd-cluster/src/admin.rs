@@ -15,9 +15,18 @@ use chronix_cluster::MetaClient;
 use chronix_meta::{
     DataNodeInfo, MetaCommand, MetaResponse, NodeId, NodeMode, RegionId, RegionInfo, RegionState,
 };
-use chronixd::admin::AckResponse;
 use chronixd::error::ServerError;
 use chronixd::http::{AppState, DEFAULT_LIST_LIMIT, PaginatedResponse, PaginationParams};
+
+/// Acknowledges a request that returns nothing else.
+#[derive(Debug, serde::Serialize)]
+pub struct AckResponse {
+    /// Whether the operation succeeded.
+    pub ok: bool,
+    /// What was done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
 
 /// Request body for `POST /api/v1/admin/nodes`.
 #[derive(Debug, Deserialize)]

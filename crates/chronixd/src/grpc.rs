@@ -2,31 +2,17 @@
 //!
 //! Implements `chronix_service_server::ChronixService` backed by the
 //! same `Arc<Chronix>` database instance shared with the REST layer.
-//!
-//! ## HTTP 504 vs gRPC `DeadlineExceeded` semantics
-//!
-//! Timeout behaviour differs between the HTTP and gRPC surfaces:
-//!
-//! | Surface   | Timeout mechanism                          | Error returned              |
-//! |-----------|--------------------------------------------|-----------------------------||
-//! | HTTP/REST | `tokio::time::timeout` → `ServerError`     | HTTP 500 with JSON body     |
-//! | gRPC      | `tonic::Status::deadline_exceeded`         | gRPC `DEADLINE_EXCEEDED`    |
-//! | Flight SQL| Same as gRPC (tonic)                       | gRPC `DEADLINE_EXCEEDED`    |
-//!
-//! Clients consuming both APIs should handle `HTTP 500` (timeout string)
-//! and gRPC code `4` (`DEADLINE_EXCEEDED`) as equivalent timeout errors.
-//! A future improvement could return HTTP **504 Gateway Timeout** from
-//! the REST layer for clearer semantics.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, mpsc};
+use futures::StreamExt;
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{debug, warn};
+use tracing::debug;
 
 use chronix::Chronix;
 use chronix::prelude::*;
@@ -47,44 +33,18 @@ pub struct ChronixGrpcService {
     stream_batch_size: usize,
     /// Batch flush interval for `StreamWrite`.
     stream_batch_interval: Duration,
-    /// Deduplication window (0 = disabled).
-    dedup_window: Duration,
-    /// Dedup cache: maps dedup_key → insertion instant.
-    ///
-    /// Uses full key strings to prevent silent write
-    /// rejection on hash collision.
-    dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
-    /// Maximum number of dedup entries before eviction.
-    max_dedup_entries: usize,
-    /// SQL query timeout (0 = no timeout).
-    sql_query_timeout: Duration,
-    /// Maximum rows returned by a single SQL query.
-    sql_max_rows: usize,
+    /// Dedup keys of messages written recently, when deduplication is on.
+    dedup: Option<crate::http::WriteDedupCache>,
+    /// The bounds queries run under, on slots shared with the other protocols.
+    limits: crate::query_slots::QueryLimits,
     /// Maximum duration for a single write batch (`Duration::ZERO` = no deadline).
     /// Prevents stuck writes from exhausting the thread-pool.
     write_timeout: Duration,
-    /// Whether namespace isolation is enforced (`multi_tenancy` in the config).
-    multi_tenancy: bool,
-    /// The policy engine, when one is configured.
-    ///
-    /// Held per service rather than reached through a request extension:
-    /// tonic has no middleware chain the axum gate lives in, which is why
-    /// Cedar was consulted on HTTP and on neither of these surfaces.
-    authz: Option<std::sync::Arc<chronix_security::authz::AuthzEngine>>,
-    /// The audit logger, when one is configured.
-    ///
-    /// A refused request is recorded on every protocol or on none: the trail
-    /// answers "was this attempted?", and an answer that depends on which
-    /// port the attempt came in on is not one.
-    audit: Option<std::sync::Arc<chronix_security::audit::AuditLogger>>,
-    /// Per-namespace request-rate limits — the same map the HTTP layer reads.
-    request_limiter: crate::rate_limit::NamespaceRateLimiter,
+    /// The checks every request passes.
+    gate: crate::namespace::Gate,
     /// Per-namespace ingestion-rate limits, charged per point on every write.
     ingest: crate::rate_limit::NamespaceIngestLimiter,
 }
-
-/// Default max dedup entries.
-const DEFAULT_MAX_DEDUP_ENTRIES: usize = 1_000_000;
 
 impl ChronixGrpcService {
     /// Create a new gRPC service backed by the given database.
@@ -96,102 +56,51 @@ impl ChronixGrpcService {
             sql_contexts,
             stream_batch_size: 10_000,
             stream_batch_interval: Duration::from_millis(100),
-            dedup_window: Duration::from_secs(300),
-            dedup_cache: Arc::new(Mutex::new(HashMap::new())),
-            max_dedup_entries: DEFAULT_MAX_DEDUP_ENTRIES,
-            sql_query_timeout: Duration::from_secs(30),
-            sql_max_rows: 100_000,
+            dedup: crate::http::WriteDedupCache::new(300, 1_000_000),
+            limits: crate::query_slots::QueryLimits::default(),
             write_timeout: Duration::ZERO,
-            multi_tenancy: false,
-            authz: None,
-            audit: None,
-            request_limiter: crate::rate_limit::NamespaceRateLimiter::new(),
+            gate: crate::namespace::Gate::open(),
             ingest: crate::rate_limit::NamespaceIngestLimiter::new(),
         }
     }
 
-    /// Create a new gRPC service with custom streaming configuration.
-    pub fn with_streaming_config(
-        db: Arc<Chronix>,
-        start_time: Instant,
-        stream_batch_size: usize,
-        stream_batch_interval_ms: u64,
-        dedup_window_secs: u64,
-    ) -> Self {
-        let sql_contexts = crate::namespace::SqlContexts::new(db.clone());
-        Self {
-            db,
-            start_time,
-            sql_contexts,
-            stream_batch_size,
-            stream_batch_interval: Duration::from_millis(stream_batch_interval_ms),
-            dedup_window: Duration::from_secs(dedup_window_secs),
-            dedup_cache: Arc::new(Mutex::new(HashMap::new())),
-            max_dedup_entries: DEFAULT_MAX_DEDUP_ENTRIES,
-            sql_query_timeout: Duration::from_secs(30),
-            sql_max_rows: 100_000,
-            write_timeout: Duration::ZERO,
-            multi_tenancy: false,
-            authz: None,
-            audit: None,
-            request_limiter: crate::rate_limit::NamespaceRateLimiter::new(),
-            ingest: crate::rate_limit::NamespaceIngestLimiter::new(),
-        }
-    }
-
-    /// Share the server's per-namespace request and ingestion limiters, so a
-    /// tenant's quotas are the same on this surface as on HTTP.
+    /// When `StreamWrite` flushes what it has buffered: at `size` points, or
+    /// after `interval`.
     #[must_use]
-    pub fn with_limiters(
+    pub fn with_stream_batches(mut self, size: usize, interval: Duration) -> Self {
+        self.stream_batch_size = size;
+        self.stream_batch_interval = interval;
+        self
+    }
+
+    /// Remember dedup keys in `cache`; `None` turns deduplication off.
+    #[must_use]
+    pub fn with_dedup(mut self, cache: Option<crate::http::WriteDedupCache>) -> Self {
+        self.dedup = cache;
+        self
+    }
+
+    /// Put requests through `gate`, the one the other protocols use.
+    #[must_use]
+    pub fn with_gate(mut self, gate: crate::namespace::Gate) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// Share the server's per-namespace ingestion limits.
+    #[must_use]
+    pub fn with_ingest_limiter(
         mut self,
-        request: crate::rate_limit::NamespaceRateLimiter,
         ingest: crate::rate_limit::NamespaceIngestLimiter,
     ) -> Self {
-        self.request_limiter = request;
         self.ingest = ingest;
         self
     }
 
-    /// Attach the Cedar policy engine.
-    ///
-    /// `None` means no engine is configured, which is not the same as an
-    /// empty one: an empty policy set denies everything.
-    pub fn with_authz(
-        mut self,
-        authz: Option<std::sync::Arc<chronix_security::authz::AuthzEngine>>,
-    ) -> Self {
-        self.authz = authz;
-        self
-    }
-
-    /// Attach the audit logger, so a refusal here is recorded as it is on
-    /// HTTP.
+    /// Run queries under `limits`.
     #[must_use]
-    pub fn with_audit(
-        mut self,
-        audit: Option<std::sync::Arc<chronix_security::audit::AuditLogger>>,
-    ) -> Self {
-        self.audit = audit;
-        self
-    }
-
-    /// Enforce namespace isolation, reading the namespace from `x-namespace`.
-    #[must_use]
-    pub fn with_multi_tenancy(mut self, enabled: bool) -> Self {
-        self.multi_tenancy = enabled;
-        self
-    }
-
-    /// Override the maximum number of dedup-cache entries.
-    pub fn with_max_dedup_entries(mut self, max_entries: usize) -> Self {
-        self.max_dedup_entries = max_entries;
-        self
-    }
-
-    /// Set SQL query timeout and max rows for parity with the REST endpoint.
-    pub fn with_sql_limits(mut self, timeout_secs: u64, max_rows: usize) -> Self {
-        self.sql_query_timeout = Duration::from_secs(timeout_secs);
-        self.sql_max_rows = max_rows;
+    pub fn with_query_limits(mut self, limits: crate::query_slots::QueryLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -213,14 +122,9 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         &self,
         request: Request<proto::WriteRequest>,
     ) -> GrpcResult<proto::WriteResponse> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Write,
-            &request,
-        )?;
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Write, &request)?;
         let req = request.into_inner();
         let points = req
             .points
@@ -263,21 +167,17 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         &self,
         request: Request<Streaming<proto::StreamWriteRequest>>,
     ) -> GrpcResult<proto::StreamWriteResponse> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Write,
-            &request,
-        )?;
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Write, &request)?;
         let mut stream = request.into_inner();
         let mut total_written: u64 = 0;
         let mut last_batch_written: u64 = 0;
         let mut buffer: Vec<Point> = Vec::with_capacity(self.stream_batch_size);
-        // Dedup keys of the messages sitting in `buffer`. They become
-        // "already written" only when that buffer reaches the database.
-        let mut pending_keys: Vec<String> = Vec::new();
+        // Claims on the dedup keys of the messages in `buffer`. A key means
+        // "written" once that buffer has reached the database, and is
+        // released with its claim if it never does.
+        let mut pending: Vec<crate::http::WriteClaim> = Vec::new();
 
         let mut interval = tokio::time::interval(self.stream_batch_interval);
         interval.tick().await; // consume initial immediate tick
@@ -289,40 +189,29 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
                 msg = stream.message() => {
                     match msg? {
                         Some(req) => {
-                            // ── Dedup check ────────────────────────────
-                            if !req.dedup_key.is_empty() && !self.dedup_window.is_zero() {
-                                let mut cache = self.dedup_cache.lock().await;
-                                let now = Instant::now();
-                                // Evict expired entries on each dedup check
-                                cache.retain(|_, ts| now.duration_since(*ts) < self.dedup_window);
-
-                                // Cap cache size to prevent unbounded memory growth
-                                // under high-cardinality dedup keys.
-                                if cache.len() >= self.max_dedup_entries {
-                                    // Evict oldest quarter when cap is hit.
-                                    let mut entries: Vec<_> = cache.iter().map(|(k, &v)| (k.clone(), v)).collect();
-                                    entries.sort_by_key(|(_, ts)| *ts);
-                                    let evict_count = entries.len() / 4;
-                                    for (key, _) in entries.into_iter().take(evict_count) {
-                                        cache.remove(&key);
-                                    }
-                                }
-
-                                if cache.contains_key(&req.dedup_key)
-                                    || pending_keys.iter().any(|k| k == &req.dedup_key)
-                                {
-                                    debug!(dedup_key = %req.dedup_key, "skipping duplicate stream message");
+                            if let Some(cache) = &self.dedup
+                                && !req.dedup_key.is_empty()
+                            {
+                                use crate::http::Claim;
+                                // A repeat of a message still in this buffer.
+                                if pending.iter().any(|claim| claim.key() == req.dedup_key) {
                                     continue;
                                 }
-                                // **Not committed yet.** The points go into a
-                                // buffer and are flushed later, so recording
-                                // the key here marks a write that has not
-                                // happened. If a flush then failed, the
-                                // stream errored, the client reconnected and
-                                // resent — and every resent message was
-                                // skipped as a duplicate, which turns
-                                // at-least-once delivery into never.
-                                pending_keys.push(req.dedup_key.clone());
+                                match cache.claim(scope.as_deref(), &req.dedup_key) {
+                                    Claim::New(claim) => pending.push(claim),
+                                    Claim::Written => {
+                                        debug!(dedup_key = %req.dedup_key, "skipping duplicate stream message");
+                                        continue;
+                                    }
+                                    // Skipping it would acknowledge a write
+                                    // that may yet fail.
+                                    Claim::InFlight => {
+                                        return Err(Status::aborted(format!(
+                                            "dedup key {:?} is being written by another stream; retry",
+                                            req.dedup_key
+                                        )));
+                                    }
+                                }
                             }
 
                             // ── Parse points ───────────────────────────
@@ -339,7 +228,7 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
                                 let count = flush_point_buffer(&self.db, &self.ingest, scope.as_deref(), &mut buffer, self.write_timeout).await?;
                                 total_written += count;
                                 last_batch_written = count;
-                                commit_dedup_keys(&self.dedup_cache, &mut pending_keys).await;
+                                pending.drain(..).for_each(crate::http::WriteClaim::commit);
                             }
                         }
                         None => {
@@ -348,7 +237,7 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
                                 let count = flush_point_buffer(&self.db, &self.ingest, scope.as_deref(), &mut buffer, self.write_timeout).await?;
                                 total_written += count;
                                 last_batch_written = count;
-                                commit_dedup_keys(&self.dedup_cache, &mut pending_keys).await;
+                                pending.drain(..).for_each(crate::http::WriteClaim::commit);
                             }
                             break;
                         }
@@ -361,7 +250,7 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
                         let count = flush_point_buffer(&self.db, &self.ingest, scope.as_deref(), &mut buffer, self.write_timeout).await?;
                         total_written += count;
                         last_batch_written = count;
-                        commit_dedup_keys(&self.dedup_cache, &mut pending_keys).await;
+                        pending.drain(..).for_each(crate::http::WriteClaim::commit);
                     }
                 }
             }
@@ -380,114 +269,94 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
     type QueryStream = QueryStream;
 
     async fn query(&self, request: Request<proto::QueryRequest>) -> GrpcResult<Self::QueryStream> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Read,
-            &request,
-        )?;
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Read, &request)?;
         let req = request.into_inner();
         let db = self.db.clone();
-        let measurement = req.measurement.clone();
-
-        // Check measurement exists
-        if db.schema(&measurement).is_none() {
+        if !db.has_measurement_in(scope.as_deref(), &req.measurement) {
             return Err(Status::not_found(format!(
-                "measurement not found: {measurement}"
+                "measurement not found: {}",
+                req.measurement
             )));
         }
 
-        let (tx, rx) = mpsc::channel(64);
+        let mut builder = db
+            .query()
+            .measurement(&req.measurement)
+            .namespace_scope(scope.as_deref());
+        if let Some(range) = &req.range {
+            builder = builder.range(range.start, range.end);
+        }
+        for tag in &req.tag_filters {
+            builder = builder.tag(&tag.key, &tag.value);
+        }
+        for field in &req.field_columns {
+            builder = builder.field(field);
+        }
+        if req.limit > 0 {
+            builder = builder.limit(req.limit as usize);
+        }
+        let plan = builder
+            .build()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        tokio::task::spawn_blocking(move || {
-            let mut builder = db
-                .query()
-                .measurement(&req.measurement)
-                .namespace_scope(scope.as_deref());
+        let timeout = self.limits.timeout;
+        let slot = self
+            .limits
+            .slots
+            .acquire(timeout)
+            .await
+            .map_err(|e| e.to_grpc_status())?;
+        let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
 
-            if let Some(ref range) = req.range {
-                builder = builder.range(range.start, range.end);
-            }
-
-            for tag in &req.tag_filters {
-                builder = builder.tag(&tag.key, &tag.value);
-            }
-
-            if !req.field_columns.is_empty() {
-                for f in &req.field_columns {
-                    builder = builder.field(f);
-                }
-            }
-
-            let plan = match builder.build() {
-                Ok(p) => p,
-                Err(e) => {
-                    if tx
-                        .blocking_send(Err(Status::invalid_argument(e.to_string())))
-                        .is_err()
-                    {
-                        warn!("query response channel closed before error could be sent");
-                    }
-                    return;
-                }
-            };
-            // `execute_iter` reads one time bucket of segments per step, so
-            // the server never holds the whole result set and a `limit` stops
-            // the scan instead of merely truncating it.
-            let stream = match db.execute_iter(&plan) {
-                Ok(s) => s,
-                Err(e) => {
-                    if tx
-                        .blocking_send(Err(ServerError::Db(e).to_grpc_status()))
-                        .is_err()
-                    {
-                        warn!("query response channel closed before error could be sent");
-                    }
-                    return;
-                }
-            };
-
-            let limit = req.limit as usize;
-            let mut remaining = if limit > 0 { limit } else { usize::MAX };
-
-            for batch in stream {
-                if remaining == 0 {
-                    break;
-                }
-                let batch = match batch {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if tx
-                            .blocking_send(Err(ServerError::Db(e).to_grpc_status()))
-                            .is_err()
-                        {
-                            warn!("query response channel closed before error could be sent");
-                        }
-                        return;
-                    }
+        // The scan reads one time bucket per step and waits for the client to
+        // take it, so the server never holds the whole result. A client that
+        // stops taking holds the slot no longer than the deadline.
+        let (tx, rx) = mpsc::channel(4);
+        let runtime = tokio::runtime::Handle::current();
+        let scan = tokio::task::spawn_blocking(move || -> Result<(), Status> {
+            let _slot = slot;
+            let failed = |e| ServerError::Db(e).to_grpc_status();
+            let messages = db
+                .execute_iter(&plan)
+                .map_err(failed)?
+                .flat_map(|batch| match batch {
+                    Ok(batch) => message_sized(&batch).map(Ok).collect(),
+                    Err(e) => vec![Err(e)],
+                });
+            for part in messages {
+                let rows = record_batch_to_proto_rows(&part.map_err(failed)?);
+                let send = tx.send(Ok(proto::QueryResponse { rows }));
+                let sent = match deadline {
+                    None => runtime.block_on(send),
+                    Some(at) => runtime
+                        .block_on(async { tokio::time::timeout_at(at, send).await })
+                        .map_err(|_| {
+                            Status::deadline_exceeded(format!(
+                                "the result was not read within {timeout:?} \
+                                 (server.sql_query_timeout_secs)"
+                            ))
+                        })?,
                 };
-                let rows = record_batch_to_proto_rows(&batch);
-
-                // Apply global limit across all batches
-                let rows: Vec<_> = if rows.len() > remaining {
-                    rows.into_iter().take(remaining).collect()
-                } else {
-                    rows
-                };
-                remaining = remaining.saturating_sub(rows.len());
-
-                let response = proto::QueryResponse { rows };
-                if tx.blocking_send(Ok(response)).is_err() {
-                    return; // Client disconnected
+                if sent.is_err() {
+                    return Ok(()); // the client is gone
                 }
+            }
+            Ok(())
+        });
+        // How the scan ended follows its rows, so a result cut short never
+        // looks complete.
+        let outcome = futures::stream::once(scan).filter_map(|end| async move {
+            match end {
+                Ok(Ok(())) => None,
+                Ok(Err(status)) => Some(Err(status)),
+                Err(e) => Some(Err(Status::internal(e.to_string()))),
             }
         });
 
         metrics::counter!("chronix_grpc_queries_total").increment(1);
-
-        let stream = ReceiverStream::new(rx);
+        let stream = ReceiverStream::new(rx).chain(outcome);
         Ok(Response::new(Box::pin(stream) as Self::QueryStream))
     }
 
@@ -496,32 +365,16 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         &self,
         request: Request<proto::SchemaRequest>,
     ) -> GrpcResult<proto::SchemaResponse> {
-        // **This RPC had no scope and no gate at all**, while its HTTP
-        // sibling `GET /api/v1/measurements/{name}/schema` had both. The
-        // schema registry is process-wide, so answering from it directly told
-        // a tenant that another tenant's measurement exists, and its column
-        // names — a cross-tenant leak that the gRPC tenancy suite could not
-        // see, because it walks the RPCs that *take* a scope and this one
-        // did not.
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Read,
-            &request,
-        )?;
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Read, &request)?;
         let measurement = request.into_inner().measurement;
 
-        if let Some(ref ns) = scope {
-            let now_ns = crate::util::now_nanos().map_err(|e| Status::internal(e.to_string()))?;
-            let visible =
-                crate::namespace::measurements_in(&self.db, Some(ns), i64::MIN, now_ns, usize::MAX);
-            if !visible.iter().any(|m| m == &measurement) {
-                return Err(Status::not_found(format!(
-                    "measurement not found: {measurement}"
-                )));
-            }
+        // The registry is process-wide; a namespace sees what it holds.
+        if !self.db.has_measurement_in(scope.as_deref(), &measurement) {
+            return Err(Status::not_found(format!(
+                "measurement not found: {measurement}"
+            )));
         }
 
         let schema = self
@@ -543,32 +396,13 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         _request: Request<proto::ListMeasurementsRequest>,
     ) -> GrpcResult<proto::ListMeasurementsResponse> {
         let db = self.db.clone();
-        // The schema registry is process-wide, so listing it verbatim told
-        // every tenant what the others were writing, column names included.
-        // A namespace sees the measurements it holds data for — the same
-        // rule the HTTP and Prometheus listings follow.
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Read,
-            &_request,
-        )?;
+        // The registry is process-wide; a namespace sees what it holds.
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Read, &_request)?;
 
         let measurements = tokio::task::spawn_blocking(move || {
-            let names = match scope.as_deref() {
-                // Through `measurement_names_in`, not the raw registry: it
-                // still lists a measurement pending a soft-delete, and a
-                // JDBC-style schema browser is exactly the caller a pending
-                // drop must be invisible to.
-                None => db.measurement_names_in(None),
-                Some(ns) => {
-                    let now_ns = crate::util::now_nanos().unwrap_or(i64::MAX);
-                    crate::namespace::measurements_in(&db, Some(ns), i64::MIN, now_ns, usize::MAX)
-                }
-            };
-
+            let names = db.measurement_names_in(scope.as_deref());
             let mut infos = Vec::new();
             for name in names {
                 if let Some(schema) = db.schema(&name) {
@@ -592,15 +426,12 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         &self,
         request: Request<proto::DeleteRequest>,
     ) -> GrpcResult<proto::DeleteResponse> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Delete,
-            &request,
-        )?;
+        let caller = self
+            .gate
+            .rpc_caller(chronix_security::authz::ChronixAction::Delete, &request)?;
+        let scope = caller.scope.clone();
         let req = request.into_inner();
+        let measurement = req.measurement.clone();
         let db = self.db.clone();
 
         #[allow(clippy::result_large_err)] // tonic::Status
@@ -623,6 +454,14 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
+        self.gate.record_delete(
+            &caller,
+            &measurement,
+            &[
+                ("series_tombstoned", outcome.series_tombstoned.to_string()),
+                ("complete", outcome.is_complete().to_string()),
+            ],
+        );
 
         Ok(Response::new(proto::DeleteResponse {
             deleted: outcome.series_tombstoned,
@@ -635,22 +474,18 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
         &self,
         request: Request<proto::DropMeasurementRequest>,
     ) -> GrpcResult<proto::DropMeasurementResponse> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Delete,
-            &request,
-        )?;
+        let caller = self
+            .gate
+            .rpc_caller(chronix_security::authz::ChronixAction::Delete, &request)?;
         let name = request.into_inner().measurement;
+        let measurement = name.clone();
         let db = self.db.clone();
 
         // A measurement is shared between tenants, so under multi-tenancy
         // "drop" means "delete this namespace's series of it" — dropping the
         // measurement itself would take every tenant's data and the schema.
         use proto::drop_measurement_response::Outcome;
-        let outcome = match scope {
+        let outcome = match caller.scope.clone() {
             None => {
                 let report = tokio::task::spawn_blocking(move || db.drop_measurement(&name))
                     .await
@@ -677,6 +512,11 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
                 })
             }
         };
+        self.gate.record_delete(
+            &caller,
+            &measurement,
+            &[("outcome", format!("{outcome:?}"))],
+        );
         Ok(Response::new(proto::DropMeasurementResponse {
             outcome: Some(outcome),
         }))
@@ -685,15 +525,13 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
     /// Server metadata.
     async fn server_info(
         &self,
-        _request: Request<proto::ServerInfoRequest>,
+        request: Request<proto::ServerInfoRequest>,
     ) -> GrpcResult<proto::ServerInfoResponse> {
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Read, &request)?;
         let uptime = self.start_time.elapsed().as_secs();
-        let db = self.db.clone();
-
-        let measurement_count =
-            tokio::task::spawn_blocking(move || db.schema_registry().measurement_count() as u64)
-                .await
-                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let measurement_count = self.db.measurement_names_in(scope.as_deref()).len() as u64;
 
         Ok(Response::new(proto::ServerInfoResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -704,20 +542,14 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
 
     /// Execute a SQL query via DataFusion.
     ///
-    /// Uses `DataFrame::execute_stream()` so that row-limit enforcement
-    /// applies back-pressure upstream — no excess data is materialised.
+    /// The result is cut at the server's row ceiling, and says so.
     async fn execute_sql(
         &self,
         request: Request<proto::SqlRequest>,
     ) -> GrpcResult<proto::SqlResponse> {
-        let scope = crate::namespace::authorize_request(
-            self.multi_tenancy,
-            self.authz.as_deref(),
-            self.audit.as_deref(),
-            &self.request_limiter,
-            chronix_security::authz::ChronixAction::Read,
-            &request,
-        )?;
+        let scope = self
+            .gate
+            .rpc(chronix_security::authz::ChronixAction::Read, &request)?;
         let query = request.into_inner().query;
         debug!(%query, "gRPC ExecuteSql");
 
@@ -729,59 +561,25 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
             .await
             .map_err(|e| Status::invalid_argument(format!("SQL error: {e}")))?;
 
-        // Stream batches with timeout instead of full collect().
-        use futures::StreamExt;
-        let stream_future = df.execute_stream();
-        let mut stream = if self.sql_query_timeout.is_zero() {
-            stream_future.await
-        } else {
-            tokio::time::timeout(self.sql_query_timeout, stream_future)
-                .await
-                .map_err(|_| Status::deadline_exceeded("SQL query timed out"))?
-        }
-        .map_err(|e| Status::internal(format!("SQL execution error: {e}")))?;
-
-        // Get schema from the stream before consuming.
-        let schema = stream.schema();
-        let columns: Vec<proto::SqlColumnMeta> = schema
+        let result = self.limits.sql(df).await.map_err(|e| e.to_grpc_status())?;
+        let columns = result
+            .schema
             .fields()
             .iter()
             .map(|f| proto::SqlColumnMeta {
                 name: f.name().clone(),
-                data_type: format!("{:?}", f.data_type()),
+                data_type: f.data_type().to_string(),
             })
             .collect();
-
-        // Consume batches incrementally, enforcing row limit with
-        // early termination (back-pressure).
         let mut rows = Vec::new();
-        let mut truncated = false;
-        while let Some(batch_result) = stream.next().await {
-            let batch =
-                batch_result.map_err(|e| Status::internal(format!("SQL execution error: {e}")))?;
-            for row_idx in 0..batch.num_rows() {
-                if rows.len() >= self.sql_max_rows {
-                    truncated = true;
-                    break;
-                }
-                let mut values = Vec::with_capacity(batch.num_columns());
-                for col_idx in 0..batch.num_columns() {
-                    let col = batch.column(col_idx);
-                    values.push(arrow_to_sql_value(col, row_idx));
-                }
+        for batch in &result.batches {
+            for row in 0..batch.num_rows() {
+                let values = batch.columns().iter();
+                let values = values
+                    .map(|column| arrow_to_sql_value(column, row))
+                    .collect();
                 rows.push(proto::SqlRow { values });
             }
-            if truncated {
-                break;
-            }
-        }
-
-        if truncated {
-            warn!(
-                max_rows = self.sql_max_rows,
-                "gRPC SQL result truncated to max_rows"
-            );
-            metrics::counter!("chronix_sql_results_truncated_total").increment(1);
         }
 
         let row_count = rows.len() as u64;
@@ -789,7 +587,7 @@ impl proto::chronix_service_server::ChronixService for ChronixGrpcService {
             columns,
             rows,
             row_count,
-            truncated,
+            truncated: result.truncated,
         }))
     }
 }
@@ -927,25 +725,6 @@ where
         .map(|a| proto::sql_value::Value::Decimal(a.value_as_string(row)))
 }
 
-/// Record the dedup keys of a batch that has just been written.
-///
-/// Called only after a successful flush: a key is a claim that a write
-/// happened, and recording one for a write still sitting in a buffer is how
-/// a reconnecting client's resent messages were skipped as duplicates.
-async fn commit_dedup_keys(
-    cache: &tokio::sync::Mutex<std::collections::HashMap<String, Instant>>,
-    pending: &mut Vec<String>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    let now = Instant::now();
-    let mut cache = cache.lock().await;
-    for key in pending.drain(..) {
-        cache.insert(key, now);
-    }
-}
-
 #[allow(clippy::result_large_err)] // tonic::Status is large by design
 /// Flush buffered points to the database. Provides at-least-once delivery:
 /// the caller receives the count only after `insert_batch` (including WAL write)
@@ -1048,6 +827,26 @@ fn schema_to_proto_columns(schema: &MeasurementSchema) -> Vec<proto::ColumnSchem
 }
 
 /// Convert an Arrow `RecordBatch` to protobuf query rows.
+/// What one streamed message should hold at most. Clients refuse messages over
+/// 4 MiB unless told otherwise, and rows are larger as protobuf than as Arrow.
+const MESSAGE_BYTES: usize = 512 * 1024;
+
+/// `batch` in slices of about [`MESSAGE_BYTES`].
+fn message_sized(
+    batch: &arrow::record_batch::RecordBatch,
+) -> impl Iterator<Item = arrow::record_batch::RecordBatch> {
+    let bytes: usize = batch
+        .columns()
+        .iter()
+        .map(|column| column.to_data().get_slice_memory_size().unwrap_or(0))
+        .sum();
+    let messages = bytes.div_ceil(MESSAGE_BYTES).max(1);
+    let rows = batch.num_rows().div_ceil(messages).max(1);
+    (0..batch.num_rows())
+        .step_by(rows)
+        .map(move |start| batch.slice(start, rows.min(batch.num_rows() - start)))
+}
+
 fn record_batch_to_proto_rows(batch: &arrow::record_batch::RecordBatch) -> Vec<proto::QueryRow> {
     use arrow::array::*;
     use arrow::datatypes::DataType;

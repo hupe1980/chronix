@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // examples favour brevity
 //! # Model Lifecycle Management
 //!
-//! Demonstrates the model registry, A/B testing, drift detection,
+//! Demonstrates the model registry, drift detection,
 //! and accuracy tracking for ML model management.
 //!
 //! ```bash
@@ -9,8 +9,8 @@
 //! ```
 
 use chronix_analytics::lifecycle::{
-    ABTestConfig, ABTestEvaluator, AccuracyTracker, AccuracyTrackerConfig, DriftDetector,
-    DriftMonitor, ModelRegistry, ModelTag, PromotionCriteria, VersionAccuracy,
+    AccuracyTracker, AccuracyTrackerConfig, DriftDetector, DriftMonitor, ModelRegistry, ModelTag,
+    VersionAccuracy,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -88,55 +88,7 @@ fn main() {
         println!("  v{}: {} (tag={:?})", v.version, v.algorithm, v.tag);
     }
 
-    // ── 2. A/B Testing ────────────────────────────────────────────
-    println!("\n--- A/B Testing ---");
-    let config = ABTestConfig {
-        challenger_traffic_pct: 0.3,
-        evaluation_windows: 5,
-        criteria: PromotionCriteria::LowerMape,
-    };
-    let ab_test = ABTestEvaluator::new(config);
-    println!("A/B test configured: 30% challenger traffic, evaluate every 5 windows");
-
-    // Simulate predictions — challenger is slightly better
-    let actuals = vec![
-        100.0, 102.0, 98.0, 105.0, 101.0, 99.0, 103.0, 97.0, 104.0, 100.0, 102.0, 98.0, 105.0,
-        101.0, 99.0,
-    ];
-    let champion_preds = vec![
-        103.0, 105.0, 95.0, 110.0, 104.0, 96.0, 107.0, 94.0, 108.0, 103.0, 105.0, 95.0, 108.0,
-        104.0, 96.0,
-    ];
-    let challenger_preds = vec![
-        101.0, 103.0, 97.0, 106.0, 102.0, 98.5, 104.0, 96.5, 105.0, 101.0, 103.0, 97.5, 106.0,
-        102.0, 98.0,
-    ];
-
-    for i in 0..actuals.len() {
-        ab_test.log_prediction(actuals[i], champion_preds[i], challenger_preds[i]);
-    }
-
-    let result = ab_test.evaluate();
-    println!(
-        "A/B Test result: {:?} ({} observations)",
-        result,
-        ab_test.record_count()
-    );
-
-    if let Some(champ) = ab_test.champion_metrics() {
-        println!(
-            "  Champion  → MAPE: {:.4}, RMSE: {:.4}",
-            champ.mape, champ.rmse
-        );
-    }
-    if let Some(chal) = ab_test.challenger_metrics() {
-        println!(
-            "  Challenger → MAPE: {:.4}, RMSE: {:.4}",
-            chal.mape, chal.rmse
-        );
-    }
-
-    // ── 3. Drift Detection ────────────────────────────────────────
+    // ── 2. Drift Detection ────────────────────────────────────────
     println!("\n--- Drift Detection ---");
 
     // Three samples from a deterministic pseudo-random generator, so the
@@ -184,7 +136,7 @@ fn main() {
         );
     }
 
-    // ── 4. Drift Monitor ──────────────────────────────────────────
+    // ── 3. Drift Monitor ──────────────────────────────────────────
     println!("\n--- Drift Monitor ---");
     let monitor = DriftMonitor::new(
         Duration::from_secs(60),
@@ -214,7 +166,7 @@ fn main() {
         );
     }
 
-    // ── 5. Accuracy Tracker ───────────────────────────────────────
+    // ── 4. Accuracy Tracker ───────────────────────────────────────
     println!("\n--- Accuracy Tracker ---");
     let tracker = AccuracyTracker::new(AccuracyTrackerConfig {
         window_size: 10,
@@ -245,7 +197,7 @@ fn main() {
     let is_stale = tracker.is_stale("cpu_forecast", "arima_v2", 1_700_000_000 + 86400 * 8);
     println!("  Is stale (after 8 days): {is_stale}");
 
-    // ── 6. Compute Accuracy Metrics ───────────────────────────────
+    // ── 5. Compute Accuracy Metrics ───────────────────────────────
     println!("\n--- VersionAccuracy::compute ---");
     let actuals_check: Vec<f64> = (0..20).map(|i| 100.0 + i as f64).collect();
     let preds_check: Vec<f64> = actuals_check.iter().map(|v| v + 1.5).collect();

@@ -1,6 +1,6 @@
 +++
 title = "HTTP API"
-description = "Every chronixd HTTP endpoint: writes, queries, triggers, annotations, namespaces, admin and MCP, with request and response shapes."
+description = "Every chronixd HTTP endpoint: writes, queries, triggers, change stream, namespaces, admin and MCP, with request and response shapes."
 weight = 10
 aliases = ["/docs/api-reference/"]
 +++
@@ -16,9 +16,9 @@ gRPC and Flight SQL in [gRPC and Flight SQL](@/reference/grpc-and-flight.md).
 | Query | `POST /api/v1/chronix/sql` · `POST /api/v1/chronix/query`, `/api/v1/chronix/query/explain` · PromQL: `/api/v1/query`, `/query_range`, `/series`, `/labels`, `/label/{name}/values`, `/metadata`, `/status/tsdb`, `POST /api/v1/chronix/promql/explain` · `POST /api/v1/prom/read` |
 | Data | `GET /api/v1/measurements`, `/measurements/{name}/schema` · `POST /measurements/{name}/schema/fields` · `DELETE /measurements/{name}`, `POST …/restore` · `POST /api/v1/delete`, `/api/v1/delete_batch` · `POST /api/v1/export/parquet` |
 | Derived data | `/api/v1/rollups`, `/rollups/{name}`, `POST /rollups/{name}/refresh` · `/api/v1/detectors`, `/detectors/{name}` · `/api/v1/triggers`, `/triggers/{name}` · `GET /api/v1/signals` |
-| Streams | `GET /api/v1/cdc/stream` · `GET /api/v1/annotations`, `/annotations/stream` |
+| Streams | `GET /api/v1/cdc/stream` |
 | Tenancy | `/api/v1/namespaces`, `/namespaces/{name}`, `…/usage`, `PUT …/quota` |
-| Admin | `/api/v1/admin/auth/keys` · `POST /api/v1/admin/backup`, `/backup/verify`, `/restore` · `PUT /api/v1/admin/log-level` · `/api/v1/admin/analytics/models`, `/retrain` · `GET /api/v1/dashboards/export` · `GET /api/v1/connectors` |
+| Admin | `/api/v1/admin/auth/keys` · `POST /api/v1/admin/backup`, `/backup/verify`, `/restore` · `PUT /api/v1/admin/log-level` · `GET /api/v1/dashboards/export` · `GET /api/v1/connectors` |
 | Agents and UI | `/mcp` · `/console` |
 | Operations | `/health` (`/healthz`) · `/ready` (`/readyz`) · `/metrics` · `/api/v1/openapi.json` |
 
@@ -78,18 +78,19 @@ something to say:
 | `403` | `FORBIDDEN` | Authenticated, but not permitted |
 | `404` | `NOT_FOUND` | No such measurement, trigger, namespace — or no such route |
 | `405` | `METHOD_NOT_ALLOWED` | The path exists; this method does not |
-| `409` | `CONFLICT` | The resource already exists |
+| `409` | `CONFLICT` | The resource already exists, or a write with this `Idempotency-Key` succeeded or is still running |
 | `413` | `PAYLOAD_TOO_LARGE` | Body over `max_body_size` |
 | `415` | `UNSUPPORTED_MEDIA_TYPE` | A JSON endpoint without `Content-Type: application/json` |
 | `422` | `INVALID_BODY` | Valid JSON, wrong shape — a required field is missing |
 | `429` | `RATE_LIMITED` | Over the server's or the namespace's request rate. Carries `Retry-After` |
 | `429` | `NAMESPACE_RATE_LIMITED` | Over the namespace's ingestion rate; nothing of the batch was written. Carries `Retry-After` |
-| `500` | `INTERNAL_ERROR`, `DATABASE_ERROR` | chronix's own fault. Logged in full server-side; the response says only that it happened |
+| `500` | `INTERNAL_ERROR`, `DATABASE_ERROR` | A fault in Chronix. Logged in full server-side; the response says only that it happened |
 | `503` | `BACKPRESSURE` | The memtable is at capacity; the flush that clears it is already running. Carries `Retry-After: 1` |
 | `503` | `OVERLOADED` | A condition that needs an operator — a WAL poisoned by a failed `fsync`. Carries `Retry-After: 60` |
+| `503` | `QUERY_SLOTS_BUSY` | No query slot came free within the query's deadline. Carries `Retry-After: 1` |
 | `503` | `DATABASE_CLOSED` | The server is shutting down |
 | `504` | `WRITE_TIMEOUT` | The write did not finish within `write_timeout`. **Its outcome is unknown** — see below |
-| `504` | `QUERY_TIMEOUT` | The read exceeded `sql_query_timeout_secs` or `query_timeout_secs` |
+| `504` | `QUERY_TIMEOUT` | The query exceeded its deadline; the message names the setting |
 | `507` | `STORAGE_FULL` | No space left on the data volume. Carries `Retry-After: 5` |
 
 The **PromQL endpoints are the one exception**, deliberately: they answer
@@ -106,20 +107,27 @@ has a remedy and none discloses anything.
 
 ### `504 WRITE_TIMEOUT` means *unknown*, not *no*
 
-`write_timeout` bounds how long the server waits, not how long the write
-takes: a durable write is not abandoned half-way, so when the deadline fires
-the write is still running and will probably land.
+`write_timeout_secs` bounds how long the server waits. The write itself is not
+abandoned half-way, so it will probably still land.
 
 **Retry it.** A point is identified by its series and its timestamp, so
-writing it twice stores it once. Concurrent writes are bounded by admission
-control, which answers `503 BACKPRESSURE`.
+writing it twice stores it once.
+
+### Idempotency keys
+
+The JSON and line-protocol endpoints accept an `Idempotency-Key` header. A
+second write with the same key is refused with `409`: the message says whether
+the first one succeeded or is still in progress. A write that fails releases
+its key, so it can be retried. Keys belong to a namespace, are shared with gRPC's `dedup_key`, and
+are remembered for `dedup_window_secs`.
 
 ---
 
 ## Authentication
 
 When authentication is configured, every endpoint outside `auth.exempt_paths`
-requires `Authorization: Bearer <token>`, which may be an API key or a JWT.
+requires `Authorization: Bearer <token>`: an API key or a JWT. The
+[security guide](@/guides/secure-a-server.md) sets it up.
 
 | Method | Path | Description |
 |--------|------|-------------|
@@ -127,8 +135,7 @@ requires `Authorization: Bearer <token>`, which may be an API key or a JWT.
 | `GET` | `/api/v1/admin/auth/keys` | List all API keys |
 | `DELETE` | `/api/v1/admin/auth/keys/{name}` | Revoke an API key |
 
-These endpoints, like namespace management and backup/restore, require a
-credential carrying the **admin** capability.
+These endpoints need the **admin** role, or `ManageKeys` from a Cedar policy.
 
 ### Create Key
 
@@ -143,11 +150,11 @@ curl -X POST http://localhost:8086/api/v1/admin/auth/keys \
       }'
 ```
 
-`expires_at` is a Unix timestamp in seconds and is optional. `namespaces` is
+`expires_at` (Unix seconds) and `roles` are optional. `namespaces` is
 required when `multi_tenancy = true`, because a key naming none may act in
-every tenant.
+every tenant. A name already in use is `409`.
 
-The raw key is returned **once**; only its Argon2 hash is stored.
+The `201` response holds the key, **once**; only its SHA-256 digest is stored.
 
 ---
 
@@ -157,16 +164,16 @@ The raw key is returned **once**; only its Argon2 hash is stored.
 |--------|------|-------------|
 | `GET` | `/health` | Liveness probe. Returns `200 OK` when the process is running. |
 | `GET` | `/ready` | Readiness probe. `200` when the database is open **and accepting writes**; `503` with `{"ready": false, "reason": …}` when it is not. Point a Kubernetes `readinessProbe` here. |
-| `GET` | `/metrics` | Prometheus-format metrics scrape endpoint. Path is configurable. All four Prometheus metric types (counter, gauge, histogram, summary) are fully parsed, including per-bucket and per-quantile data. |
+| `GET` | `/metrics` | Prometheus-format metrics scrape endpoint. See [Metrics](@/reference/metrics.md). |
 
 ### Example
 
 ```bash
 curl http://localhost:8086/health
-# {"status":"ok"}
+# {"status":"ok","uptime_secs":123,"version":"…"}
 
 curl http://localhost:8086/ready
-# {"status":"ready","uptime_secs":123}
+# {"ready":true}
 ```
 
 ---
@@ -194,7 +201,8 @@ Write one or more time-series points in native JSON format.
 - `tags` (object, optional): String key-value pairs for series grouping.
 - `fields` (object, required): Numeric/boolean/string field values, or
   `{"decimal": "…"}` for an exact one — see below.
-- `timestamp` (i64, optional): Nanosecond Unix epoch. Defaults to server time.
+- `timestamp` (integer, optional): nanoseconds since the Unix epoch. Absent or
+  `null` means now; a fraction or a string is refused.
 
 #### Exact decimal fields
 
@@ -249,8 +257,8 @@ cpu,host=srv1,region=us-east usage=72.5,count=42i 1700000000000000000
 ```
 
 **Query parameters:** `precision=ns|us|ms|s` sets the unit of every
-timestamp in the body (default `ns`); `backfill=true` writes outside the
-out-of-order window. `db`, `bucket`, `org` and `rp` are accepted and ignored —
+timestamp in the body (default `ns`); `backfill=true` (or `1`) writes outside
+the out-of-order window. `db`, `bucket`, `org` and `rp` are accepted and ignored —
 chronix is one database per process and scopes by the `X-Namespace` header.
 
 ### Backfilling history
@@ -287,9 +295,8 @@ curl -X POST 'localhost:8086/api/v1/write?backfill=true' \
 Admission, the cardinality budget, the schema and the future-timestamp bound
 are unchanged.
 
-Flight SQL has no field for a write mode, so the flag travels in
-`app_metadata`. Put it on any message of the stream; the first non-empty one
-decides. An unrecognised key is **refused**, not ignored.
+On Flight, `app_metadata` goes with the schema or the first batch. An
+unrecognised key is refused.
 
 A backfill below a rollup's watermark marks those buckets for
 re-materialisation ([Data Model](@/reference/data-model.md)).
@@ -351,15 +358,9 @@ Two consequences worth calling out:
 `\0` and `\x01` are reserved as identity separators and are rejected in
 measurement names, tag keys and tag values.
 
-**Batch size limit:** Both the JSON `/write` and `/write/influx` endpoints
-enforce the same `max_write_batch_size` limit (default: 100,000 points).
-Requests exceeding this limit are rejected with `400 Bad Request`.
-
-**Write timeout:** All write endpoints enforce a configurable `write_timeout_secs`
-deadline (default: 30 s). If the write does not complete within the deadline,
-the server responds with `504 Gateway Timeout`. Set to `0` to disable.
-This applies uniformly to HTTP JSON, Line Protocol, gRPC Write/StreamWrite,
-Flight SQL DoPut, Prometheus remote write, and OTLP metrics ingestion.
+**Limits.** A request holds at most `max_write_batch_size` points (default
+50,000; more is `400`) and is waited for at most `write_timeout_secs`
+(default 30 s, `0` disables; then `504`). Both apply to every protocol.
 
 ---
 
@@ -389,10 +390,9 @@ The time bounds live under `range`, and every key is checked: an unknown one
 is a `400` rather than a field quietly dropped, because a dropped `start`
 answers the whole measurement as though it had understood.
 
-`limit` is bounded by the server's `sql_max_rows`. A larger one is refused
-before the scan; naming none is refused after it if the result would exceed the
-ceiling. The response is a bare array with nowhere to carry a `truncated` flag,
-so this endpoint refuses rather than returning a prefix.
+A result over `sql_max_rows` is refused rather than cut, because a bare array
+cannot say that it was; so is a larger `limit`. `sql_max_rows = 0` removes the
+ceiling. `sql_query_timeout_secs` applies as it does to SQL.
 
 **Response** — a JSON **array** of rows. Each row separates the tags that
 identify the series from the fields that carry values, and a string *field*
@@ -433,7 +433,9 @@ a frame without re-deriving the schema:
 
 `truncated` is `true` when `sql_max_rows` cut the answer short, and is always
 present — an aggregate over a truncated scan is a wrong number, not a partial
-one. Add a `LIMIT`, narrow the range, or raise `server.sql_max_rows`.
+one. Add a `LIMIT`, narrow the range, or raise `server.sql_max_rows` (`0`
+removes it). One deadline, `server.sql_query_timeout_secs`, covers the wait for
+a query slot, planning and reading the result.
 
 Arrow Flight SQL has no field for the flag, so it **refuses** a result over the
 ceiling with `RESOURCE_EXHAUSTED`.
@@ -651,31 +653,7 @@ Recently fired signals for the caller, newest last.
 
 ---
 
-## Annotations & Dashboards
-
-### `GET /api/v1/annotations`
-
-Query past signal/alert events as Grafana-compatible annotations.
-
-**Response:**
-
-```json
-[
-  {"text": "Signal event in _signals", "time": 1700000000000, "tags": ["_signals"]}
-]
-```
-
-### `GET /api/v1/annotations/stream`
-
-Server-Sent Events (SSE) stream of real-time signal events.
-Driven by CDC `EventBus` subscription — wakes instantly on write/delete events
-with a 30-second fallback timer. Connect from Grafana or any SSE client for
-live annotation updates.
-
-```bash
-curl -N http://localhost:8086/api/v1/annotations/stream
-# data: {"text":"Signal event in _signals","time":1700000000000,"tags":["_signals"]}
-```
+## Change stream & Dashboards
 
 ### `GET /api/v1/cdc/stream`
 
@@ -699,9 +677,7 @@ listener per event type.
 
 ### `GET /api/v1/dashboards/export`
 
-Export all bundled Grafana dashboard JSON definitions.
-
-**Response:** JSON array of complete Grafana dashboard model objects.
+The bundled Grafana dashboards, as a JSON object from file name to dashboard.
 
 **CLI equivalent:**
 
@@ -725,7 +701,7 @@ chronixd --export-dashboards ./grafana/
 | `DELETE` | `/api/v1/rollups/{name}` | Delete a rollup configuration |
 | `POST` | `/api/v1/rollups/{name}/refresh` | Recompute a range now (`?start=&end=`, nanoseconds) |
 | `POST` | `/api/v1/export/parquet` | Export data as Apache Parquet |
-| `GET` | `/api/v1/connectors` | List active ingestion connectors |
+| `GET` | `/api/v1/connectors` | List the configured ingestion connectors |
 
 ### Declared detectors
 
@@ -758,51 +734,50 @@ Optional fields: `where` (a tag → value map: only matching rows are judged),
 `min_samples` of it. Verdicts are ordinary rows with a `slot` field: query
 them with SQL or PromQL (`pv_health_verdicts_z`). With multi-tenancy on, a detector is scoped
 to the caller's namespace — it judges that namespace's rows only, and other
-namespaces never see it. Rollup and detector administration are the same
-Cedar actions (`Read` to list, `Write` to declare or drop).
+namespaces never see it.
 
 ### Connectors
 
-`GET /api/v1/connectors` reports each running connector's counters:
+`GET /api/v1/connectors` reports what each configured connector is doing:
 
 ```json
-[
-  {
-    "name": "kafka-main",
-    "connector_type": "kafka",
-    "status": "Running",
-    "metrics": {
-      "messages_total": 128034,
-      "points_total": 512136,
-      "decode_errors": 2,
-      "lag": 417,
-      "throughput": 842.6
+{
+  "items": [
+    {
+      "name": "kafka-main",
+      "connector_type": "kafka",
+      "status": "running",
+      "metrics": {
+        "messages_total": 128034,
+        "points_total": 512136,
+        "decode_errors": 2,
+        "points_refused": 0,
+        "lag": 417,
+        "throughput": 842.6
+      }
     }
-  }
-]
+  ],
+  "total": 1, "offset": 0, "limit": 100
+}
 ```
 
-`status` reports what the connector's task is doing:
-
-| Status | Meaning | `chronix_connector_up` |
+| `status` | Meaning | `chronix_connector_up` |
 |---|---|---|
-| `Running` | Connected and receiving | `1` |
-| `Idle` | Connected, nothing arriving | `1` |
-| `Reconnecting` | Cannot reach the broker; retrying with backoff | `0` |
-| `Failed` | Retrying, and naming the error — `{"failed": "<reason>"}`. Not terminal | `0` |
-| `Stopped` | Not started, or stopped | `0` |
+| `running` | Connected and receiving | `1` |
+| `idle` | Connected, nothing arriving | `1` |
+| `reconnecting` | Cannot reach the broker; retrying with backoff | `0` |
+| `{"failed": "<reason>"}` | Several attempts failed. It keeps retrying | `0` |
+| `stopped` | Not started, or stopped | `0` |
 
-Alert on `chronix_connector_up`, not on `/ready`: a connector that cannot
-reach its broker does not stop this node answering queries, so readiness does
-not fail on it.
+Alert on `chronix_connector_up`, not on `/ready`: a node whose broker is away
+still answers queries, so readiness does not fail.
 
-`lag` is **messages behind the source's newest offset**, and it is `null` for a
-source that has no such measure — MQTT, which pushes rather than being polled.
-Kafka's figure comes from the watermarks the last fetch response already
-carried, so reading it costs no broker round trip, and it is also exported as
-the `chronix_kafka_consumer_lag` gauge. `throughput` is points per second since
-the connector started; for a windowed rate, take `rate()` over the
-`chronix_*_points_total` counters.
+- `decode_errors` are messages that could not be parsed; `points_refused` are
+  points the database will never accept, such as a field of another type.
+- `lag` is messages behind the newest offset, and `null` for MQTT, which has no
+  such measure.
+- `throughput` is points per second since the connector started. For a windowed
+  rate, take `rate()` over `chronix_connector_points_total`.
 
 ### Rollups
 
@@ -837,6 +812,8 @@ curl -X POST http://localhost:8086/api/v1/rollups \
   `timezone`) or an RFC 3339 instant. A monthly boundary on the 29th–31st is
   refused, since some months lack it. The same origin is `time_bucket()`'s
   fourth argument in SQL.
+
+Two rollups cannot write the same target, and a rollup cannot feed itself.
 
 A rollup's listing reports where it has got to and whether it is behind:
 
@@ -881,9 +858,15 @@ curl -X POST 'http://localhost:8086/api/v1/rollups/energy_15m/refresh?start=1699
 { "rollup": "energy_15m", "points_written": 96 }
 ```
 
-The range is aligned outward to whole buckets. Recomputing is idempotent:
-the target's existing aggregates over the range are replaced, not merged
-with, and any tier fed by this one is marked for repair in turn.
+The range is aligned outward to whole buckets. The aggregates it holds are
+replaced, and any tier fed by this one is marked for repair in turn. A range
+whose raw rows have expired is refused with `400`: the stored buckets are their
+only record.
+
+With `multi_tenancy = true`, one rollup covers every namespace, and each
+namespace's rows aggregate apart. Creating, refreshing and deleting one
+therefore needs an administrative credential; a tenant lists the rollups whose
+source it has data in, and reads its own rows of the target.
 
 ### Drop a measurement
 
@@ -937,84 +920,52 @@ corrupt file, or a segment tiered to remote storage — is skipped rather than
 aborting the whole operation, so `deleted` alone cannot distinguish "nothing
 matched" from "some data was never scanned".
 
-Callers acting on an erasure obligation (GDPR requests, § 14a evidence
-records) **must** treat a non-zero `segments_skipped` as a failed delete and
-retry; a `chronix_delete_segments_skipped_total` counter is exported for
-alerting. The gRPC `DeleteResponse` carries the same `segments_skipped` field,
-and `/api/v1/delete_batch` reports it per item.
+When the delete is an obligation, such as a GDPR request, treat a non-zero
+`segments_skipped` as a failed delete and retry; a `chronix_delete_segments_skipped_total` counter is exported for
+alerting. `/api/v1/delete_batch` reports the same per item, and gRPC's
+`DeleteResponse` carries it too. An unknown key in the body is refused, so a
+misspelled `tags` cannot widen a delete.
 
 ### Export Parquet
+
+Writes a file to `<data_dir>/exports/` on the server. `range` is optional, and
+only the file name of `output_path` is used.
 
 ```bash
 curl -X POST http://localhost:8086/api/v1/export/parquet \
   -H 'Content-Type: application/json' \
-  -d '{"measurement": "cpu"}'
+  -d '{"measurement": "cpu", "output_path": "cpu.parquet"}'
 ```
-
-Response:
 
 ```json
 { "rows_written": 120000, "bytes_written": 1048576, "truncated": false }
 ```
 
-| Field | Meaning |
-|---|---|
-| `rows_written` | Rows written to the file |
-| `bytes_written` | Size of the finished file |
-| `truncated` | `true` when a configured size budget cut the export short |
-
-**Tag columns are dictionary-encoded** (`ParquetExportConfig::dictionary_tags`,
-on by default). Tags are low-cardinality by construction, so this is the
-dominant factor in export size when a gateway uploads a window to a fleet
-backend.
-
-**Exports can be size-bounded.** `ParquetExportConfig::max_bytes` stops the
-writer before the file exceeds a budget and reports `truncated: true`, rather
-than filling a device's flash. The bound is checked at row-group boundaries,
-so the file may exceed it by up to one row group; the resulting file is always
-a valid, readable Parquet file. Treat `truncated: true` as "this export is
-incomplete", not as an error.
+Tag columns are dictionary-encoded.
 
 ---
 
 ## Namespace Endpoints
 
-Namespace management. Namespace definitions are durably persisted to disk and
-survive process restarts.
+A namespace is a tenant with quotas. These routes need the **admin** role, or
+`ManageNamespaces` from a Cedar policy.
 
-Data isolation is separate and off by default: set `multi_tenancy = true` to
-have every write stamped with the request's namespace and every read confined
-to it. `X-Namespace` selects the namespace for HTTP; gRPC and Flight SQL use
-`x-namespace` metadata. Without `multi_tenancy`, the header still selects
-the namespace for authorization and rate limiting, but every request sees all
-data. See [Security](@/guides/secure-a-server.md#namespace-isolation).
+With `multi_tenancy = true`, every write is stamped with the request's
+namespace and every read is confined to it. Without it, the namespace still
+selects quotas, rate limits and policies, but every request sees all data. HTTP
+names it in `X-Namespace`, gRPC and Flight SQL in `x-namespace` metadata; the
+default is `default`.
 
-**Authorization:** the namespace a request may act in comes from its
-credential. An API key carries a `namespaces` list, a JWT carries a
-`namespaces` claim, and naming a namespace outside that list is answered
-`403` — the header alone is not authority. An empty list means unrestricted,
-which is why a server with `multi_tenancy = true` refuses to start while a
-key has one.
-
-When a Cedar authorization engine is also configured, the namespace
-middleware additionally checks that the principal is permitted to act on the
-target namespace (`Chronix::Namespace` resource type). Policies can restrict
-users to specific namespaces:
-
-```cedar
-permit(
-  principal in Chronix::Role::"team_a",
-  action,
-  resource == Chronix::Namespace::"team_a_ns"
-);
-```
+The credential decides which namespaces a request may name: one outside its
+list is `403`, and one that does not exist is `400`. See
+[Namespace isolation](@/guides/secure-a-server.md#namespace-isolation).
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/api/v1/namespaces` | Create a namespace |
 | `GET` | `/api/v1/namespaces` | List all namespaces |
 | `GET` | `/api/v1/namespaces/{name}` | Get namespace details |
-| `DELETE` | `/api/v1/namespaces/{name}` | Delete a namespace |
+| `DELETE` | `/api/v1/namespaces/{name}` | Delete a namespace **and everything in it** |
 | `GET` | `/api/v1/namespaces/{name}/usage` | Usage beside its quota |
 | `PUT` | `/api/v1/namespaces/{name}/quota` | Replace a namespace's quota |
 
@@ -1049,6 +1000,23 @@ curl -X POST http://localhost:8086/api/v1/namespaces \
     "max_measurements": 500
   }'
 ```
+
+`description`, `owner`, `max_request_rps` and `max_request_burst` are optional
+too. An unknown field is refused.
+
+### Delete a Namespace
+
+```bash
+curl -X DELETE http://localhost:8086/api/v1/namespaces/production
+```
+
+```json
+{"ok": true, "series_deleted": 81234, "message": "namespace 'production' deleted"}
+```
+
+This deletes the namespace's data, detectors and triggers. If a segment cannot
+be read, the answer is `500` and the namespace stays, so the call can be
+repeated. `default` cannot be deleted.
 
 ### Change a Quota
 
@@ -1089,33 +1057,6 @@ over the last whole second.
 
 ---
 
-## Admin — Analytics Model Management
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/api/v1/admin/analytics/models` | List all trained models |
-| `GET` | `/api/v1/admin/analytics/models/{measurement}/{name}` | Get model details |
-| `DELETE` | `/api/v1/admin/analytics/models/{measurement}/{name}` | Delete a model |
-| `POST` | `/api/v1/admin/analytics/retrain` | Trigger model re-training |
-
-### List Models
-
-```bash
-curl http://localhost:8086/api/v1/admin/analytics/models
-# {"models": [{"name":"ses_model","measurement":"cpu","model_type":"Ses",...}]}
-```
-
-### Retrain
-
-```bash
-curl -X POST http://localhost:8086/api/v1/admin/analytics/retrain \
-  -H 'Content-Type: application/json' \
-  -d '{"measurement": "cpu"}'
-# {"accepted": true, "models_queued": 2}
-```
-
----
-
 ## MCP
 
 `/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) endpoint
@@ -1127,10 +1068,9 @@ directory opened read-only. See [Use Chronix from an AI agent](@/guides/ai-agent
 
 ## Admin
 
-Everything under `/api/v1/admin/` requires a credential with the admin
-capability. Backup, restore and `backup/verify` are described in
-[Backup and restore](@/guides/backup-and-restore.md); the cluster binary's own
-admin routes in [Cluster](@/reference/cluster.md).
+Everything under `/api/v1/admin/` needs the admin role, or the matching
+capability from a Cedar policy. Backup, verify and restore are described in
+[Backup and restore](@/guides/backup-and-restore.md).
 
 ### Runtime Log-Level Adjustment
 
@@ -1138,9 +1078,7 @@ admin routes in [Cluster](@/reference/cluster.md).
 |--------|------|-------------|
 | `PUT` | `/api/v1/admin/log-level` | Change the server log level at runtime |
 
-Adjust the tracing log level without restarting the server. Uses a
-`tracing_subscriber::reload::Layer` so changes take effect immediately
-across all spans.
+Takes effect immediately, without a restart.
 
 ```bash
 curl -X PUT http://localhost:8086/api/v1/admin/log-level \

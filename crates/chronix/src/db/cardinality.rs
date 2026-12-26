@@ -213,7 +213,7 @@ impl Chronix {
         let measurements = namespace.map(|ns| {
             self.namespace_measurements
                 .get(ns)
-                .map(|set| set.iter().map(|m| m.key().clone()).collect::<Vec<_>>())
+                .map(|held| held.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         });
         let catalog = self.catalog.read();

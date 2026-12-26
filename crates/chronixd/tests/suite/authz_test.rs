@@ -81,9 +81,6 @@ async fn start_server(policies: &str, roles: Vec<String>) -> (String, TempDir) {
         sql_contexts,
         auth_state: Some(auth_state.clone()),
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: Some(Arc::new(engine)),
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),
@@ -441,9 +438,6 @@ async fn a_namespace_bound_admin_key_reaches_the_admin_routes() {
         sql_contexts,
         auth_state: Some(auth_state.clone()),
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         // No engine: this is about the credential's namespace binding, which
         // is checked whether or not policies are configured.
         authz_engine: None,
@@ -675,9 +669,6 @@ async fn a_permissive_policy_does_not_grant_the_admin_capability() {
         sql_contexts,
         auth_state: Some(auth_state.clone()),
         namespace_registry: Arc::new(chronix_security::tenant::NamespaceRegistry::new()),
-        model_catalog: Arc::new(parking_lot::RwLock::new(
-            chronix::chronix_analytics::forecast::ModelCatalog::new(),
-        )),
         authz_engine: Some(Arc::new(engine)),
         audit_logger: None,
         config: chronixd::config::ServerConfig::default(),

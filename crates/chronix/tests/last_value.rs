@@ -173,3 +173,38 @@ fn tag_discovery_sees_unflushed_series() {
     assert_eq!(db.tag_values("host"), vec!["a".to_owned(), "b".to_owned()]);
     db.close().unwrap();
 }
+
+/// The cache starts empty after a restart, so the first write it sees may be
+/// a late one. It must not mistake that for the newest row on disk.
+#[test]
+fn a_late_write_after_a_restart_is_not_the_last_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        Chronix::open(
+            ChronixConfig::builder()
+                .data_dir(dir.path())
+                .enable_last_value_cache(true)
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let key = SeriesKey::new("m", tags! { "h" => "a" }).unwrap();
+    let put = |db: &Chronix, ts: i64| {
+        db.insert(&Point::new(key.clone(), fields! { "v" => 1.0 }, ts).unwrap())
+            .unwrap();
+    };
+    let db = open();
+    put(&db, 2 * HOUR_NS);
+    db.close().unwrap();
+    drop(db);
+
+    let db = open();
+    put(&db, HOUR_NS);
+    value(&db, 2 * HOUR_NS);
+    // Now cached: later writes move it, late ones do not.
+    put(&db, 3 * HOUR_NS);
+    value(&db, 3 * HOUR_NS);
+    put(&db, HOUR_NS + 1);
+    value(&db, 3 * HOUR_NS);
+}

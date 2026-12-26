@@ -162,3 +162,26 @@ fn execute_iter_still_rejects_a_plan_that_needs_its_whole_input() {
         "unhelpful error: {err}"
     );
 }
+
+/// A byte budget counts each row once, though the batches of one large segment
+/// are slices that share their buffers.
+#[test]
+fn a_byte_budget_counts_shared_buffers_once() {
+    let rows = 200_000;
+    let (_dir, db) = db_with(rows, 1);
+    let plan = db
+        .query()
+        .measurement("m")
+        .range(0, i64::MAX)
+        .build()
+        .unwrap();
+    // A time, a value, and a one-byte tag with its offset.
+    let bytes = rows * (8 + 8 + 5);
+
+    let read = |budget: usize| -> Result<usize, _> {
+        let stream = db.execute_iter(&plan).unwrap().with_max_total_bytes(budget);
+        stream.map(|batch| batch.map(|b| b.num_rows())).sum()
+    };
+    assert_eq!(read(bytes * 11 / 10).unwrap(), rows);
+    assert!(read(bytes / 2).is_err());
+}
