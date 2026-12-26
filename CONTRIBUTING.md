@@ -94,8 +94,11 @@ git push origin "v$version"
 `.github/workflows/release.yml` checks the tag against the manifest, waits for CI on that
 commit, publishes the crates in the order `scripts/publish-order.sh` derives, and attaches
 `chronixd` binaries for `x86_64`/`aarch64` Linux (gnu), `aarch64` Linux musl and `aarch64`
-macOS. Tag a commit on `main` that has passed CI. The workflow needs `CARGO_REGISTRY_TOKEN`
-in the `crates-io` environment; run it manually with `dry_run` to rehearse.
+macOS. Tag a commit on `main` that has passed CI. Publishing uses crates.io
+[trusted publishing](https://crates.io/docs/trusted-publishing), so no token is stored: each
+crate must list `release.yml` and the `crates-io` environment as its trusted publisher. A new
+crate needs its first version published by hand before it can be configured. Run the workflow
+manually with `dry_run` to rehearse.
 
 After a release, check that every crate rendered on docs.rs.
 
